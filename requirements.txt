@@ -1,0 +1,12 @@
+gerbonara>=1.6.3
+shapely>=2.1
+PySide6>=6.11
+gmsh>=4.13
+numpy>=2.0
+scipy>=1.13
+pypeec>=5.8
+pyvista>=0.44
+matplotlib>=3.9
+psutil
+# only for tools/frames_to_gif.py
+Pillow>=10

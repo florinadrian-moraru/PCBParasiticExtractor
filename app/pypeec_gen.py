@@ -1,0 +1,801 @@
+"""R + L extraction with PyPEEC (FFT-accelerated PEEC on a regular voxel grid) -- fully automatic,
+no GUI click-through, so it replaces FastHenry as the default R/L path of the workflow.
+
+How the board becomes a PyPEEC problem
+  * Geometry: the true copper shapes (traces with round ends, pads, pour polygons with their holes)
+    of every net touched by an edge port are unioned per layer and handed to PyPEEC's "shape" mesher,
+    which rasterizes them onto one uniform voxel grid: `cell_mm` in x and y, and in z the copper
+    thickness divided by `nz_copper` (dielectric layers are rounded to a whole number of those).
+    There is no bounding-box plane, contact patch, hole list or pad trimming as in the FastHenry deck:
+    pads and pours are simply copper.
+  * Vias: a column of voxels through the stack. A drilled, plated barrel cannot be resolved on the
+    grid, so the column gets its own material whose resistivity is scaled by (voxel column area /
+    real barrel copper area): the DC resistance of the barrel is right, its inductance approximately.
+  * Terminals: both ends of every edge port. A terminal is the pad under the click (on the first
+    copper layer, from the top, where that net has a pad there). Every terminal is a voltage source
+    over the whole pad, i.e. an equipotential at every frequency (a soldered lead; the same choice as
+    the FastHenry and Elmer models). A first version drove the pads with current sources: those are
+    not equipotential at high frequency, and the result then depended on which pad was the reference
+    (up to 6 % at 1 MHz on a three-port plane test) -- with voltage sources it does not.
+  * Excitation: per net one terminal is the reference (0 V). Every other terminal is set to 1 V in
+    turn with all the others at 0 V, and every terminal current is recorded. From these voltage and
+    current sets the terminal impedance matrix Zt follows (V = Zt I), and the port matrix by superposition,
+        Z[i][j] = Zt[a_i][a_j] - Zt[a_i][b_j] - Zt[b_i][a_j] + Zt[b_i][b_j]
+    (a, b = the two terminals of a port; rows/columns of a reference terminal are zero), which is
+    exactly "1 A into pin A of port j, out of its pin B, all other ports open".
+  * Output: the same Zc.mat text format FastHenry writes, so the SPICE generator is unchanged.
+
+Operating-point mode (build_case(..., op=...)): instead of ports, `model.drive_terminals` carry given
+current phasors (one solve per frequency / harmonic, all sources at once), `reference` terminals are held
+at 0 V, and `model.components` (capacitors, resistors) sit on the board as voxel blocks with the
+component's impedance (app.components). Nothing is superposed afterwards, so PyPEEC's own per-voxel
+loss is exact for each harmonic.
+
+What a uniform grid cannot do (stated, not hidden)
+  * Skin and proximity effect are resolved only down to the voxel size. FastHenry's graded filaments
+    reached ~3 um at the conductor edges; a uniform grid that fine is not affordable for a board.
+    High-frequency RESISTANCE therefore comes out low unless cell and nz_copper are refined; the
+    review text says up to which frequency the chosen grid resolves the skin depth. Inductance is
+    much less sensitive.
+  * Two nets closer than one cell would merge. This is detected after meshing and reported as an
+    error (never silently solved).
+  * Magnetoquasistatic: no capacitance (that stays with Elmer).
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass, field
+from typing import Optional
+
+from shapely.geometry import LineString, MultiPolygon, Point, Polygon
+from shapely.ops import unary_union
+
+from .fasthenry_gen import (
+    COPPER_SIGMA_S_PER_MM, PORT_SNAP_TOL_MM, VIA_PLATING_DEFAULT_UM, _Attach, _copper_layers, _feature_shape,
+    _footprint, skin_depth_mm,
+)
+from .model import BoardModel
+
+MM = 1e-3
+RHO_CU = 1.0 / (COPPER_SIGMA_S_PER_MM * 1000.0)          # ohm*m
+Z_SOURCE = 1e-6                 # internal impedance of the terminal voltage sources, ohm (pad = equipotential)
+SKIN_TARGET_FRAC = 1.0          # a voxel <= 1 skin depth is called "resolved" (see module docstring)
+VOXEL_BUDGET = 3.0e6            # FFT grid cells (nx*ny*nz) that solve in minutes on a desktop
+DEFAULT_FMIN, DEFAULT_FMAX, DEFAULT_NDEC = 1e3, 1.2e8, 3.0
+
+
+class PeecBuildError(Exception):
+    pass
+
+
+@dataclass
+class PeecSettings:
+    fmin: float = DEFAULT_FMIN
+    fmax: float = DEFAULT_FMAX
+    ndec: float = DEFAULT_NDEC
+    cell_mm: float = 0.1            # voxel size in x and y
+    nz_copper: int = 1              # voxels across the (thinnest) copper thickness
+    via_plating_um: float = VIA_PLATING_DEFAULT_UM
+    n_jobs: int = 0                 # parallel sweeps (0 = one after another; each one is multi-threaded)
+    subtract_block_inductance: bool = True   # components: remove the voxel block's own partial inductance
+    note: str = ""                  # set by suggest_settings when the suggestion had to trade accuracy for size
+
+    def frequencies(self) -> list[float]:
+        if self.fmax <= self.fmin:
+            return [self.fmin]
+        n = int(round(math.log10(self.fmax / self.fmin) * self.ndec)) + 1
+        return [self.fmin * 10 ** (k / self.ndec) for k in range(n)]
+
+
+@dataclass
+class PeecCase:
+    """Everything needed to mesh, solve and post-process; plain data (JSON-serializable)."""
+    geometry: dict
+    problem: dict
+    freqs: list
+    port_names: list
+    ports: list                      # [(terminal index a, terminal index b)]
+    terminals: list                  # [{name, net, x, y, layer, reference}]
+    excitations: list                # terminal indices driven with 1 A
+    net_domains: dict                # net -> [domain names] (copper + its terminals + its vias)
+    via_domains: list
+    via_barrel_area_m2: dict         # via domain -> sum over its vias of the real barrel copper area
+    via_count: dict
+    grid: dict                       # dx, dy, dz, layers [(tag, n, real thickness mm, wanted mm)], est. cells
+    notes: list = field(default_factory=list)
+    mode: str = "ports"              # "ports" (impedance extraction) | "op" (operating point)
+    components: list = field(default_factory=list)   # [{name, dom, axis, model, nets, side, ...}]
+    harmonics: list = field(default_factory=list)    # op: [{"f": Hz, "I": {terminal name: [re, im]}}] (peak)
+
+    def to_json(self) -> dict:
+        return asdict(self)
+
+    @staticmethod
+    def from_json(d: dict) -> "PeecCase":
+        return PeecCase(**d)
+
+
+def _copper_index(layer_key: str, n_cu: int) -> int:
+    if layer_key.startswith("top"):
+        return 0
+    if layer_key.startswith("bottom"):
+        return n_cu - 1
+    digits = "".join(ch for ch in layer_key if ch.isdigit())
+    return min(int(digits) if digits else 1, n_cu - 1)
+
+
+def _polys(geom) -> list:
+    if geom is None or geom.is_empty:
+        return []
+    if isinstance(geom, Polygon):
+        return [geom]
+    if isinstance(geom, MultiPolygon):
+        return list(geom.geoms)
+    return [g for g in getattr(geom, "geoms", []) if isinstance(g, Polygon) and not g.is_empty]
+
+
+def _shape_entries(geom, layers: list) -> list:
+    """PyPEEC 'polygon' shapes (metres) for a shapely geometry on the given layer tags."""
+    out = []
+    for p in _polys(geom):
+        if p.area <= 0:
+            continue
+        out.append({
+            "shape_layer": layers, "shape_operation": "add", "shape_type": "polygon",
+            "shape_data": {
+                "buffer": 0.0,
+                "coord_shell": [[x * MM, y * MM] for x, y in p.exterior.coords[:-1]],
+                "coord_holes": [[[x * MM, y * MM] for x, y in r.coords[:-1]] for r in p.interiors],
+            }})
+    return out
+
+
+def _feature_geom(f):
+    if f.kind == "line":
+        x1, y1, x2, y2, w = f.geom
+        if math.hypot(x2 - x1, y2 - y1) < 1e-9:
+            return Point(x1, y1).buffer(max(w, 1e-4) / 2.0, 12)
+        return LineString([(x1, y1), (x2, y2)]).buffer(max(w, 1e-4) / 2.0, 8)
+    got = _feature_shape(f)
+    return None if got is None else got[0]
+
+
+def skin_resolved_up_to_hz(voxel_mm: float) -> float:
+    """Frequency at which the skin depth equals SKIN_TARGET_FRAC voxels."""
+    d = voxel_mm / SKIN_TARGET_FRAC * MM
+    return RHO_CU / (math.pi * 4e-7 * math.pi * d * d)
+
+
+def _pad_shape(model: BoardModel, x: float, y: float, layer_key: str):
+    """(geometry, net) of the pad at (x, y) on one layer: the non-zone copper primitives containing the
+    point, plus the primitives of the same net touching them (the strokes of a rounded pad)."""
+    hits, net = [], None
+    for f in model.features:
+        if f.layer != layer_key or f.is_zone or f.kind == "line":
+            continue
+        g = _feature_geom(f)
+        if g is not None and g.buffer(1e-6).contains(Point(x, y)):
+            hits.append(g)
+            net = net or f.net_name
+    if not hits:
+        return None, None
+    core = unary_union(hits)
+    more = [g for g in (_feature_geom(f) for f in model.features
+                        if f.layer == layer_key and not f.is_zone and f.kind != "line" and f.net_name == net)
+            if g is not None and g.intersects(core)]
+    return unary_union([core] + more), net
+
+
+def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional[dict] = None) -> PeecCase:
+    """Ports mode (op None): impedance extraction of model.ports. Operating-point mode: op =
+    {"harmonics": [{"f": Hz, "I": {drive terminal name: [re, im]}}]} with peak current phasors for the
+    non-reference model.drive_terminals; model.components are placed on the board."""
+    s = s or PeecSettings()
+    notes: list[str] = []
+    coppers = _copper_layers(model)
+    n_cu = len(coppers)
+    mode = "op" if op is not None else "ports"
+    edge_ports = [p for p in model.ports if p.kind == "edge" and len(p.points) == 2] if mode == "ports" else []
+    if mode == "ports" and not edge_ports:
+        raise PeecBuildError("No edge ports defined: click the two ends of each piece of copper you want "
+                             "R and L for (mode 'Define edge port').")
+    if mode == "op":
+        if not model.drive_terminals:
+            raise PeecBuildError("No drive terminals: mark where the current enters and leaves the board.")
+        if not any(d.reference for d in model.drive_terminals):
+            raise PeecBuildError("No reference terminal: mark one drive terminal per connected network as the "
+                                 "0 V reference.")
+        if not op.get("harmonics"):
+            raise PeecBuildError("No frequencies / harmonics to solve.")
+    comps_in = list(model.components) if mode == "op" else []
+
+    layer_keys = sorted({f.layer for f in model.features}, key=lambda k: _copper_index(k, n_cu))
+
+    # ---- z grid: one uniform dz for the whole stack
+    dz = min(c.thickness_mm for c in coppers) / max(1, s.nz_copper)
+    stack, tag_of_cu, ci = [], {}, 0
+    for li, layer in enumerate(model.stackup):                 # listed top -> bottom
+        n = max(1, int(round(layer.thickness_mm / dz)))
+        if layer.kind == "copper":
+            tag = f"cu{ci}"
+            tag_of_cu[ci] = tag
+            ci += 1
+        else:
+            tag = f"di{li}"
+        stack.append((tag, n, n * dz, layer.thickness_mm))
+        if abs(n * dz - layer.thickness_mm) > 0.1 * layer.thickness_mm:
+            notes.append(f"Stack layer '{layer.name}' is {layer.thickness_mm:g} mm but becomes {n * dz:.4g} mm on "
+                         f"the {dz * 1000:.3g} um z-grid ({n} voxels). Loop inductance scales with the dielectric "
+                         f"thickness: choose nz_copper so the layers fit better if this matters.")
+    first_cu = next(i for i, e in enumerate(stack) if e[0].startswith("cu"))
+    last_cu = max(i for i, e in enumerate(stack) if e[0].startswith("cu"))
+    through_tags = [e[0] for e in stack[first_cu:last_cu + 1]]
+    # component layers: solder two voxels high on the pads; the block sits on the upper one, with air
+    # below it (a first version laid the block on the board with "insulating" transverse rho = 1e3 ohm*m:
+    # through ~2 ohm per block it leaked 2.5 % of the current into copper under the gap on C-par)
+    sides = {c.side for c in comps_in}
+    stack = stack[first_cu:last_cu + 1]
+    if "top" in sides:
+        stack[:0] = [("cmpT2", 1, dz, dz), ("cmpT", 1, dz, dz)]
+    if "bottom" in sides:
+        stack += [("cmpB", 1, dz, dz), ("cmpB2", 1, dz, dz)]
+    first_cu, last_cu = 0, len(stack) - 1
+
+    # ---- terminals (both ends of every edge port), nets
+    terminals, ports = [], []
+
+    def terminal_index(x, y, port_name):
+        net = model.net_at_point(x, y)
+        if net is None:
+            raise PeecBuildError(f"Port '{port_name}': the point ({x:.3f}, {y:.3f}) mm is not on any net.")
+        sx, sy = model.pad_center_at_point(x, y) or (x, y)
+        for k, t in enumerate(terminals):
+            if t["net"] == net and math.hypot(t["x"] - sx, t["y"] - sy) < PORT_SNAP_TOL_MM:
+                return k
+        terminals.append(dict(name=f"term{len(terminals)}", net=net, x=sx, y=sy, layer=None, reference=False))
+        return len(terminals) - 1
+
+    for p in edge_ports:
+        a = terminal_index(*p.points[0], p.name)
+        b = terminal_index(*p.points[1], p.name)
+        if terminals[a]["net"] != terminals[b]["net"]:
+            raise PeecBuildError(f"Port '{p.name}': its two points are on different nets "
+                                 f"('{terminals[a]['net']}' and '{terminals[b]['net']}'). A port is a piece of "
+                                 f"copper of ONE net.")
+        if a == b:
+            raise PeecBuildError(f"Port '{p.name}': both points are on the same pad.")
+        ports.append((a, b))
+    for d in (model.drive_terminals if mode == "op" else []):
+        pts = []
+        for (x, y) in d.points:
+            net = model.net_at_point(x, y)
+            if net is None:
+                raise PeecBuildError(f"Drive terminal '{d.name}': ({x:.3f}, {y:.3f}) mm is not on any net.")
+            pts.append((net,) + (model.pad_center_at_point(x, y) or (x, y)))
+        if len({p[0] for p in pts}) != 1:
+            raise PeecBuildError(f"Drive terminal '{d.name}': its pads are on different nets.")
+        terminals.append(dict(name=f"term{len(terminals)}", label=d.name, net=pts[0][0], x=pts[0][1], y=pts[0][2],
+                              points=[[p[1], p[2]] for p in pts], layer=None, reference=bool(d.reference),
+                              pad_refs=[model.ref_at_point(p[1], p[2]) for p in pts]))
+    comp_pads = []                                       # per component: [(geom, net), (geom, net)]
+    for c in comps_in:
+        if len(c.pads) != 2:
+            raise PeecBuildError(f"Component '{c.name}' needs exactly two pads.")
+        key = layer_keys[0] if c.side == "top" else layer_keys[-1]
+        got = []
+        for (x, y) in c.pads:
+            g, net = _pad_shape(model, x, y, key)
+            if g is None or not net or net == "N/C":
+                raise PeecBuildError(f"Component '{c.name}': no pad with a net at ({x:.3f}, {y:.3f}) mm on the "
+                                     f"{c.side} copper.")
+            got.append((g, net))
+        comp_pads.append(got)
+    nets = list(dict.fromkeys([t["net"] for t in terminals] + [g[1] for cp in comp_pads for g in cp]))
+    net_id = {n: i for i, n in enumerate(nets)}
+
+    # ---- copper per net and layer
+    geometry_shape: dict = {}
+    net_domains = {n: [f"net{net_id[n]}"] for n in nets}
+    net_geom: dict = {}
+    for n in nets:
+        entries = []
+        for key in layer_keys:
+            shapes = [g for g in (_feature_geom(f) for f in model.features
+                                  if f.net_name == n and f.layer == key) if g is not None and not g.is_empty]
+            if not shapes:
+                continue
+            geom = unary_union(shapes)
+            net_geom[(n, key)] = geom
+            entries += _shape_entries(geom, [tag_of_cu[_copper_index(key, n_cu)]])
+        if not entries:
+            raise PeecBuildError(f"Net '{n}' has no copper in the model.")
+        geometry_shape[f"net{net_id[n]}"] = entries
+
+    # ---- terminal pads
+    for t in terminals:
+        fp, layer = None, None
+        for key in layer_keys:
+            shapes = [_footprint(model, _Attach(px, py, t["net"]), key) for px, py in t.get("points", [[t["x"], t["y"]]])]
+            shapes = [g for g in shapes if g is not None and not g.is_empty]
+            if shapes:
+                fp, layer = unary_union(shapes), key
+                break
+        if fp is None:                                   # no pad there: a small disc on the net's copper
+            for key in layer_keys:
+                g = net_geom.get((t["net"], key))
+                if g is not None and g.distance(Point(t["x"], t["y"])) < PORT_SNAP_TOL_MM:
+                    fp, layer = Point(t["x"], t["y"]).buffer(max(1.5 * s.cell_mm, 0.2), 16), key
+                    notes.append(f"Terminal at ({t['x']:.3f}, {t['y']:.3f}) mm on '{t['net']}' is not on a pad: "
+                                 f"a {2 * max(1.5 * s.cell_mm, 0.2):.2f} mm disc of the copper there is used.")
+                    break
+        if fp is None:
+            raise PeecBuildError(f"No copper of net '{t['net']}' at ({t['x']:.3f}, {t['y']:.3f}) mm.")
+        if min(fp.bounds[2] - fp.bounds[0], fp.bounds[3] - fp.bounds[1]) < 1.5 * s.cell_mm:
+            fp = fp.buffer(0.75 * s.cell_mm)             # always at least one voxel
+        t["layer"] = layer
+        geometry_shape[t["name"]] = _shape_entries(fp, [tag_of_cu[_copper_index(layer, n_cu)]])
+        net_domains[t["net"]].append(t["name"])
+
+    # ---- vias
+    via_domains, via_area, via_count = [], {}, {}
+    t_pl = s.via_plating_um / 1000.0
+    for n in nets:
+        vias = [v for v in model.vias if v.net_name == n and v.is_plated and v.drill_dia > 0]
+        if not vias or n_cu < 2:
+            continue
+        dom = f"via{net_id[n]}"
+        discs = unary_union([Point(v.x, v.y).buffer(max(v.drill_dia + 2 * t_pl, 1.5 * s.cell_mm) / 2.0, 12)
+                             for v in vias])
+        geometry_shape[dom] = _shape_entries(discs, through_tags)
+        via_domains.append(dom)
+        net_domains[n].append(dom)
+        via_area[dom] = sum(math.pi * t_pl * (v.drill_dia + t_pl) for v in vias) * MM * MM
+        via_count[dom] = len(vias)
+
+    # ---- components: solder over both pads (copper of the pad's net) + the block between them
+    components = []
+    for ci_, (c, pads) in enumerate(zip(comps_in, comp_pads)):
+        tag = "cmpT" if c.side == "top" else "cmpB"
+        tag2 = tag + "2"                               # block layer, one voxel off the board
+        (ga, na), (gb, nb) = pads
+        for g, n in pads:
+            geometry_shape[f"net{net_id[n]}"] += _shape_entries(g, [tag, tag2])
+        (xa, ya), (xb, yb) = c.pads
+        axis = 0 if abs(xb - xa) >= abs(yb - ya) else 1
+        if min(abs(xb - xa), abs(yb - ya)) > 0.1 * max(abs(xb - xa), abs(yb - ya)):
+            notes.append(f"Component '{c.name}' is not aligned with x or y: its block runs along "
+                         f"{'x' if axis == 0 else 'y'} only (approximation).")
+        ba, bb = ga.bounds, gb.bounds                  # (minx, miny, maxx, maxy)
+        lo, hi = (ba, bb) if (xa if axis == 0 else ya) <= (xb if axis == 0 else yb) else (bb, ba)
+        half = 0.5 * s.cell_mm                         # overlap half a cell into the pads (solder wins there)
+        if axis == 0:
+            box = (lo[2] - half, max(ba[1], bb[1]), hi[0] + half, min(ba[3], bb[3]))
+        else:
+            box = (max(ba[0], bb[0]), lo[3] - half, min(ba[2], bb[2]), hi[1] + half)
+        if box[2] - box[0] <= 0 or box[3] - box[1] <= 0:
+            raise PeecBuildError(f"Component '{c.name}': its pads do not face each other (no gap between them "
+                                 f"along {'x' if axis == 0 else 'y'}).")
+        dom = f"cmp{ci_}"
+        geometry_shape[dom] = _shape_entries(Polygon([(box[0], box[1]), (box[2], box[1]), (box[2], box[3]),
+                                                      (box[0], box[3])]), [tag2])
+        components.append(dict(name=c.name, dom=dom, axis=axis, model=dict(c.model), side=c.side, nets=[na, nb],
+                                pads=[list(p) for p in c.pads], subtract_l=bool(s.subtract_block_inductance)))
+
+    term_names = [t["name"] for t in terminals]
+    net_names = [f"net{i}" for i in range(len(nets))]
+    comp_doms = [c["dom"] for c in components]
+    conflict_rules = [{"domain_resolve": net_names + via_domains, "domain_keep": term_names}]
+    if via_domains:
+        conflict_rules.append({"domain_resolve": via_domains, "domain_keep": net_names})
+    if comp_doms:
+        conflict_rules.append({"domain_resolve": comp_doms, "domain_keep": net_names + term_names})
+
+    geometry = {
+        "mesh_type": "shape",
+        "data_voxelize": {
+            "param": {"dx": s.cell_mm * MM, "dy": s.cell_mm * MM, "dz": dz * MM, "cz": 0.0,
+                      "simplify": s.cell_mm * MM / 50.0, "construct": None, "xy_min": None, "xy_max": None},
+            # PyPEEC stacks the layers upward (first = lowest z); the board stackup is listed top-down
+            "layer_stack": [{"n_layer": n, "tag_layer": tag} for (tag, n, _t, _w) in reversed(stack)],
+            "geometry_shape": geometry_shape,
+        },
+        "data_point": {"check_cloud": True, "filter_cloud": True, "pts_cloud": []},
+        "data_resampling": {"use_reduce": True, "use_resample": False, "resampling_factor": [1, 1, 1]},
+        "data_conflict": {"resolve_rules": True, "resolve_random": False, "conflict_rules": conflict_rules},
+        "data_integrity": {"check_integrity": False, "domain_connected": {}, "domain_adjacent": {}},
+    }
+
+    # ---- sources and sweeps
+    if mode == "ports":
+        for n in nets:                                    # first terminal of each net is its reference
+            next(t for t in terminals if t["net"] == n)["reference"] = True
+    excitations = [k for k, t in enumerate(terminals) if not t["reference"]] if mode == "ports" else []
+    material_def = {
+        "copper": {"domain_list": net_names, "material_type": "electric",
+                   "orientation_type": "isotropic", "var_type": "lumped"},
+        "terminal": {"domain_list": term_names, "material_type": "electric",
+                     "orientation_type": "isotropic", "var_type": "lumped"},     # copper; its own name for reports
+    }
+    for dom in via_domains:
+        material_def[f"mat_{dom}"] = {"domain_list": [dom], "material_type": "electric",
+                                      "orientation_type": "isotropic", "var_type": "lumped"}
+    for c in components:
+        material_def[f"mat_{c['dom']}"] = {"domain_list": [c["dom"]], "material_type": "electric",
+                                           "orientation_type": "anisotropic", "var_type": "lumped"}
+    source_def = {t["name"]: {"domain_list": [t["name"]],
+                              "source_type": "voltage" if (mode == "ports" or t["reference"]) else "current",
+                              "var_type": "lumped"} for t in terminals}
+    material_val = {"copper": {"rho_re": RHO_CU, "rho_im": 0.0},
+                    "terminal": {"rho_re": RHO_CU, "rho_im": 0.0}}
+    for dom in via_domains:                               # final value set after meshing (needs voxel counts)
+        material_val[f"mat_{dom}"] = {"rho_re": RHO_CU, "rho_im": 0.0}
+    for c in components:                                  # final value set after meshing (needs voxel counts)
+        material_val[f"mat_{c['dom']}"] = {"rho_re": [RHO_CU] * 3, "rho_im": [0.0] * 3}
+    freqs = s.frequencies() if mode == "ports" else [float(h["f"]) for h in op["harmonics"]]
+    sweeps = {}
+    if mode == "op":
+        by_label = {t["label"]: t for t in terminals}
+        for hi, h in enumerate(op["harmonics"]):
+            unknown = set(h["I"]) - set(by_label)
+            if unknown:
+                raise PeecBuildError(f"Currents given for unknown drive terminal(s): {sorted(unknown)}")
+            src = {}
+            for t in terminals:
+                if t["reference"]:
+                    src[t["name"]] = {"V_re": 0.0, "V_im": 0.0, "Z_re": Z_SOURCE, "Z_im": 0.0}
+                else:
+                    i = h["I"].get(t["label"], [0.0, 0.0])
+                    src[t["name"]] = {"I_re": float(i[0]), "I_im": float(i[1]), "Y_re": 0.0, "Y_im": 0.0}
+            sweeps[f"h{hi:03d}"] = {"init": None, "param": {"freq": float(h["f"]),
+                                                            "material_val": json_copy(material_val),
+                                                            "source_val": src}}
+    for fi, f in enumerate(freqs if mode == "ports" else []):
+        for e in excitations:
+            src = {}
+            for k, t in enumerate(terminals):
+                src[t["name"]] = {"V_re": 1.0 if k == e else 0.0, "V_im": 0.0, "Z_re": Z_SOURCE, "Z_im": 0.0}
+            # no warm start from the previous frequency: every sweep is independent, so they can all
+            # run in parallel (one solve uses about one core whatever the FFT thread count)
+            sweeps[f"f{fi:03d}_e{e}"] = {
+                "init": None,
+                "param": {"freq": f, "material_val": json_copy(material_val), "source_val": src}}
+    problem = {"material_def": material_def, "source_def": source_def, "sweep_solver": sweeps}
+
+    # ---- size estimate and resolution notes
+    xs0, ys0, xs1, ys1 = [], [], [], []
+    for g in net_geom.values():
+        b = g.bounds
+        xs0.append(b[0]); ys0.append(b[1]); xs1.append(b[2]); ys1.append(b[3])
+    nx = int(math.ceil((max(xs1) - min(xs0)) / s.cell_mm))
+    ny = int(math.ceil((max(ys1) - min(ys0)) / s.cell_mm))
+    nz = sum(e[1] for e in stack[first_cu:last_cu + 1])
+    cells = nx * ny * nz
+    grid = dict(dx_mm=s.cell_mm, dy_mm=s.cell_mm, dz_mm=dz, nx=nx, ny=ny, nz=nz, cells=cells,
+                layers=[list(e) for e in stack], n_sweeps=len(sweeps))
+    f_z, f_xy = skin_resolved_up_to_hz(dz), skin_resolved_up_to_hz(s.cell_mm)
+    if f_z < max(freqs):
+        notes.append(f"Copper thickness: {max(1, s.nz_copper)} voxel(s) of {dz * 1000:.3g} um resolve the skin depth "
+                     f"up to ~{f_z / 1e6:.3g} MHz (skin depth at fmax = {skin_depth_mm(max(freqs)) * 1000:.1f} um). "
+                     f"Above that the resistance is underestimated; raise nz_copper to push it up.")
+    notes.append(f"In the board plane a {s.cell_mm:g} mm cell resolves current crowding at conductor edges up to "
+                 f"~{f_xy / 1e6:.3g} MHz only; at higher frequency the edge share of the resistance rise is missed "
+                 f"(inductance is far less affected).")
+    if cells > VOXEL_BUDGET:
+        notes.append(f"{nx} x {ny} x {nz} = {cells / 1e6:.1f} million grid cells: expect a long run and several GB of "
+                     f"memory. A larger cell, fewer nz_copper or fewer nets (ports) reduce it.")
+    return PeecCase(geometry=geometry, problem=problem, freqs=freqs, port_names=[p.name for p in edge_ports],
+                    ports=ports, terminals=terminals, excitations=excitations, net_domains=net_domains,
+                    via_domains=via_domains, via_barrel_area_m2=via_area, via_count=via_count, grid=grid, notes=notes,
+                    mode=mode, components=components, harmonics=list(op["harmonics"]) if op else [])
+
+
+def json_copy(d):
+    import copy
+    return copy.deepcopy(d)
+
+
+def suggest_settings(model: BoardModel, fmin: float = DEFAULT_FMIN, fmax: float = DEFAULT_FMAX,
+                     ndec: float = DEFAULT_NDEC, op: Optional[dict] = None) -> PeecSettings:
+    """Recommended starting values for this board: 5 voxels across the narrowest trace of the nets in
+    the model (measured: 2-3 voxels gave +27 % DC resistance, 5 voxels +0.4 %), then coarsened until the
+    grid fits the size that solves in minutes -- but never beyond the two HARD limits: 0.7 x the smallest
+    clearance between two of those nets (else they merge on the grid) and a third of the smallest
+    terminal pad. If the budget forced the cell above the 5-voxel rule, `s.note` says so."""
+    s = PeecSettings(fmin=fmin, fmax=fmax, ndec=ndec)
+    probe = build_case(model, PeecSettings(fmin=fmin, fmax=fmin, ndec=1, cell_mm=0.5),
+                       op=None if op is None else {"harmonics": op["harmonics"][:1]})
+    nets = list(probe.net_domains)
+    widths = [f.geom[4] for f in model.features if f.kind == "line" and not f.is_zone and f.net_name in nets
+              and f.geom[4] > 0]
+    accurate = min(widths) / 5.0 if widths else 0.25
+    hard = 2.0
+    for key in sorted({f.layer for f in model.features}):  # clearance between different nets, per layer
+        per = {}
+        for n in nets:
+            shapes = [g for g in (_feature_geom(f) for f in model.features
+                                  if f.net_name == n and f.layer == key) if g is not None and not g.is_empty]
+            if shapes:
+                per[n] = unary_union(shapes)
+        names = list(per)
+        for i in range(len(names)):
+            for j in range(i + 1, len(names)):
+                d = per[names[i]].distance(per[names[j]])
+                if d > 1e-6:
+                    hard = min(hard, 0.7 * d)
+    for sh in probe.geometry["data_voxelize"]["geometry_shape"].items():
+        if sh[0].startswith("term"):
+            for e in sh[1]:
+                xs = [p[0] / MM for p in e["shape_data"]["coord_shell"]]
+                ys = [p[1] / MM for p in e["shape_data"]["coord_shell"]]
+                hard = min(hard, min(max(xs) - min(xs), max(ys) - min(ys)) / 3.0)
+    snap = lambda c: max(0.01, math.floor(c * 200.0 + 1e-9) / 200.0)     # steps of 5 um
+    hard = snap(hard)
+    cell = snap(min(accurate, hard))
+    g = probe.grid
+    extent_x, extent_y = g["nx"] * 0.5, g["ny"] * 0.5                     # mm (probe cell 0.5)
+    nz = g["nz"]
+    while (extent_x / cell) * (extent_y / cell) * nz > VOXEL_BUDGET and cell < hard:
+        cell = min(hard, snap(cell * 1.1 + 0.005))
+    s.cell_mm = cell
+    if cell > accurate * 1.01:
+        s.note = (f"The suggested cell ({cell:g} mm) is coarser than the accuracy rule of 5 voxels across the "
+                  f"narrowest trace ({accurate:.3g} mm), to keep the run to minutes: resistance of narrow traces will "
+                  f"come out high (2-3 voxels across: +27 % measured). Use a smaller cell or fewer nets for accuracy.")
+    return s
+
+
+def pick_n_jobs(case: PeecCase, max_gb: float = 12.0) -> int:
+    """How many sweeps to solve at the same time: every sweep is independent and one solve uses about
+    one core (measured: FFT thread count made no difference), so parallel sweeps are the speed-up.
+    Limited by the cores (half of them, leaving the machine usable), the number of sweeps and memory."""
+    import os
+    per_job = GB_PER_JOB_BASE + GB_PER_MCELL * case.grid["cells"] / 1e6
+    by_mem = int((0.8 * max_gb) // per_job)
+    return max(1, min((os.cpu_count() or 2) // 2, len(case.problem["sweep_solver"]), by_mem))
+
+
+def estimate_cost(case: PeecCase, n_jobs: int = 1) -> tuple[float, float]:
+    """(seconds, GB) -- a rough figure from runs of the gate-drive test board on one 24-core desktop.
+    The solver needs ~20 passes per sweep at low frequency and ~100 at 100 MHz; one pass costs about
+    SECONDS_PER_PASS_BASE + SECONDS_PER_PASS_MCELL * (million grid cells); 12 parallel sweeps ran 5.6x
+    faster than one after another (speed-up ~ n^0.7)."""
+    cells_m = case.grid["cells"] / 1e6
+    t_pass = SECONDS_PER_PASS_BASE + SECONDS_PER_PASS_MCELL * cells_m
+    n_exc = max(1, len(case.excitations))
+    passes = sum(20.0 + 25.0 * max(0.0, math.log10(max(f, 1.0) / 1e5)) for f in case.freqs) * n_exc
+    n = max(1, n_jobs)
+    per_job = GB_PER_JOB_BASE + GB_PER_MCELL * cells_m
+    return passes * t_pass / n ** 0.7, 0.2 + per_job * n
+
+
+SECONDS_PER_PASS_BASE = 0.45     # measured 0.66 s per pass at 0.19 M cells, 1.3 s at 0.75 M
+SECONDS_PER_PASS_MCELL = 1.15
+GB_PER_MCELL = 1.1               # peak memory per million grid cells (measured 0.24 / 0.77 / 3.3 GB)
+GB_PER_JOB_BASE = 0.05
+
+
+# ------------------------------------------------------------------------------------------ mesh
+
+def mesh_case(case: PeecCase):
+    """Voxelize; drop copper not connected to any terminal; check that nets stayed separate and every
+    net's terminals are connected; set the via resistivity from the voxel counts. Returns the PyPEEC
+    voxel data (and updates case.problem / case.notes / case.grid in place)."""
+    import numpy as np
+    import pypeec
+    from scipy import ndimage
+
+    try:
+        vox = pypeec.run_mesher_data(case.geometry)
+    except Exception as exc:                                              # noqa: BLE001
+        raise PeecBuildError(f"PyPEEC could not voxelize the board: {exc}\n(If it reports a domain conflict, two "
+                             f"different nets overlap at this cell size: use a smaller cell.)") from exc
+    nx, ny, nz = (int(v) for v in vox["n"])
+    dom = {k: np.asarray(v, dtype=np.int64) for k, v in vox["domain_def"].items()}
+
+    # voxel index = ix + nx*iy + nx*ny*iz
+    grid = np.zeros(nx * ny * nz, dtype=np.int32)
+    order = list(dom)
+    comp_doms = {c["dom"] for c in case.components}
+    for i, name in enumerate(order, 1):
+        grid[dom[name]] = i
+    copper_only = grid.copy()
+    for name in comp_doms:
+        copper_only[dom.get(name, [])] = 0
+    labels, n_lab = ndimage.label(copper_only.reshape(nz, ny, nx) > 0)    # face connectivity, as PyPEEC
+    labels = labels.ravel()
+    if comp_doms:                                       # what is connected through components too
+        labels_all = ndimage.label(grid.reshape(nz, ny, nx) > 0)[0].ravel()
+    else:
+        labels_all = labels
+
+    term = [t["name"] for t in case.terminals]
+    missing = [t for t in term if len(dom.get(t, [])) == 0]
+    missing += [c["name"] for c in case.components if len(dom.get(c["dom"], [])) == 0]
+    if missing:
+        raise PeecBuildError(f"Terminal(s) / component(s) {missing} have no voxel at this cell size: use a "
+                             f"smaller cell.")
+    comp_of_term = {t: set(np.unique(labels[dom[t]]).tolist()) for t in term}
+    live_all = set().union(*(set(np.unique(labels_all[dom[t]]).tolist()) for t in term))
+    if case.mode == "op":
+        ref_groups = set().union(*(set(np.unique(labels_all[dom[t["name"]]]).tolist())
+                                   for t in case.terminals if t["reference"]))
+        orphan = [t.get("label", t["name"]) for t in case.terminals if not t["reference"]
+                  and not set(np.unique(labels_all[dom[t["name"]]]).tolist()) <= ref_groups]
+        if orphan:
+            raise PeecBuildError(f"Drive terminal(s) {orphan} are on copper that no reference terminal reaches "
+                                 f"(through copper or components): add a reference there.")
+
+    # nets must not have merged, and each net's terminals must be joined by copper
+    owner: dict = {}
+    for net, doms in case.net_domains.items():
+        comps = set()
+        for t in (d for d in doms if d in comp_of_term):
+            comps |= comp_of_term[t]
+        if len(comps) > 1 and case.mode == "ports":
+            raise PeecBuildError(
+                f"On net '{net}' the terminals are not all connected by copper at a "
+                f"{case.grid['dx_mm']:g} mm cell (a trace or neck narrower than the cell breaks up, or the "
+                f"ports are on copper that is not joined in the model: check vias / pour nets). "
+                f"Use a smaller cell.")
+        for c in comps:
+            if c in owner and owner[c] != net:
+                raise PeecBuildError(
+                    f"Nets '{owner[c]}' and '{net}' touch on the {case.grid['dx_mm']:g} mm grid (their clearance "
+                    f"is smaller than one cell), which would short them. Use a cell no larger than the smallest "
+                    f"clearance between these nets.")
+            owner[c] = net
+
+    dropped = 0
+    for name in order:
+        keep = np.isin(labels_all[dom[name]], list(live_all))
+        dropped += int((~keep).sum())
+        dom[name] = dom[name][keep]
+    if dropped:
+        case.notes.append(f"{dropped} voxels of copper not connected to any port terminal were left out "
+                          f"(floating copper has no defined potential).")
+    for name in list(dom):
+        if len(dom[name]) == 0:
+            raise PeecBuildError(f"Domain '{name}' is empty after voxelization: use a smaller cell.")
+    vox["domain_def"] = {k: v for k, v in dom.items()}
+
+    # via columns: resistivity so that the column has the DC resistance of the real plated barrels
+    dx, dy = float(vox["d"][0]), float(vox["d"][1])
+    for vd in case.via_domains:
+        idx = dom[vd]
+        iz = idx // (nx * ny)
+        per_level = np.bincount(iz).astype(float)
+        a_col = float(np.median(per_level[per_level > 0])) * dx * dy      # column area per z-level, all vias
+        factor = a_col / case.via_barrel_area_m2[vd]
+        for sw in case.problem["sweep_solver"].values():
+            sw["param"]["material_val"][f"mat_{vd}"] = {"rho_re": RHO_CU * factor, "rho_im": 0.0}
+        case.grid.setdefault("via_rho_factor", {})[vd] = factor
+    # component blocks: geometry factor A / l along the axis, the block's own inductance, rho(f) per sweep
+    from .components import block_inductance, block_rho, impedance
+    dz = float(vox["d"][2])
+    for c in case.components:
+        idx = dom[c["dom"]]
+        ix, iy, iz = idx % nx, (idx // nx) % ny, idx // (nx * ny)
+        along, across = (ix, iy) if c["axis"] == 0 else (iy, ix)
+        d_al, d_ac = (dx, dy) if c["axis"] == 0 else (dy, dx)
+        # The block outline reaches half a cell into the pads so that it touches the solder; where a
+        # rounded pad corner leaves voxels free, a sliver of block survives BESIDE the solder (in
+        # parallel, not in series). Drop every slice that is not a full cross-section (measured on C-par:
+        # a 2-voxel end slice made the series formula halve rho, and those caps took 30 % too much current).
+        pos_al, n_s = np.unique(along, return_counts=True)
+        full = pos_al[n_s >= 0.6 * n_s.max()]
+        keep = np.isin(along, full)
+        if not keep.all():
+            idx = idx[keep]
+            dom[c["dom"]] = idx
+            vox["domain_def"][c["dom"]] = idx
+            ix, iy, iz = idx % nx, (idx // nx) % ny, idx // (nx * ny)
+            along, across = (ix, iy) if c["axis"] == 0 else (iy, ix)
+        # slices across the axis in series: R = rho * sum(d_al / (n_s * d_ac * dz)) -> rho = Z * k_geom
+        _, n_s = np.unique(along, return_counts=True)
+        k_geom = 1.0 / float(np.sum(d_al / (n_s * d_ac * dz)))
+        n_z = len(np.unique(iz))
+        length = len(n_s) * d_al
+        width = float(np.median(n_s)) / n_z * d_ac
+        l_blk = block_inductance(length, width, n_z * dz) if c.get("subtract_l", True) else 0.0
+        c.update(k_geom=k_geom, l_block=l_blk, block_mm=[length * 1e3, width * 1e3], n_vox=int(len(idx)),
+                 slice_counts=[int(v) for v in n_s])
+        for sw in case.problem["sweep_solver"].values():
+            f = sw["param"]["freq"]
+            sw["param"]["material_val"][f"mat_{c['dom']}"] = block_rho(impedance(c["model"], f), c["axis"],
+                                                                        k_geom, l_blk, f)
+    n_used = int(sum(len(v) for v in dom.values()))
+    case.grid.update(nx=nx, ny=ny, nz=nz, cells=nx * ny * nz, used=n_used)
+    return vox
+
+
+# ------------------------------------------------------------------------------------------ solve / post
+
+def default_tolerance(n_jobs: int = 0) -> dict:
+    return {
+        "parallel_sweep": {"n_jobs": n_jobs, "n_threads": None},
+        "integral_simplify": 20.0,
+        "biot_savart": "face",
+        "dense_options": {"method": "fft", "split": True,
+                          "fft_options": {"library": "SciPy", "scipy_worker": -1, "fftw_thread": -1,
+                                          "fftw_cache": True, "fftw_timeout": 100.0, "fftw_byte_align": 16}},
+        "factorization_options": {"schur": True, "library": "SuperLU",
+                                  "pyamg_options": {"tol": 1e-6, "solver": "root", "krylov": None},
+                                  "pardiso_options": {"thread_pardiso": -1, "thread_mkl": -1}},
+        "solver_options": {
+            "coupling": "direct",
+            "status_options": {"ignore_status": False, "ignore_res": True, "rel_tol": 1e-3, "abs_tol": 1e-9},
+            "power_options": {"stop": True, "n_min": 4, "n_cmp": 3, "rel_tol": 1e-5, "abs_tol": 1e-12},
+            # 1e-4 instead of PyPEEC's 1e-6: measured on the test board, half the solver passes and the
+            # impedance changes in the 5th digit (72.7093 vs 72.7103 mOhm); 1e-3 moved it by 0.2 %.
+            # n_inner 100 (PyPEEC default 20): at 100 MHz with 3 voxels through the copper, GMRES restarted
+            # every 20 passes stagnated (not converged after 420 passes); restarted every 100 it converged
+            # in 221 passes. Same impedance as GCROT and a 300-pass restart (to 5 digits).
+            "direct_options": {"solver": "gmres", "rel_tol": 1e-4, "abs_tol": 1e-12, "n_inner": 100, "n_outer": 10},
+            "segregated_options": {
+                "rel_tol": 1e-6, "abs_tol": 1e-12, "relax_electric": 1.0, "relax_magnetic": 1.0,
+                "n_min": 2, "n_max": 20,
+                "iter_electric_options": {"solver": "gmres", "rel_tol": 1e-6, "abs_tol": 1e-12,
+                                          "n_inner": 20, "n_outer": 20},
+                "iter_magnetic_options": {"solver": "gmres", "rel_tol": 1e-6, "abs_tol": 1e-12,
+                                          "n_inner": 20, "n_outer": 20}}},
+        "condition_options": {"check": True, "tolerance_electric": 1e15, "tolerance_magnetic": 1e15,
+                              "norm_options": {"t_accuracy": 2, "n_iter_max": 25}},
+    }
+
+
+def solve_case(case: PeecCase, vox, n_jobs: int = 0):
+    import pypeec
+    return pypeec.run_solver_data(vox, case.problem, default_tolerance(n_jobs))
+
+
+def impedance_matrices(case: PeecCase, solution):
+    """(freqs, [N x N complex port matrices]); raises if a sweep did not converge.
+
+    Each excitation puts 1 V on one terminal and 0 V on all the others (every terminal pad is an
+    equipotential, at every frequency). The terminal voltages V (relative to the net's reference
+    terminal) and the terminal currents I of all excitations are related by V = Zt * I, so
+    Zt = V * inv(I) over the non-reference terminals; the port matrix follows by superposition."""
+    import numpy as np
+    names = [t["name"] for t in case.terminals]
+    exc = list(case.excitations)
+    ref_of = {k: next(i for i, r in enumerate(case.terminals) if r["net"] == t["net"] and r["reference"])
+              for k, t in enumerate(case.terminals)}
+    pos = {k: i for i, k in enumerate(exc)}
+    mats, bad = [], []
+    for fi, _f in enumerate(case.freqs):
+        vm = np.zeros((len(exc), len(exc)), dtype=complex)
+        im = np.zeros((len(exc), len(exc)), dtype=complex)
+        for e in exc:
+            sw = solution["data_sweep"][f"f{fi:03d}_e{e}"]
+            if not sw.get("solution_ok", True):
+                bad.append(f"f{fi:03d}_e{e}")
+            val = sw["source_values"]
+            for k in exc:
+                vm[pos[k], pos[e]] = complex(val[names[k]]["V"]) - complex(val[names[ref_of[k]]]["V"])
+                im[pos[k], pos[e]] = complex(val[names[k]]["I"])          # current the source feeds into the pad
+        zt_red = vm @ np.linalg.inv(im)
+
+        def zt(a, b):
+            return zt_red[pos[a], pos[b]] if a in pos and b in pos else 0.0
+
+        n = len(case.ports)
+        z = np.zeros((n, n), dtype=complex)
+        for i, (ai, bi) in enumerate(case.ports):
+            for j, (aj, bj) in enumerate(case.ports):
+                z[i, j] = zt(ai, aj) - zt(ai, bj) - zt(bi, aj) + zt(bi, bj)
+        mats.append(z)
+    if bad:
+        raise PeecBuildError(f"PyPEEC did not converge for {len(bad)} sweep(s): {', '.join(bad[:6])} ...")
+    return list(case.freqs), mats
+
+
+def write_zc_mat(path: str, port_names, freqs, mats) -> None:
+    """The text format FastHenry writes (and spice_gen.parse_zc_mat reads)."""
+    n = len(port_names)
+    with open(path, "w") as fh:
+        for i in range(n, 0, -1):
+            fh.write(f"Row {i}:  {port_names[i - 1]}_A  to  {port_names[i - 1]}_B\n")
+        for f, z in zip(freqs, mats):
+            fh.write(f"Impedance matrix for frequency = {f:.9g} {n} x {n}\n")
+            for i in range(n):
+                fh.write(" ".join(f"{z[i, j].real:16.9g} {z[i, j].imag:+16.9g}j" for j in range(n)) + " \n")

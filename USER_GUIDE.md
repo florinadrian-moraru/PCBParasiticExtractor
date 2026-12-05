@@ -1,0 +1,853 @@
+# PCB Parasitic Extractor — User Guide
+
+Turn the copper of a real PCB into a SPICE model of its parasitic **resistance, inductance and capacitance**,
+so that a circuit simulator (QSpice) can predict how the layout itself changes ringing, losses and conducted
+emissions (e.g. CISPR 25).
+
+This guide assumes you have never used a field solver. Read section 1–3 once, then use the rest as a reference.
+
+---
+
+## Contents
+
+1. [What the program does](#1-what-the-program-does)
+2. [Installing and the four external tools](#2-installing-and-the-four-external-tools)
+3. [Quick start: from Gerbers to a SPICE file](#3-quick-start-from-gerbers-to-a-spice-file)
+4. [Ideas you need (plain-language)](#4-ideas-you-need-plain-language)
+5. [The window](#5-the-window)
+6. [Step by step, with every setting explained](#6-step-by-step-with-every-setting-explained)
+   - 6.1 Import the fabrication files (and the layer-mapping dialog)
+   - 6.2 Net names: netlist and pours
+   - 6.3 Board stackup
+   - 6.4 Ports — the most important decision
+   - 6.5 Extract R and L with PyPEEC (automatic, default): every setting
+   - 6.5a Current density and voltage drop in ParaView
+   - 6.5b PyPEEC or FastHenry? When to use which
+   - 6.5d Operating point: losses, current density and voltage drop from current waveforms
+   - 6.5c Extract R and L with FastHenry (manual cross-check): every setting
+   - 6.6 Run FastHenry
+   - 6.7 Extract C (Elmer)
+   - 6.8 Generate the SPICE subcircuit: every setting
+   - 6.9 Use the subcircuit in QSpice
+7. [Recipes](#7-recipes)
+8. [Checking that the numbers make sense](#8-checking-that-the-numbers-make-sense)
+9. [Troubleshooting](#9-troubleshooting)
+10. [What the model does not include](#10-what-the-model-does-not-include)
+11. [Files, tools and where things are saved](#11-files-tools-and-where-things-are-saved)
+12. [Glossary](#12-glossary)
+
+---
+
+## 1. What the program does
+
+```
+ Gerber + drill + IPC-356 netlist          (from any CAD tool)
+            |
+            v
+   Import  ->  a model of the copper: traces, pads, pours, vias, nets
+            |
+            +--> Extract R, L  ->  PyPEEC (runs by itself)                    ->  Zc.mat  (+ maps for ParaView)
+            |                     or FastHenry deck (.inp) -> you run FastHenry ->  Zc.mat
+            |                     (frequency-dependent resistance and inductance, with skin effect)
+            |
+            +--> Extract C     ->  Gmsh mesh + Elmer case  -> Run Elmer       ->  cmatrix.txt
+            |                     (capacitance between nets)
+            v
+   SPICE > Generate SPICE subcircuit  ->  one .sub file  ->  .include it in your QSpice schematic
+```
+
+What you get is a **subcircuit with two pins per port**. Each port is a piece of copper (a trace, a stretch of
+plane). The subcircuit behaves like that copper: it has resistance that rises with frequency (skin effect),
+inductance, magnetic coupling to the other ports and capacitance between the nets.
+
+**Why not just estimate it by hand?** For a single straight trace over a plane a formula is fine (see §7.3).
+Real layouts have planes with cut-outs, vias, several nets running side by side and return currents that
+choose their own path. The field solvers find the current distribution; the program packages the result.
+
+---
+
+## 2. Installing and the four external tools
+
+Python 3.12+ (developed on 3.14) and these packages (`requirements.txt`):
+
+```
+pip install -r requirements.txt     # gerbonara shapely PySide6 gmsh numpy scipy pypeec pyvista matplotlib psutil
+python main.py            # starts the application
+```
+
+External programs (Windows paths as used during development):
+
+| Tool | Used for | Needed? | Where the app looks |
+|---|---|---|---|
+| **PyPEEC** (Python package, installed by `requirements.txt`) | R and L (default) | Yes, for R/L | nothing to set |
+| **FastHenry2** (FastFieldSolvers GUI edition, free) | R and L (cross-check, high-frequency resistance) | Optional | *Extract > FastHenry > Set FastHenry Executable Path…* |
+| **Elmer FEM 9.0** (ElmerGrid + ElmerSolver) | capacitance | Only for C | *Extract > Set Elmer Bin Directory…* (the folder containing `ElmerGrid.exe`) |
+| **Gmsh** | meshing for Elmer | Included as a Python package. The `.exe` is only for looking at the mesh | *Extract > Set Gmsh Executable Path…* |
+| **QSpice** | simulating the result | Yes, to use the model | — |
+| **ParaView** (5.10 or newer; developed with 6.0, free) | looking at current density and voltage maps | Optional | found under `C:\Program Files\ParaView*` by itself, or *Extract > Set ParaView Executable Path…* |
+
+The paths are remembered between sessions.
+
+> FastHenry2 has **no batch mode**: it opens a window and you press *Run* yourself (§6.6). This is a
+> limitation of that program, not of this application. PyPEEC has no such step: it runs unattended.
+
+---
+
+## 3. Quick start: from Gerbers to a SPICE file
+
+The minimum for a first result (a few minutes of work, ~5 minutes of computing):
+
+1. **File > Import Fab Outputs Folder…** — pick the folder with the Gerber, drill and (optionally) IPC-356 files.
+   If the program cannot tell which file is which layer it opens the layer-mapping dialog (§6.1).
+2. **File > Import / Reload IPC-356 Netlist…** if your Gerbers carry no net names (Altium, Xpedition and most
+   non-KiCad tools do not write them).
+3. **Edit > Board Stackup…** — enter the copper and dielectric thicknesses (§6.3). *Do this before extracting.*
+4. Click pours on the canvas and give them a net (§6.2).
+5. Choose **Define edge port** (left panel) and click **two points** on the *same net* for every piece of
+   copper you want a model of. Name each port. (§6.4)
+6. **Extract > Extract R, L with PyPEEC (automatic)…** — keep the suggested settings, read the review text,
+   press *Run extraction*, choose a folder. A progress window follows the solver; at the end `Zc.mat` is in
+   that folder and a table of R and L is shown. (§6.5)
+7. *(Optional, when high-frequency resistance matters — §6.5b)* **Extract > FastHenry (manual cross-check)** —
+   generate the deck and run FastHenry, which writes another `Zc.mat` next to the deck. (§6.5c, §6.6)
+8. *(Optional, for capacitance)* Choose **Define point port** and click one pad on each net that matters;
+   **Extract > Generate Elmer Case (C)…**, then **Extract > Run Elmer (Convert + Solve)**.
+9. **SPICE > Generate SPICE Subcircuit (R+L+C)…** — select `Zc.mat`, the Elmer case folder, the output file,
+   a subcircuit name; accept the defaults for the two questions.
+10. In QSpice: `.include` the file and wire each port as a series element (§6.9).
+
+---
+
+## 4. Ideas you need (plain-language)
+
+**Net.** All copper that is electrically the same node (a trace, its pads, the vias on it, the pour it joins).
+
+**Parasitic R, L, C.** Every piece of copper has resistance (R), and a current loop has inductance (L).
+Two conductors near each other have capacitance (C). None of them is on your schematic, all of them matter
+when currents change fast.
+
+**Partial inductance and ports.** The inductance of a *loop* is what you measure, but a loop is made of a go
+path and a return path. The program models each stretch of copper as a **port**: a two-terminal series
+element with its own resistance and *partial* inductance, plus **mutual** inductance to every other port.
+When you connect the ports the way the copper is connected (go trace in series with return plane), the
+mutual terms reproduce the loop. This is why the *return path must be a port too* (§6.4).
+
+**Frequency dependence.** At DC current uses the whole copper cross-section. As frequency rises current
+crowds into a thin skin (depth δ ≈ 66 µm/√f[MHz] in copper: 6.6 µm at 100 MHz) and toward the nearest return
+conductor. Resistance goes **up** and inductance goes **down** with frequency. The program computes this over
+a frequency sweep; the SPICE model reproduces it.
+
+**Filaments (nhinc, nwinc).** FastHenry cuts each conductor into thin parallel filaments so that current can
+crowd toward the surface. More filaments = better at high frequency, slower.
+
+**Mesh cell.** A plane is a grid of nodes joined by small resistor-inductor pieces. The *cell* is the node
+spacing. Finer cells resolve where current flows, cost roughly the square of the cell count in time.
+
+**Contact patch.** A via or pad is a *patch* of nodes tied together, not a single point. A single point
+contact has a resistance that keeps growing as the mesh is refined (a mathematical artefact); a patch converges.
+
+**Foster ladder / fit.** The SPICE model cannot store a table of R(f), L(f). The program fits it with a
+ladder `R0 + L∞ + Σ(Rk‖Lk)` — passive and valid in any SPICE. It reports the fit error.
+
+---
+
+## 5. The window
+
+```
++-----------------+------------------------------------+-------------------+
+| Mode            |                                    | Tabs:             |
+|  Select         |            canvas (the board)      |  Selection (info) |
+|  Point port     |  wheel = zoom, drag = pan          |  Ports (table)    |
+|  Edge port      |                                    |                   |
+| Layers          |                                    |                   |
+| Nets            |                                    |                   |
+| Assign net      |                                    |                   |
++-----------------+------------------------------------+-------------------+
+```
+
+* **Mode** — *Select / inspect*: click a feature to see its net/uid on the right. *Define point port*: one
+  click makes a point port (for capacitance). *Define edge port*: two clicks make an edge port (for R and L).
+* **Layers** — tick to show/hide; selecting a row brings that layer to the front.
+* **Nets** — click a net to highlight it.
+* **Assign net to selection** — give the selected pour (or any feature) a net (§6.2).
+* **Ports tab** — every port with its net, kind and coordinates; *Remove selected port*.
+
+Menus: **File** (import, layer mapping, netlist, annotations), **Edit** (stackup), **Extract**
+(FastHenry, Elmer), **SPICE**.
+
+---
+
+## 6. Step by step, with every setting explained
+
+### 6.1 Import the fabrication files
+
+**File > Import Fab Outputs Folder (Gerbers + Excellon)…**
+
+The program needs only three kinds of file: the **copper layers**, the **drill files** (they give the vias),
+and, if you have it, the **IPC-D-356 netlist** (it gives the net names). Silkscreen, solder mask, paste and
+outline are recognised and ignored.
+
+**How each file is identified** (strongest evidence first):
+
+1. The Gerber X2 attribute inside the file (`%TF.FileFunction,Copper,L2,Inr*%`) — modern KiCad, Altium,
+   Xpedition and most tools write it.
+2. The naming convention of the CAD tool, for these families: **Altium/Protel** (`.GTL .GBL .G1 .GP1 .GKO .GM1`),
+   **KiCad**, **Siemens/Mentor Xpedition** (`…Top.gdo`, `…Bottom.gdo`, `…L2.gdo`, `….ncd` drills), **Eagle**
+   (`.cmp .sol`), **OrCAD** (`.top .bot`), **gEDA, DipTrace, Target**, **Allegro** (`.art`), **PADS** (`.pho`),
+   **Zuken**.
+3. Words in the file name (top, bottom, L3, inner2, drill, PTH…).
+4. The **content** decides Gerber / drill / netlist, never the extension (Altium calls its drill file `.TXT`).
+
+If a file is still undecided the **layer-mapping dialog** opens:
+
+| Column | Meaning |
+|---|---|
+| File | file name |
+| Content | Gerber / Excellon drill / IPC-356 netlist / other (from the file itself) |
+| Why | the evidence used |
+| Use as | your choice: top copper, bottom copper, inner copper 1…12, drill plated / non-plated / unknown, netlist, ignore |
+
+*Import* is enabled only when every file has a role and there is at least one copper layer.
+**File > Check / Edit Layer Mapping of the Imported Folder…** reopens it at any time.
+
+**Inner layers** are numbered from the top down: *inner copper 1* is the layer below the top copper. When the
+order was only guessed from names (Altium `G1`, `GP1`…) **check it**: the program cannot know how your CAD tool
+interleaves signal and plane layers.
+
+The IPC-356 file found in the folder is applied automatically.
+
+### 6.2 Net names: netlist and pours
+
+* **Pads, traces and vias get their net** from the Gerber X2 attribute (KiCad) or from the IPC-356 netlist.
+* **Pours (filled zones) never carry a net in a Gerber file.** The program tries to match a pour to the
+  netlist records inside it; if it is ambiguous the pour stays unnamed. Click it in *Select* mode, type or
+  choose the net in *Assign net to selection*, press the button.
+* **A pour split into many pieces.** Some CAD tools (confirmed on a real Xpedition/Mentor export) write one
+  copper pour as dozens or hundreds of separate Gerber pieces instead of one shape with holes — you'll see
+  this as a plane that looks made of thin stripes. Each piece only gets a net directly if a netlist point
+  falls inside it, so a fair number can come up blank; the import then spreads an already-found net to every
+  piece **on the same layer** that physically touches it (reported in the status message, e.g. "gave 95 pour
+  piece(s) with no matched net the net of a touching piece"). It deliberately leaves a group alone if it
+  touches more than one already-known net — real data can have a lot of near-touching different nets, and a
+  wrong guess there would be worse than an unnamed pour — so some pieces can still need a manual
+  *Assign net to selection* afterward.
+* **Pads with no net ("N/C").** KiCad writes the reserved Gerber name `N/C` for pads of footprints whose
+  pads were given no net (on the C-par board: the capacitor pads, which sit on islands joined to the inner
+  planes only by vias in the pad). Copper is copper: a piece with no net or `N/C` takes the net of the
+  plated vias inside it or of the copper it touches on the same layer (reported as "gave N copper
+  piece(s) without a net (or 'N/C') the net of ..."). If it touches more than one net it is left alone.
+* **File > Save Annotations…** stores the stackup, ports and your pour-net assignments in a `.json`;
+  **Load Annotations…** re-applies them after re-importing the same folder (matched by internal feature id).
+
+### 6.3 Board stackup
+
+**Edit > Board Stackup…** — list the layers **top to bottom**.
+
+| Field | What it does | Used by |
+|---|---|---|
+| Name | your label | — |
+| Kind | `copper` or `dielectric` | everything |
+| Thickness (mm) | copper: 0.035 = 1 oz, 0.070 = 2 oz. Dielectric: the gap between copper layers | FastHenry (conductor thickness and vertical position), Elmer (geometry), suggestions |
+| Material | text only | — |
+| Dk | relative permittivity of the dielectric (FR-4 ≈ 4.2–4.6) | **Elmer** (capacitance) |
+| Df | loss tangent | *stored, not used by any solver yet* |
+
+Rules: the number of **copper** rows must match the copper layers you imported (2 for top+bottom, 4 with two
+inner layers…). The copper conductivity is fixed at 5.8·10⁷ S/m (pure copper).
+A wrong dielectric thickness changes the loop inductance directly — take the numbers from your fab house.
+
+### 6.4 Ports — the most important decision
+
+A port marks a piece of copper whose R, L (and coupling) you want in the model.
+
+**Edge port (for R and L).** Mode *Define edge port*; click the **start** and then the **end** of the piece of
+copper, both on the same net; type a name.
+
+* Click on a **pad or via** where possible: the program snaps to the pad centre. The first click is pin **A**,
+  the second is pin **B**. Current flowing into A and out of B is positive.
+* Both clicks must be on the **same net**. If they resolve to different nets the status bar warns.
+* A port is a **series element** of the circuit, not a connection between two nets.
+  *Wrong:* a port from a trace to ground (that is a capacitor). *Right:* a port from one end of a trace to the
+  other.
+
+**The return path is a port too.** To get the loop inductance of "gate driver → trace → gate → source →
+return plane → driver", define the go trace as one port and the return plane, from the source pad to the
+driver return pad, as another. Their mutual inductance is negative (opposite currents) and the pair
+reproduces the loop; a loop with only the go port would leave out the return path.
+
+**Ports on a plane with several terminals** (a capacitor bank, diode, load): use a **star**. Pick a reference
+point on the plane (say the diode cathode). Make one edge port from the reference to each capacitor pad.
+Every port then describes the plane from the reference out to one terminal, with all couplings between them.
+In the schematic the reference pins (all the A pins) are tied together. Do the same on the return plane.
+See §7.2.
+
+**Point port (for capacitance).** Mode *Define point port*; click one pad or via of each net that should be
+in the capacitance matrix. One point port per net (a second on the same net is ignored).
+
+Edit ports in the *Ports* tab. Ports are saved in the annotations file.
+
+### 6.5 Extract R and L with PyPEEC (automatic, default): every setting
+
+**Extract > Extract R, L with PyPEEC (automatic)…** builds a PyPEEC problem from the board, shows a settings
+dialog with a live review, then runs the solver in the background and writes `Zc.mat` (the same format
+FastHenry writes, so the SPICE step does not care which solver made it).
+
+**How PyPEEC sees the board.** PyPEEC (FFT-accelerated PEEC) cuts the copper into small boxes ("voxels") on
+one uniform grid and solves the resistance, self- and mutual inductance between every pair of voxels. The
+copper of every net that has a port is used with its true shape: traces with round ends, pads, pours with
+all their holes. Vias are columns of voxels whose resistivity is scaled so that their DC resistance equals
+the real plated barrel. Copper not connected to any port terminal is left out (it would be floating).
+
+**Terminals.** Each end of an edge port is the pad under the click, held at one potential (as a soldered
+lead would). For every net one terminal is the reference; each other terminal is set to 1 V in turn and all
+currents are recorded; the port impedance matrix follows from those (all other ports open). The result does
+not depend on which terminal is the reference (checked to 4e-5 on a three-port plane test).
+
+#### Settings
+
+| Setting | Default | Meaning | Choose |
+|---|---|---|---|
+| Lowest frequency (MHz) | 0.001 | first point; the SPICE model takes its DC resistance from here | ≤ 0.01 MHz |
+| Highest frequency (MHz) | 120 | last point | at least your highest frequency of interest |
+| Points per decade | 3 | frequencies per factor 10 | 2–3. Run time ∝ points × (number of terminals − nets) |
+| Cell in the board plane (mm) | suggested | voxel size in x and y | **5 voxels across the narrowest trace** that carries current: with 2–3 voxels a 0.25 mm trace came out 27 % too resistive, with 5 voxels within 0.5 %. Never larger than the smallest clearance between two nets of the model (the program stops with an error if two nets touch on the grid) |
+| Voxels through the copper | 1 | voxels across the copper thickness; dielectric layers become a whole number of the same size | **1 for inductance and for resistance up to ~1 MHz.** More resolves the skin effect through the thickness: on the test board the drive-loop resistance at 100 MHz went from 83 mΩ (1 voxel) to 153 mΩ (3 voxels) and 179 mΩ (5 voxels, 0.1 mm cell); FastHenry 215 mΩ. Each step multiplies the grid height, the run time and the memory (0.05 mm with 3 voxels: 2.2 million cells, 13 GB) |
+| Via barrel plating (µm) | 25 | copper on the hole wall (not in the fab files) | ask the fab house |
+| Stop above this memory (GB) | 12 | the run is stopped if it needs more | about half your RAM |
+| Sweeps solved in parallel | automatic | how many (frequency × terminal) solves run at once; automatic = half the cores, fewer if memory would pass the limit | leave automatic. One solve uses about one core, so this is the speed-up (12 parallel: 5.6× faster) |
+
+The review text shows the grid (cells in x, y, z), how each stack layer lands on the grid (a 200 µm core
+becomes 6 × 35 µm = 210 µm with one voxel through 35 µm copper: loop inductance scales with that gap), the
+number of solves, a rough time and memory estimate, and notes: up to which frequency the grid resolves the
+skin depth through the copper and across the board, and anything that was left out.
+
+**Cost** (measured on the 2-layer test board, 24-thread laptop): 0.19 million grid cells (0.1 mm cell)
+— 12 solves in about 1 minute; 0.75 million (0.05 mm) — about 5 minutes; 0.54 million (0.1 mm, 3 voxels through
+the copper) — 6 high-frequency solves in 4.5 minutes. Memory is about 1 GB per million cells per parallel
+solve. The time per solve grows with frequency (about 20 solver passes at 100 kHz, up to about 100 at 100 MHz).
+
+**The run window** shows progress (solves done of total), PyPEEC's log, and *Cancel*. At the end a table of
+R and L at the lowest and highest frequency appears, with the largest mismatch between Z[i][j] and Z[j][i]
+(a quality check; it should be far below 1 %). The folder also holds `case.json` (the problem) and
+`result.json` (status, timing, grid, notes). The same run can be started without the window:
+`python -m app.pypeec_run <folder> --max-gb 12` (from the application folder).
+
+### 6.5a Current density and voltage drop in ParaView
+
+With **Write current-density and voltage maps for ParaView** checked in the PyPEEC settings (default), the
+run also writes, for every port and every frequency, the current density, the potential and the loss of
+every copper voxel. No extra solving is needed: the maps come from the same solves as `Zc.mat`. The review
+text shows the disk space it will take (about 110 bytes per copper voxel per port per frequency; the
+demonstration board: 17 000 voxels, 3 ports × 6 frequencies, 31 MB; the 4-layer C-par board, 37 × 33 mm, 0.175 mm cell: 1.8 million grid cells, 192 000 copper voxels, 2 ports + 1 loop × 6 frequencies, 345 MB, written in 16 s after a 5-minute solve at 8.9 GB).
+
+**Open them** with the button *Open maps in ParaView* in the box at the end of the run, or later with
+**Extract > View Current Density in ParaView…** (choose the extraction folder or its `fields` folder).
+ParaView starts with a prepared view:
+
+- **Pipeline browser** (left): one entry per port, and under it one entry per copper layer (`L1 (top)` …
+  `Ln (bottom)`). The eye icon shows or hides an entry. Seen from above the top layer hides the layers
+  below it: hide the port and show a single layer to see a plane underneath.
+- **Time slider = frequency.** The toolbar's *next frame* / *previous frame* buttons step through the
+  frequencies of the sweep; the label at the top left shows the frequency.
+- **Color** is |J| on a fixed logarithmic scale, the same for every port and frequency (from the largest
+  value of the run down to 1/10 000 of it), so maps can be compared. Choose another quantity in the
+  toolbar's color list.
+
+**What each map shows.** One port at a time is driven with **1 A rms into its pin A and out of its pin B,
+all other ports open**. This is the state that defines one column of the impedance matrix. For another
+current, multiply: J and V scale with the current, losses with its square.
+
+**Loops: several ports at once (Extra maps).** A port is copper of one net, so a single-port map never
+shows a return current. In the settings, *Extra maps (port currents)* adds maps in which several ports carry
+current at the same time, for example
+
+    LOOP: PORT_1=1, PORT_3=1
+
+(A rms; `0.5@-90` = 0.5 A at −90°; several maps separated by `;`). With the ports of a loop drawn in the
+direction of the current (pin A where the current enters) and all set to 1, the map is the loop: forward
+current on one net, return current on the other, and the potential drop around it. These maps open first in
+ParaView. Their R and L in `summary.csv` are Σ V·I* over the ports divided by the largest port current
+squared, which is the loop R and L when the ports are in series with the same current (checked: identical
+to Z11 + Z33 + Z13 + Z31 from `Zc.mat` on the demonstration board). On a net with a driven port the
+potential is measured from pin B of the first driven port on that net. The circuit's real currents can be
+used in the same way: take each port's current (magnitude and phase) from the SPICE simulation at one
+frequency.
+
+| Quantity | Unit | Meaning |
+|---|---|---|
+| `J_rms_A_per_mm2` | A/mm² | current density magnitude per 1 A rms port current |
+| `J_re`, `J_im` | A/mm² | the current density vector (in phase / in quadrature with the port current). Arrows: *Filters > Glyph*, Orientation = `J_re` |
+| `J_rel_lowest_f` | — | \|J(f)\| / \|J(lowest frequency)\|: above 1 where current crowds as frequency rises (edges, under the trace in the return plane), below 1 where it leaves |
+| `V_rms_mV`, `V_re_mV`, `V_im_mV`, `V_phase_deg` | mV | potential of the copper. On the driven net it is measured from pin B, so pin A shows the port voltage \|Z\| × 1 A, and along a trace you read the **voltage drop**, resistive and inductive. On the other nets it is measured from that net's reference pad (the first port terminal on that net) |
+| `loss_W_per_mm3`, `loss_mW` | | ρ\|J\|² per volume and per voxel (see the note below) |
+| `net_id`, `layer`, `part` | | net number (`nets.txt`), copper layer 1 = top (0 = a via column inside the dielectric), 0 copper / 1 via column / 2 port terminal pad |
+
+`fields/summary.csv` lists, per port and frequency, R, L, the total of the loss map, the largest |J| and the
+largest voltage on the driven net.
+
+**How to read it, and its limits.**
+- The maps are exact superpositions of the solved states. The voltage at pin A matches Z in `Zc.mat`
+  (checked to within 0.05 %).
+- **Loss map:** computed from the voxel-average J, so it misses how J varies inside a voxel. Its total is a
+  little below R × (1 A)², and the gap grows with frequency: on the demonstration board (0.125 mm cell, 1 voxel
+  through the copper) it was 1–6 % low at 1 kHz and 7–28 % low at 100 MHz. `summary.csv` (`map_loss_over_R`)
+  gives the ratio. Use the map to see *where* the loss is; take the total from R.
+- **The grid limits the maps as it limits R:** a current-crowding layer thinner than a voxel is spread over
+  that voxel (§6.5, §6.5b). For pictures of edge crowding use a cell of 1/5 or less of the trace width.
+- **Via columns** carry the via current in a column of voxels whose resistivity is scaled to match the real
+  barrels. J inside a via column is therefore lower than in the real barrel wall (the column is wider). Their
+  `loss_mW` is right, because it uses the scaled resistivity.
+- **Only the copper of nets with ports** is in the model. Copper not connected to a port terminal is left
+  out. Components (capacitors, MOSFETs) are not in the field solve: a port is only copper, and a map
+  is for the port currents you give it. Port currents set by the circuit (for example how 20 parallel
+  capacitors share the current) must come from the SPICE simulation; enter them as an *Extra map*.
+  The same port currents are applied at every frequency of the sweep, so read such a map at the
+  frequency the currents came from.
+
+### 6.5d Operating point: losses, current density and voltage drop from current waveforms
+
+The extraction (§6.5) answers "what are R and L of this copper". The operating point answers "with
+these currents flowing, how much does the copper heat, where is the current density highest, how much
+voltage is lost in the copper, and how do parallel capacitors share the current". Its inputs are the
+real parts (capacitors, resistors) placed on their pads and the current waveforms at the board's
+terminals (a CSV from QSpice, from a scope, or from anything else).
+
+**1. Place the components.** Mode *Place component*: click the two pads of a part. The dialog asks
+for the name, the side (top / bottom) and the impedance:
+- **Series C - ESR - ESL** (C = 0 gives a resistor or an R-L), or
+- **SPICE model**: an R/L/C-only subcircuit, such as the Murata, TDK or KEMET capacitor models
+  (`.lib`). The dialog shows |Z| at 100 kHz, 1 MHz and 10 MHz as a check.
+
+The dialog remembers the last model, so a row of identical capacitors is two clicks and Enter each.
+Placed parts appear on the board in orange (dashed = bottom side) and in the *Operating point* tab
+(right), where they can be removed or edited: double-click a row (or *Edit selected...*) to change its
+name, side or value; with several rows selected the value is applied to all of them. The first part
+placed starts from 1000 nF / 5 mOhm / 0.5 nH, so check its value.
+
+**2. Place the current terminals.** Mode *Place current terminal*: click a pad where current enters or
+leaves (a connector pin, a MOSFET drain). Several pads can form one terminal (choose an existing
+terminal in the dialog; all of a connector's pins, for example). Mark **one terminal per network as the
+0 V reference**: it takes whatever current balances the network, so its column in the CSV is not
+needed. Pads are blue, the reference dark. *File > Save Annotations* keeps components and terminals.
+
+DC needs a copper path from where it enters to the reference. If the only way from a driven net to
+the reference is through capacitors (e.g. one terminal on the + net, the reference on the − net), feed
+that terminal a waveform **without DC** (the ripple only); otherwise put a reference terminal on that
+net too, e.g. the load pins. The review text warns when DC goes into a net with no reference.
+Two setups for a capacitor bank:
+
+| Setup | Terminals | CSV | What it gives |
+|---|---|---|---|
+| Ripple only | `Iin` = all + pins, `Iout` = all − pins (0 V) | ripple current (no DC) | capacitor sharing, AC copper loss, Zin |
+| Converter + load | converter +, load +, converter − driven; load − = 0 V | each pin's current incl. DC | the above plus DC load current loss and the drop between converter and load pins |
+
+**3. Extract > Operating Point from Current Waveforms…**
+
+| Setting | Meaning |
+|---|---|
+| CSV file / Built-in waveform | where the currents come from (choose at the top) |
+| CSV | first column time in seconds, then one column per current in amperes. Separator `,` `;` or tab, header lines are skipped. A QSpice export (*File > Export data*) works as is. |
+| Built-in waveform | one column `I(gen)`, map it to the driven terminal(s) like a CSV column (scale −1 where it flows out). It swings between offset − amplitude and offset + amplitude (amplitude = half of peak-to-peak). **Sine**: frequency, amplitude, offset. **Triangle**: + rise time (low → high; half the period = symmetric). **Trapezoid / rectangular**: + rise time, on-time (pulse width at the 50 % level), fall time (rise = fall = 0: rectangular; edges shorter than period/4096 are one sample). **Sawtooth**: + fall time (0 = ideal edge). **AC only** removes the mean (the offset is then ignored): use it for a current that cannot carry DC, e.g. into a capacitor bank. The fundamental follows the frequency; one period is analysed. The generated waveform is saved with the results (`generated_waveform.csv`) and the settings in `case.json` (`op_generator`) |
+| Show spectrum (FFT)… | opens a window that follows the settings live. Top: the harmonics of each mapped current as bars over frequency (harmonic number on the top axis), **solid = solved, faded = left out**, DC hatched; rms, peak or dB re. the fundamental; linear or logarithmic axes (log amplitude by default, since harmonics fall as 1/k to 1/k²; log frequency for wide spectra). Bottom: the share of the loss-weighted spectrum covered by the N strongest harmonics, with the "cover this share" target (dotted) and the number actually solved (dashed): where the curve flattens, more harmonics add little loss but a full solve each. The toolbar zooms and saves the plot |
+| Fundamental | the period of the steady state; *Detect* finds it from the spectrum |
+| Periods analysed | whole periods at the **end** of the record (the steady state). A warning appears if the window's start and end differ (not a whole period, or not settled) |
+| Mapping | which column feeds which terminal. Current **into** the board is positive: use −1 if the column measures the current out of the board, or any factor (probe ratio) |
+| Cover this share / at most N harmonics | harmonics are added strongest first, weighted by √f above the skin-effect onset (as their copper loss), until this share is covered. A triangular inductor ripple needs 2–3; a pulsed current needs more |
+| Cell, voxels through the copper | as in §6.5 (the suggestion considers the component pads too) |
+| Subtract the blocks' own inductance | on by default: the part's ESL already contains its own current path (see below) |
+| Animation frames | time steps of one period written for ParaView (0 = none). Each frame is one map of the board on disk (C-par: ~15 MB). Change it later without solving: *Extract > Remake Operating-Point Animation…* (or `python -m app.pypeec_run <folder> --post-only --frames N`) |
+
+The review lists the solved harmonics, rms of every terminal current (total and solved), the DC
+balance, the grid and the cost. **One solve per harmonic, all currents at once.** On C-par (1.97 million
+cells, 20 capacitors) one solve took 2–4 minutes; components make the solver iterate more than bare copper.
+
+**Results** (folder `op` in the chosen folder; the box at the end shows the report and offers
+*Open maps in ParaView*):
+
+| File | Content |
+|---|---|
+| `op_report.txt`, `op_summary.json` | total copper loss, component loss, power fed in (a check: equal to the two losses within ~1 %), loss by net and by copper layer, highest rms and peak current density and where, highest copper voltage drop, every component's rms / peak current, share of the mean and loss, every terminal's rms voltage, rms and peak current, and per pad for multi-pad terminals, a table per harmonic |
+| `components.csv` | the component table |
+| `terminals.csv` | every terminal's rms / peak current and, for a terminal made of several pads (parallel connector pins), the current of **each pad** and its share. The pads of one terminal are tied together (same potential, as the mating connector does); how the current divides between them is solved, not imposed. It comes from PyPEEC's face currents, exact to the solver tolerance (the report states that the pads add up to the terminal current). Contact or cable resistance per pin is not in the model |
+| `combined.vtu` | the whole waveform: `J_rms_A_per_mm2`, `J_peak_A_per_mm2`, `loss_W_per_mm3`, `loss_mW`, `Vdrop_rms_mV`, `Vdrop_peak_mV`, `V_rms_mV`, `V_peak_mV` |
+| `harmonics.pvd` | one map per solved frequency (time slider = frequency): \|J\| and J vector (peak), V, loss |
+| `period.pvd`, `open_animation.py`, `waveform_curves.csv`, `waveform_dot.pvd` | one period in time. Open with *Open animation* (box at the end of the run) or `paraview --script=open_animation.py`, then press Play. Left: the board, coloured by the instantaneous current density on a fixed scale (one entry per copper layer; `arrows` = current direction on the top layer, direction only). Right: the terminal currents over the same period (solid = rebuilt from the solved harmonics, dashed = the CSV); a dot on each curve marks the instant shown on the left. Choose `Vdrop_mV` in the colour list for the copper voltage drop. *File > Save Animation* writes a video of both panels (MP4 is the best choice: small, plays everywhere including PowerPoint; also AVI / OGV, or a PNG series; tick *Save All Views* to include the chart). For a GIF: save as PNG, then `python tools/frames_to_gif.py <folder> --fps 8 --width 1200` |
+| `solution.pkl.gz` | the solution, so `python -m app.pypeec_run <folder> --post-only` redoes the maps (e.g. with other animation frames) without solving again |
+
+**Two kinds of voltage.** `V_…` is the potential against the 0 V reference: on the other net it
+includes the voltage across the capacitors (the ripple voltage). `Vdrop_…` is measured **inside each
+net from that net's first terminal**: this is the voltage lost in the copper. The report names the
+terminal each net is measured from.
+
+**How exact.** Each harmonic is one solve with all currents applied, so PyPEEC's per-voxel loss is exact
+for it and the harmonics add (they are orthogonal over a period). The voxel-average limitation of §6.5a
+does not apply here. What does apply: the grid's skin-effect limit (§6.5: 1 voxel through 35 µm resolves
+up to ~3.5 MHz, enough for most converter ripple), copper at 25 °C (hot copper is 20–30 % more resistive),
+and component models at their own conditions (MLCC models are usually at 0 V DC bias: use the value at
+your operating voltage). DC is solved at 1 Hz.
+
+**How a component is modelled.** A block of voxels one cell above the board between the two pads, joined
+to them by solder two cells high, with air beneath. Along the part its resistivity gives exactly the
+part's Z(f); across it, it conducts like copper (like the part's end terminations). The block itself has a
+partial inductance (0.76 nH for a 2220 capacitor on C-par), which is subtracted by default because the
+part's ESL already contains its own current path. Parts must be aligned with x or y (others are
+approximated, with a note). Checked on C-par against the earlier PCB-FEM model with the same Murata parts,
+1 A at 125 kHz: Zin −130.9 mΩ reactance (PCB-FEM −130.6), current per capacitor 99.7–100.2 % of the
+mean (PCB-FEM 99.7–100.1 %); the copper resistance part came out 17 % lower (2.89 vs 3.49 mΩ, different
+terminal modelling at the connector and grid).
+
+### 6.5b PyPEEC or FastHenry? When to use which
+
+Both write the same `Zc.mat`; the SPICE step accepts either. Measured on the demonstration board (§7.1):
+
+| | PyPEEC | FastHenry |
+|---|---|---|
+| Runs unattended | **yes** | no (its window needs *Run* pressed) |
+| DC resistance (vs. Elmer reference 49.45 / 2.58 / 3.12 mΩ) | 49.1–51.6 / 2.1–2.3 / 3.3–4.3 mΩ with a fine enough cell | 48.9 / 2.38 / 3.11 mΩ |
+| Drive loop (trace + return plane) at 100 kHz: R / L | 54.1 mΩ / 15.3 nH (0.05 mm, 1 voxel) | 53.2 mΩ / 14.9 nH |
+| Drive loop at 100 MHz: L | 10.28 nH (0.05 mm, 3 voxels); 10.8 nH (1 voxel) | 10.26 nH |
+| Drive loop at 100 MHz: R | 83 mΩ (1 voxel), 153 mΩ (0.05 mm, 3 voxels), 179 mΩ (0.1 mm, 5 voxels) | 215 mΩ |
+| Cost of the 100 MHz point (3 solves) | 0.05 mm, 3 voxels: 21 min, 13 GB | seconds (whole 16-point sweep: ~10 min) |
+| Copper shape | exact (pads, pours, holes) | pours meshed to a cell; traces as straight bars; pads as equipotential nodes |
+| Large boards | expensive: one uniform grid over everything | cheap: coarse plane mesh, fine filaments only inside conductors |
+| Hard limit | uniform voxels cannot follow a 7 µm skin depth across a 0.25 mm trace width | — |
+
+Compare **loops**, not single ports: how a loop is split into "partial" self and mutual inductances depends on
+how each solver models the terminals, so one port's L can differ by ~10 % between the two while the loop agrees
+(here to 0.2 %). The SPICE model reproduces the loop either way.
+
+**Use PyPEEC** (default) for: every first extraction; inductance and coupling at any frequency; resistance up
+to about 1 MHz; small boards or a cropped area (a power stage, a gate loop); copper shapes FastHenry
+approximates poorly; anything you want to repeat without sitting next to the computer.
+
+**Use FastHenry** (cross-check) when: the **high-frequency resistance** sets your result — damping of
+resonances and the height of conducted-emission peaks above a few MHz (CISPR 25 up to 108 MHz) — because its
+graded filaments resolve the skin effect at the conductor edges and PyPEEC's uniform grid cannot afford to;
+and for **large boards** where a uniform grid would need too many voxels.
+
+A practical sequence: PyPEEC for everything, then FastHenry once for the final model of the loops whose
+damping matters, and compare the two `Zc.mat` at low frequency (they should agree within a few percent).
+
+### 6.5c Extract R and L with FastHenry (manual cross-check): every setting
+
+The menu items are under **Extract > FastHenry (manual cross-check)**.
+
+**Extract > FastHenry (manual cross-check) > Generate FastHenry Deck (R, L)…** opens the settings dialog. Every value starts at a
+**suggestion** computed for your board and your highest frequency. A field turns orange when you change it;
+**Reset** returns one field to the suggestion, **Reset all to suggested** returns everything.
+If you edit a field it is kept when you later change the frequency range; untouched fields follow the new suggestion.
+The text panel at the bottom is live: it reports the skin depth, node counts, smallest filaments and *warnings*.
+
+#### Frequency sweep
+
+| Setting | Default | Meaning | Choose |
+|---|---|---|---|
+| Lowest frequency (MHz) | 0.01 | first point. The SPICE model takes its **DC resistance** from here | 0.001–0.01 MHz. Not higher than 0.01 if DC resistance matters (at 0.1 MHz the loop is already inductive: current has moved) |
+| Highest frequency (MHz) | 200 | last point; **also sets the skin depth used for every suggestion** | at least your highest frequency of interest (CISPR 25 reaches 108 MHz). Higher = more filaments = slower |
+| Points per decade | 2 | how many frequencies per factor 10 | 2–4. The solve time is **proportional to the number of points**; 3/decade is enough for a good fit |
+
+The dialog shows the resulting number of points. Above 25 points it warns.
+
+#### Routed traces (FastHenry "E" segments)
+
+| Setting | Meaning | Suggestion / advice |
+|---|---|---|
+| Filaments across thickness (`nhinc`) | slices of the copper thickness | smallest filament ≤ 0.6 × skin depth at the highest frequency. 5 for 35 µm copper at 100 MHz |
+| Filaments across width (`nwinc`) | slices of the trace width | same rule; capped at 11. Wide traces at high frequency need many (a 1 mm trace would need ~15) and the review warns when the cap is not enough |
+| Thickness ratio `rh` | how much larger each filament is toward the middle | 2 (FastHenry default): filaments smallest at the surface where the current is |
+| Width ratio `rw` | same across the width | 2 |
+
+Not enough filaments → the resistance at high frequency is **underestimated** (the review tells you up to
+which frequency the layout is trustworthy). On the demonstration board the trace resistance at 100 MHz is
+about 4× the DC value; with too few filaments you would see almost no rise.
+
+#### Copper pours / planes (FastHenry "G" planes)
+
+| Setting | Meaning | Suggestion / advice |
+|---|---|---|
+| Filaments across thickness (`nhinc`) | slices of the plane thickness (skin effect in the plane) | 5–6 for 35 µm at 100 MHz. **1 means uniform current: no skin effect** |
+| Thickness ratio `rh` | as above | 2 |
+| Mesh cell (mm) | node spacing of the plane grid | the smaller of (smallest port pad ÷ 3) and the distance to the nearest copper layer, then enlarged until (nodes × nhinc) ≤ 45 000 (about 8 minutes). Finer = more accurate current spreading, much slower |
+| Contact patches | tie every plane node under a pad or via together (recommended) | on. Off = each contact is a single node: R and L then depend on the cell size |
+| Follow the true pour shape | mesh the real outline (notches, cut-outs, holes); off = bounding rectangle | on. Removes nodes outside the copper with `hole rect` directives |
+| Start traces at the pad edge | a trace starts at its pad's edge, the pad being one node; off = from the pad centre | on. Off overestimates short traces (a 2 mm trace was 64 % too resistive) |
+
+#### Vias (plated holes)
+
+| Setting | Meaning | Advice |
+|---|---|---|
+| Model each via as a plated barrel | a via becomes a hollow copper tube between the layers it connects, with its own resistance and inductance (four wall segments with the copper area of the real barrel). Off = ideal short between layers | on. A 1.6 mm board has about 1.05 mΩ and 0.65 nH per via (0.3 mm hole, 25 µm plating); a 0.2 mm core about 0.08 mΩ and 0.04 nH. Many vias in parallel divide both |
+| Barrel plating thickness (µm) | copper on the wall of the drilled hole. **It is not in the fab files** | 20–25 µm is typical; ask your fab house. Barrel resistance is inversely proportional to it |
+| Filaments across the plating (`nhinc`) | skin effect inside the barrel wall | 1 is enough below a few MHz; 5 for 25 µm at 100 MHz (suggested from the skin depth) |
+
+Unplated holes are never modelled as conductors. The barrel runs between the layers on which the via actually
+touches copper in the model; a stub beyond the last connected layer carries no current and is ignored.
+
+**Why the cell size matters.** A return current under a trace is only a few times the dielectric thickness
+wide. If the cell is larger than about 1.5× the distance to the nearest copper layer, the review warns:
+inductance comes out slightly high and the high-frequency resistance far too low (measured: 4.3 mΩ with a
+0.5 mm cell against 7.2 mΩ with 0.175 mm on a 0.2 mm-gap board). If a port pad is only 1–2 nodes wide the
+review says how far off R and L can be (about 17 % and 10 %).
+
+**Cost.** Roughly: time grows with the square of (nodes × nhinc) and with the number of ports and frequency
+points; memory is about 23 KB per node at `nhinc` 1. 45 000 (nodes × nhinc) ran in about 8 minutes on the
+development machine; 80 000 nodes at `nhinc` 1 did not finish in 30 minutes.
+
+**What the generator does automatically (nothing to set):**
+
+* If the trace width filaments and the plane filaments are both above 1, FastHenry 3.0 stops with
+  *"Huh? filament not expected length"*. The program then writes each trace's width filaments as separate
+  parallel segments. The result is identical (verified to 0.3 %); the review says when it does this.
+* A copper island around a contact that is narrower than a cell (thermal-relief pad) is joined to the pour by a
+  one-node bridge; copper regions without any via/port are left out; the review reports both.
+* Reference points are placed exactly on plane nodes (a point between nodes makes FastHenry merge
+  neighbouring nodes — the "coincident with another node" warning).
+
+Press **Generate deck**, read the warnings dialog, save the `.inp`.
+
+### 6.6 Run FastHenry
+
+**Extract > FastHenry (manual cross-check) > Run FastHenry** starts FastHenry2 (working folder = the deck's folder). In its *Run Menu*:
+
+1. The *Input file name* box may be empty even though a deck was passed — click it and paste or browse to the
+   `.inp` (the path is also in the app's status bar).
+2. Leave every option at its default (iterative solver, multipole, preconditioner) and press **Run**.
+3. Wait. The window prints "Frequency = …" for each point. **Do not close FastHenry until the last frequency
+   is printed**; `Zc.mat` is created empty at the start and grows one block per frequency.
+
+Warnings you can ignore: *"Filaments meeting at a point, case n"* (corners), *"Trying to equiv nodes that are
+already equiv'ed"* (documented as expected).
+Warnings to act on: *"Multiple boundaries found around one hole region"* (a hole isolates copper: use a finer
+cell) and any red **Huh?…** error (see §9).
+
+The result is `Zc.mat` **in the deck's folder**: one impedance matrix (ports × ports) per frequency.
+It is overwritten by the next run — copy it if you want to keep it.
+
+### 6.7 Extract C (Elmer)
+
+Capacitance is a separate, static (frequency-independent) calculation.
+
+1. Choose **Define point port** and click one pad of every net whose capacitance you need (the trace, the
+   plane above/below it, a neighbouring trace…). **Nets without a point port are not in the model** — their
+   coupling is missing, not zero-by-design.
+2. **Extract > Generate Elmer Case (C)…** — pick an empty output folder. It builds the 3-D board (dielectric
+   layers from the stackup, air 1–10 mm above and below, 5 mm margin around the board), meshes it (0.08 mm near
+   copper to 3 mm far away) and writes `board.msh` and `case.sif`. These meshing values are fixed. Optionally
+   **Open Mesh in Gmsh** to look at it.
+3. **Extract > Run Elmer (Convert + Solve)** runs ElmerGrid and ElmerSolver (it takes a moment and the window
+   waits). The result is `cmatrix.txt` and, next to it, a readable **`cmatrix_labeled.txt`** with the net of
+   every row, each pair's capacitance in pF/fF and the matrix in pF.
+4. **Extract > Write Labeled Capacitance Matrix…** does the same for any existing `cmatrix.txt`.
+
+`cmatrix.txt` holds pairwise coupling capacitances (the diagonal is ~0; it does not contain capacitance to
+anything that was not a conductor of the run). The dielectric permittivity comes from the stackup's Dk.
+
+### 6.8 Generate the SPICE subcircuit: every setting
+
+**SPICE > Generate SPICE Subcircuit (R+L+C)…** asks, in order:
+
+1. **`Zc.mat`** from PyPEEC (offered by default after an extraction) or from FastHenry.
+2. **The Elmer case folder** (containing `cmatrix.txt` and the ElmerGrid mesh folder with `mesh.names`).
+3. **The output file** (`.sub` or `.cir`).
+4. **Subcircuit name** — default is the file name in capitals. Use a **different name for every model you
+   place in one schematic**: QSpice silently gives *all* instances the *last* definition of a repeated
+   `.SUBCKT` name (tested). Letters, digits, underscore; not starting with a digit.
+5. **Coupling pruning (%)** (asked when there are 3 or more ports). Every pair of ports costs two helper
+   ladders, so the model grows with the *square* of the port count. A pair whose coupling stays below this
+   percentage at every frequency is dropped in both directions. **The dropped coupling is the error you
+   accept for that pair.** Default 1 %; 0 keeps everything. The header of the file lists what was dropped.
+6. **Distribute coupling capacitance?** — *Yes* (default): each net-pair capacitance is split over the ports'
+   pins in proportion to the overlapping copper nearest to each pin, so a plane with several terminals gets
+   its capacitance spread along it. *No*: one lumped capacitor between the first ports of the two nets.
+
+The model is built from your frequency points with about 3.3 Foster branches per decade of the sweep
+(5–16). The result dialog prints, per port, the fit error (typically < 1 %), the DC resistance `R0` and the
+high-frequency inductance `L∞`, notes about mutual resistance, the pruning summary and how each capacitance
+was distributed. If a warning says a fit error is large, add frequency points (or more filaments) and re-run.
+
+**What is inside the file:** one `.SUBCKT NAME` with pins `<net>_A <net>_B` for each port (in port order), a
+0 V current-sensing source per port, the self-impedance ladder of each port, one helper ladder per kept
+port pair (a current-controlled current source `F` mirroring the other port's current, driving an R-L ladder,
+whose voltage is injected by a voltage source `E`), and the coupling capacitors. Only R, L, C, E, F, V
+elements are used, so it runs in any SPICE.
+
+### 6.9 Use the subcircuit in QSpice
+
+1. Add the file with `.include gate_ex_1_v4.sub` (or embed the text in a symbol).
+2. Instantiate it with **one node per pin, in the order of the `.SUBCKT` line** (the header comments list
+   every port and its A/B coordinates):
+   `X1 <port1 A> <port1 B> <port2 A> <port2 B> … NAME`
+3. Wire each port **in series with the copper it represents**: pin A on the side where you clicked first.
+   Example — a gate loop: driver → *port 1 (drive trace)* → Rgate → *port 2 (gate trace)* → MOSFET gate;
+   MOSFET source → *port 3 (return plane)* → driver return.
+4. For a **star** on a plane, tie all the reference-side pins together and connect each capacitor (with its
+   own ESR/ESL/C model) between its plane pin and its return pin.
+5. Do not put the same net twice: a port replaces the piece of copper, so remove the ideal wire it
+   represents from the schematic.
+
+---
+
+## 7. Recipes
+
+### 7.1 A gate-drive loop (the demonstration board)
+
+Three edge ports: drive trace (connector pin → gate resistor), gate trace (resistor → MOSFET gate), return
+(plane from the MOSFET source to the connector return). Suggested settings, sweep 0.01–120 MHz at 3 per decade.
+Measured on this board (100 MHz): drive trace 211 mΩ / 19.7 nH (DC 48.9 mΩ), gate trace 8.7 mΩ / 0.45 nH,
+return plane 19 mΩ / 14.1 nH, mutual between drive trace and return −11.8 nH. A 6.8 Ω gate resistor dominates
+the gate loop: switching from the first model of this board to the refined one (skin effect, true pour shape,
+pad-edge trace starts) changed the first gate-voltage peak by only 0.16 V. The same parasitics matter far more
+in a loop with little damping.
+
+### 7.2 A plane with capacitors along its perimeter
+
+Your rectifier-cathode plane with ceramic capacitors around the edge. A single two-point port is wrong: it
+forces one current path and ignores how the capacitors share current.
+
+1. Make sure both the plane and the return plane have the right net and the true outline is followed
+   (*Follow the true pour shape* on).
+2. Plane net: choose a reference pad (the diode cathode). One **edge port from the reference to each
+   capacitor's plane pad**. Return net: one edge port from a common return reference to each capacitor's
+   return pad. Click on pads/vias so the terminals snap to the pad centres.
+3. Extract R and L once (the run time grows with the number of ports).
+4. Elmer: one **point port on the plane** and one on the return plane; the capacitance between them is
+   distributed over the terminals automatically.
+5. SPICE: pruning at 1–5 % removes the weak couplings between distant capacitors.
+6. QSpice: tie the reference pins together, put each capacitor's own model (C, ESR, ESL, with DC-bias
+   derating) between its plane pin and return pin, the diode between the reference pins of the two nets. Define
+   ports **at the pad**, and let the capacitor model carry only its own ESL/ESR, otherwise the mounting
+   inductance is counted twice.
+7. First try two ports (reference→nearest capacitor and →farthest capacitor). If the plane inductance
+   between them is well below the capacitors' ESL (say under 20–30 %), a simple lumped bank is enough.
+
+*This case has been built and tested piece by piece (multi-port extraction, true-outline planes, pruning,
+capacitance distribution) but not yet run on a real capacitor-bank board.*
+
+### 7.3 A long trace over a ground plane
+
+Use the extraction as is while the trace is electrically short: for a 24 mm microstrip (0.25 mm wide on a
+0.2 mm FR-4 core) the delay is 0.145 ns, 0.03 of a 5 ns edge, and the phase shift at 108 MHz is 5.6° — a lumped
+port is accurate. Above about **λ/20 (≈ 8 cm of FR-4 microstrip at 108 MHz)** or when edge time < 8×delay, split
+the trace into several ports in series (each ≲ λ/20 long) with a matching return port each. Capacitance is then
+distributed over the sections automatically. A `T` (lossless) transmission-line element is the alternative
+when you only need the delay and the return plane is unbroken: Z₀ ≈ √(L′/C′), delay = length × √(L′C′) — the
+extracted loop values (loop L = L₁ + L₃ − 2|M| = 10.3 nH, C = 4.1 pF for the 24 mm trace above, against
+9.1 nH and 2.3 pF from a microstrip formula) let you compute them.
+QSpice's lossy line (`O`/LTRA) takes *constant* R, L, C, G per metre, so it cannot follow the
+resistance rise from skin effect (×4 here); the uniform RC line (`U`) has no inductance and is for on-chip wires.
+
+---
+
+## 8. Checking that the numbers make sense
+
+1. **DC resistance.** For a trace, `R ≈ ρ·length/(width·thickness)` with ρ = 1.72·10⁻⁸ Ω·m. The model's `R0`
+   must agree to a few percent (pads shorten a short trace: the trace starts at the pad edge).
+2. **Trend with frequency.** Resistance must **rise** and self-inductance must **fall** with frequency. If
+   resistance rises while inductance stays constant the data is not physical.
+3. **Skin depth.** `δ = 66 µm/√f[MHz]`. If the review says the layout resolves the skin depth only up to X MHz,
+   results above X are not trustworthy.
+4. **Convergence.** Repeat with a cell 30 % smaller. Inductance should move by < 2 %. High-frequency resistance
+   of a plane-dominated port converges more slowly (it was still rising ~9 % per step below 0.175 mm on the
+   demonstration board).
+5. **Reciprocity.** Mutual terms Z₁₂ and Z₂₁ should agree to about 1 %.
+6. **The fit.** The SPICE result dialog reports the worst error per port; it should be well under 5 %.
+7. **The model in QSpice.** Drive one port with a 1 A AC source, others open, and compare the voltage with
+   `Zc.mat` at 3 frequencies. Agreement to < 1 % was obtained on the demonstration board.
+
+---
+
+## 9. Troubleshooting
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| Import asks "Which file is which layer?" | names and X2 gave no answer | choose roles; only copper, drills and netlist matter |
+| Import says "no copper layer found" | roles not set | choose top/bottom/inner copper for the Gerbers |
+| Nets missing for pads/vias | Gerbers have no X2 net attribute | import the IPC-356 netlist (File menu) |
+| A pour has no net | pours never carry one | *Assign net to selection* |
+| "Cannot generate deck: No edge ports" | none defined | define edge ports first |
+| Warning "point didn't match any net" | a click was on bare board | click on a pad, via, trace or pour of the net |
+| "No stackup defined" | stackup empty | Edit > Board Stackup |
+| FastHenry: `Huh? filament not expected length` | trace `nwinc` > 1 together with plane `nhinc` > 1 | the program now avoids it; if you see it, deck was made by an old version — regenerate |
+| Import: `i/j coordinates given for linear D01 operation` | a Gerber file writes interpolation codes as `G1`/`G2`/`G3` instead of `G01`/`G02`/`G03` (Xpedition/Mentor Graphics does this everywhere) — a gerbonara 1.6.3 bug, not a problem with your file | fixed automatically (`app/gerber_fixups.py` pads them before parsing); update if you still see this |
+| FastHenry: results are all NaN | a floating conductor, near-coincident attach points, or a zone with no contact | read the deck warnings; check every net has a port or via on it |
+| FastHenry: `coincident with another node` | reference point between plane nodes | regenerate with this version |
+| `Multiple boundaries found around one hole region` | a cut-out isolates copper | use a finer cell |
+| FastHenry takes forever / runs out of memory | too many nodes × filaments × ports × points | coarser cell, fewer points/decade, lower `nhinc` (accept the warned error), fewer ports |
+| `Zc.mat` has fewer frequencies than expected | FastHenry was closed early | rerun and wait for the last "Frequency =" |
+| "ElmerGrid.exe not found" | Elmer path not set | Extract > Set Elmer Bin Directory |
+| Capacitance missing between two nets | one has no point port | add a point port on it, regenerate the Elmer case |
+| SPICE: "Zc.mat is NxN but M ports were supplied" | port set changed after the FastHenry run | regenerate the deck and rerun |
+| SPICE fit error > 5 % | too few frequency points for the band | more points per decade or a narrower band |
+| QSpice: a model behaves like another | two `.SUBCKT` with the same name | give each a unique name |
+| QSpice: "zero resistance" | old file with a zero element | regenerate (zero-valued R and L are omitted) |
+
+---
+
+## 10. What the model does not include
+
+* **Vias** are modelled as plated barrels (R and L of the barrel) when *Model each via…* is on. Not modelled:
+  the via **pad and antipad** effects on the planes beyond what the plane mesh shows, blind/buried vias
+  (the drill file does not say which layers a hole spans, so it is assumed to connect every layer where it
+  touches copper), filled or capped vias, and the plating thickness is an assumption you set.
+  The Elmer DC extractor (`app/elmer_dc.py`) still treats a via as a solid copper cylinder, which is about
+  3× less resistive than a 25 µm plated wall.
+* **The pour is meshed to the cell size**: slits, spokes and necks narrower than a cell are lost (thermal
+  reliefs are approximated by a one-node bridge and reported).
+* **Dielectric loss and frequency-dependent permittivity** (Df is stored, not used); capacitance is static.
+* **Copper roughness**, plating and solder-mask effects.
+* **Components**: capacitors' ESR/ESL, diodes, MOSFETs, cables — you add them in the schematic.
+* **Radiation.** Only conducted paths and near-field parasitics.
+* **Capacitance to anything not in the Elmer run** (other nets, chassis, the outside world).
+* **Long traces as transmission lines** are handled by splitting into sections, not automatically (§7.3).
+* R/L/C **extraction** is validated end to end only on a **two-layer** board. A real 6-layer, ~46,000-feature
+  Xpedition/Mentor Graphics export has been **imported** successfully (see §9, "unpadded G-codes"), but not yet
+  taken through FastHenry/Elmer extraction.
+* Xpedition's `l1t.gdo`/`l6b.gdo`-style names (layer number + `t`/`b` for the two outer layers) are not
+  recognised as top/bottom automatically -- they come up as numbered inner layers in the mapping dialog and
+  need a manual fix there (which layer number is "1" and which is outermost is folder-specific, so this
+  wasn't hard-coded).
+* **ODB++ and IPC-2581** input are not supported (Gerber + drill + IPC-356 only).
+
+---
+
+## 11. Files, tools and where things are saved
+
+| File | Written by | Meaning |
+|---|---|---|
+| `*.inp` | Generate FastHenry Deck | FastHenry input; comment lines at the top list the settings used |
+| `Zc.mat` | PyPEEC or FastHenry | impedance matrix per frequency (PyPEEC: in the folder you chose; FastHenry: next to the `.inp`) |
+| `case.json`, `result.json` | PyPEEC extraction | the problem as solved; status, timing, grid and notes of the run |
+| `op/`, `solution.pkl.gz` | Operating point | report, maps (`combined.vtu`, `harmonics.pvd`, `period.pvd`), component table; the kept solution (§6.5d) |
+| `fields/` | PyPEEC extraction with maps | `<port>.pvd` (open in ParaView; time = frequency), `<port>_fNNN.vtu` (one per frequency), `open_in_paraview.py` (prepared view: `paraview --script=open_in_paraview.py`), `summary.csv`, `nets.txt`. An earlier `fields` folder in the same place is renamed `fields.previousN`, never deleted |
+| `board.msh`, `case.sif` | Generate Elmer Case | mesh and solver input |
+| `cmatrix.txt` | Elmer | raw capacitance matrix (farads) |
+| `cmatrix_labeled.txt` | Run Elmer / Write Labeled Capacitance Matrix | readable version |
+| `*.sub` | Generate SPICE Subcircuit | the model |
+| annotations `*.json` | File > Save Annotations | stackup, ports, pour nets |
+
+Helper script (not in the menus): `tools/frames_to_gif.py` turns a PNG series saved by ParaView into a
+looping GIF (§6.5d).
+`app/elmer_dc.py` is a DC-resistance and via-current-sharing extractor (Elmer); it is not connected to the GUI yet.
+
+---
+
+## 12. Glossary
+
+| Term | Meaning |
+|---|---|
+| **Edge port** | two clicks on one net: a series piece of copper (R, L) |
+| **Point port** | one click on a pad/via: marks a net for capacitance |
+| **Partial inductance** | inductance attributed to one stretch of conductor; loops emerge from the mutual terms |
+| **Mutual inductance / coupling** | how much of one port's current flux links another port; sign depends on current direction |
+| **Skin depth δ** | depth at which current has fallen to 1/e; 6.6 µm in copper at 100 MHz |
+| **`nhinc`, `nwinc`, `rh`, `rw`** | FastHenry filament counts (thickness, width) and size ratios |
+| **Cell** | plane node spacing |
+| **Contact patch** | group of plane nodes tied together under a pad or via |
+| **Star (of ports)** | several ports sharing one reference terminal, describing a multi-terminal plane |
+| **Foster ladder** | `R0 + L∞ + Σ(Rk ‖ Lk)`: passive equivalent of R(f)+jωL(f) |
+| **Pruning** | dropping weak port-to-port couplings from the model |
+| **Zc.mat** | port impedance matrix per frequency (FastHenry's text format; PyPEEC writes the same) |
+| **Voxel** | one box of PyPEEC's uniform grid |
+| **.vtu / .pvd** | ParaView's file for one map / the list of maps of one port, one per frequency |
+| **IPC-D-356** | text netlist with the net of every pad and via; the only place net names live for most CAD tools |
+| **X2 attributes** | metadata inside Gerber files (net names, layer function) |

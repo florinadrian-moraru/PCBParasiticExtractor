@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv*/
+venv/
+.env
+
+# editors / OS
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# results the tool writes (keep them out of the repository)
+*.vtu
+*.vtp
+*.pvd
+*.pkl.gz
+*.msh
+*.qraw
+Zc.mat
+cmatrix*.txt
+fields/
+fields.previous*/
+op/
+op.previous*/

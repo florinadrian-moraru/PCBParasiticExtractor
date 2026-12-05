@@ -1,0 +1,1224 @@
+from __future__ import annotations
+
+import dataclasses
+import json
+import sys
+import os
+import subprocess
+
+from PySide6.QtCore import Qt, QSettings, QProcess
+from PySide6.QtWidgets import (
+    QMainWindow, QWidget, QSplitter, QVBoxLayout, QHBoxLayout, QListWidget,
+    QListWidgetItem, QTableWidget, QTableWidgetItem, QPushButton, QLabel,
+    QFileDialog, QMessageBox, QTabWidget, QInputDialog,
+    QDialog, QDialogButtonBox, QComboBox,
+    QHeaderView, QRadioButton, QButtonGroup, QTextEdit, QAbstractItemView,
+)
+
+from .model import BoardModel, StackupLayer, Port, Component, DriveTerminal
+from .canvas import BoardCanvas, MODE_SELECT, MODE_PORT_POINT, MODE_PORT_EDGE, MODE_COMPONENT, MODE_DRIVE
+from .op_dialog import ComponentDialog, DriveTerminalDialog, OperatingPointDialog
+from .importer import load_fab_outputs, load_netlist
+from .fabfiles import FabMappingNeeded, scan_folder
+from .layer_mapping_dialog import LayerMappingDialog
+from .fasthenry_gen import generate_fasthenry_deck, DeckBuildError
+from .fh_settings_dialog import FastHenrySettingsDialog
+from .pypeec_gen import PeecBuildError
+from .peec_dialog import PeecRunDialog, PeecSettingsDialog, summarize_zc
+from .elmer_gen import build_geometry as build_elmer_geometry, build_sif as build_elmer_sif, ElmerBuildError
+from .spice_gen import (
+    parse_zc_mat, parse_cmatrix, build_spice_subcircuit, SpiceGenError,
+    valid_subckt_name, suggest_subckt_name, write_labeled_cmatrix, DEFAULT_PRUNE_BELOW,
+)
+from .cap_alloc import allocate_capacitance
+
+
+class StackupDialog(QDialog):
+    def __init__(self, stackup: list[StackupLayer], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Board Stackup (top to bottom)")
+        self.resize(640, 360)
+        self._layers = [dataclasses.replace(l) for l in stackup]
+
+        layout = QVBoxLayout(self)
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(
+            ["Name", "Kind", "Thickness (mm)", "Material", "Dk", "Df"])
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        layout.addWidget(self.table)
+        for l in self._layers:
+            self._append_row(l)
+
+        btn_row = QHBoxLayout()
+        add_cu = QPushButton("+ Copper layer")
+        add_di = QPushButton("+ Dielectric layer")
+        remove = QPushButton("Remove selected")
+        add_cu.clicked.connect(lambda: self._append_row(StackupLayer("Cu", "copper", 0.035)))
+        add_di.clicked.connect(lambda: self._append_row(StackupLayer("core", "dielectric", 0.2, "FR4", 4.5, 0.02)))
+        remove.clicked.connect(self._remove_selected)
+        btn_row.addWidget(add_cu); btn_row.addWidget(add_di); btn_row.addWidget(remove)
+        layout.addLayout(btn_row)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _append_row(self, layer: StackupLayer):
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        self.table.setItem(row, 0, QTableWidgetItem(layer.name))
+        kind_box = QComboBox(); kind_box.addItems(["copper", "dielectric"])
+        kind_box.setCurrentText(layer.kind)
+        self.table.setCellWidget(row, 1, kind_box)
+        self.table.setItem(row, 2, QTableWidgetItem(str(layer.thickness_mm)))
+        self.table.setItem(row, 3, QTableWidgetItem(layer.material or ""))
+        self.table.setItem(row, 4, QTableWidgetItem(str(layer.dk) if layer.dk is not None else ""))
+        self.table.setItem(row, 5, QTableWidgetItem(str(layer.df) if layer.df is not None else ""))
+
+    def _remove_selected(self):
+        rows = sorted({idx.row() for idx in self.table.selectedIndexes()}, reverse=True)
+        for r in rows:
+            self.table.removeRow(r)
+
+    def result_stackup(self) -> list[StackupLayer]:
+        out = []
+        for row in range(self.table.rowCount()):
+            def txt(col):
+                item = self.table.item(row, col)
+                return item.text().strip() if item else ""
+            name = txt(0) or f"layer{row}"
+            kind = self.table.cellWidget(row, 1).currentText()
+            try:
+                thickness = float(txt(2))
+            except ValueError:
+                thickness = 0.035
+            material = txt(3) or None
+            dk = float(txt(4)) if txt(4) else None
+            df = float(txt(5)) if txt(5) else None
+            out.append(StackupLayer(name, kind, thickness, material, dk, df))
+        return out
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("PCB Parasitic Extractor - Board Import & Port Definition")
+        self.resize(1400, 900)
+
+        self.model = BoardModel()
+        self._selected_obj = None
+        self._settings = QSettings("PCBParasiticExtractor", "PCBParasiticExtractor")
+        self._last_deck_path: Optional[str] = None
+        self._last_zc_path: Optional[str] = None            # Zc.mat of the last PyPEEC extraction
+        self._last_elmer_case_dir: Optional[str] = None
+        self._last_elmer_mesh_path: Optional[str] = None
+
+        self.canvas = BoardCanvas()
+        self.canvas.netClicked.connect(self._on_net_clicked)
+        self.canvas.featureClicked.connect(self._on_feature_clicked)
+        self.canvas.pointPortRequested.connect(self._on_point_port_requested)
+        self.canvas.edgePortRequested.connect(self._on_edge_port_requested)
+        self.canvas.componentRequested.connect(self._on_component_requested)
+        self.canvas.driveRequested.connect(self._on_drive_requested)
+        self._last_comp_model = None
+        self._last_op_csv = ""
+        self._last_op_gen = None
+
+        left_panel = self._build_left_panel()
+        right_panel = self._build_right_panel()
+        left_panel.setMinimumWidth(180)
+        self.canvas.setMinimumWidth(200)
+        right_panel.setMinimumWidth(180)
+
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(left_panel)
+        splitter.addWidget(self.canvas)
+        splitter.addWidget(right_panel)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setStretchFactor(2, 0)
+        splitter.setSizes([260, 900, 320])
+        self.setCentralWidget(splitter)
+
+        self._build_menu()
+        self.statusBar().showMessage("Import Gerbers/Excellon to begin.")
+
+    # ------------------------------------------------------------- menu
+    def _build_menu(self):
+        m = self.menuBar()
+        file_menu = m.addMenu("&File")
+        act_import_fab = file_menu.addAction("Import Fab Outputs Folder (Gerbers + Excellon)...")
+        act_import_fab.triggered.connect(self._import_fab_folder)
+        act_map = file_menu.addAction("Check / Edit Layer Mapping of the Imported Folder...")
+        act_map.triggered.connect(self._edit_layer_mapping)
+        act_import_net = file_menu.addAction("Import / Reload IPC-356 Netlist...")
+        act_import_net.triggered.connect(self._import_netlist)
+        file_menu.addSeparator()
+        act_export = file_menu.addAction("Save Annotations (stackup, ports, zone nets)...")
+        act_export.triggered.connect(self._export_json)
+        act_import_annot = file_menu.addAction("Load Annotations...")
+        act_import_annot.triggered.connect(self._import_annotations)
+
+        edit_menu = m.addMenu("&Edit")
+        act_stackup = edit_menu.addAction("Board Stackup...")
+        act_stackup.triggered.connect(self._edit_stackup)
+
+        extract_menu = m.addMenu("&Extract")
+        # R/L: PyPEEC runs by itself (default). FastHenry needs its own window clicked through, so it
+        # is kept only as an optional cross-check (it resolves skin effect at conductor edges with
+        # graded filaments, which a uniform voxel grid cannot afford).
+        act_peec = extract_menu.addAction("Extract R, L with PyPEEC (automatic)...")
+        act_peec.triggered.connect(self._extract_with_pypeec)
+        act_pv = extract_menu.addAction("View Current Density in ParaView...")
+        act_pv.triggered.connect(self._view_fields_in_paraview)
+        act_pv_path = extract_menu.addAction("Set ParaView Executable Path...")
+        act_pv_path.triggered.connect(self._set_paraview_path)
+        extract_menu.addSeparator()
+        act_op = extract_menu.addAction("Operating Point from Current Waveforms (losses, J, voltage drop)...")
+        act_op.triggered.connect(self._run_operating_point)
+        act_anim = extract_menu.addAction("Remake Operating-Point Animation (other number of frames)...")
+        act_anim.triggered.connect(self._remake_op_animation)
+        fh_menu = extract_menu.addMenu("FastHenry (manual cross-check)")
+        act_fasthenry = fh_menu.addAction("Generate FastHenry Deck (R, L)...")
+        act_fasthenry.triggered.connect(self._generate_fasthenry_deck)
+        act_set_fh_path = fh_menu.addAction("Set FastHenry Executable Path...")
+        act_set_fh_path.triggered.connect(self._set_fasthenry_path)
+        act_run_fh = fh_menu.addAction("Run FastHenry")
+        act_run_fh.triggered.connect(self._run_fasthenry)
+
+        extract_menu.addSeparator()
+        act_elmer_case = extract_menu.addAction("Generate Elmer Case (C)...")
+        act_elmer_case.triggered.connect(self._generate_elmer_case)
+        act_set_gmsh_path = extract_menu.addAction("Set Gmsh Executable Path...")
+        act_set_gmsh_path.triggered.connect(self._set_gmsh_path)
+        act_open_gmsh = extract_menu.addAction("Open Mesh in Gmsh")
+        act_open_gmsh.triggered.connect(self._open_mesh_in_gmsh)
+        act_set_elmer_dir = extract_menu.addAction("Set Elmer Bin Directory...")
+        act_set_elmer_dir.triggered.connect(self._set_elmer_bin_dir)
+        act_run_elmer = extract_menu.addAction("Run Elmer (Convert + Solve)")
+        act_run_elmer.triggered.connect(self._run_elmer)
+        act_label_c = extract_menu.addAction("Write Labeled Capacitance Matrix...")
+        act_label_c.triggered.connect(self._write_labeled_cmatrix_action)
+
+        spice_menu = m.addMenu("&SPICE")
+        act_spice = spice_menu.addAction("Generate SPICE Subcircuit (R+L+C)...")
+        act_spice.triggered.connect(self._generate_spice_subcircuit)
+
+    # ------------------------------------------------------- left panel
+    def _build_left_panel(self) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+
+        layout.addWidget(QLabel("<b>Mode</b>"))
+        self.mode_group = QButtonGroup(panel)
+        rb_select = QRadioButton("Select / inspect")
+        rb_point = QRadioButton("Define point port (click a pad/via for C extraction)")
+        rb_edge = QRadioButton("Define edge port (click two points for R/L extraction)")
+        rb_comp = QRadioButton("Place component (click its two pads: capacitor, resistor ...)")
+        rb_drive = QRadioButton("Place current terminal (click a pad where current enters / leaves)")
+        rb_select.setChecked(True)
+        for rb, mode in ((rb_select, MODE_SELECT), (rb_point, MODE_PORT_POINT), (rb_edge, MODE_PORT_EDGE),
+                         (rb_comp, MODE_COMPONENT), (rb_drive, MODE_DRIVE)):
+            self.mode_group.addButton(rb)
+            rb.toggled.connect(lambda checked, mo=mode: self.canvas.set_mode(mo) if checked else None)
+            layout.addWidget(rb)
+
+        layout.addWidget(QLabel("<b>Layers</b> (select a row to bring it to front)"))
+        self.layers_list = QListWidget()
+        self.layers_list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.layers_list.itemChanged.connect(self._on_layer_item_changed)
+        self.layers_list.currentItemChanged.connect(self._on_layer_selection_changed)
+        layout.addWidget(self.layers_list, 1)
+
+        layout.addWidget(QLabel("<b>Nets</b>"))
+        self.net_list = QListWidget()
+        self.net_list.currentTextChanged.connect(self._on_net_list_selected)
+        layout.addWidget(self.net_list, 2)
+
+        hint = QLabel(
+            "<i>Pours/zones aren't auto-tagged with a net (Gerber region "
+            "objects carry no net attribute, and IPC-356 is point-based). "
+            "Click a pour on the canvas, pick its net below, then Assign.</i>")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        assign_row = QHBoxLayout()
+        self.assign_net_combo = QComboBox()
+        self.assign_net_combo.setEditable(True)
+        assign_btn = QPushButton("Assign net to selection")
+        assign_btn.clicked.connect(self._assign_net_to_selection)
+        assign_row.addWidget(self.assign_net_combo, 1)
+        assign_row.addWidget(assign_btn)
+        layout.addLayout(assign_row)
+
+        return panel
+
+    # ------------------------------------------------------ right panel
+    def _build_right_panel(self) -> QWidget:
+        tabs = QTabWidget()
+
+        info_tab = QWidget(); info_layout = QVBoxLayout(info_tab)
+        self.info_text = QTextEdit(); self.info_text.setReadOnly(True)
+        info_layout.addWidget(self.info_text)
+        tabs.addTab(info_tab, "Selection")
+
+        ports_tab = QWidget(); ports_layout = QVBoxLayout(ports_tab)
+        self.ports_table = QTableWidget(0, 4)
+        self.ports_table.setHorizontalHeaderLabels(["Name", "Net", "Kind", "Location"])
+        self.ports_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        ports_layout.addWidget(self.ports_table)
+        remove_port_btn = QPushButton("Remove selected port")
+        remove_port_btn.clicked.connect(self._remove_selected_port)
+        ports_layout.addWidget(remove_port_btn)
+        tabs.addTab(ports_tab, "Ports")
+
+        op_tab = QWidget(); op_layout = QVBoxLayout(op_tab)
+        op_layout.addWidget(QLabel("<b>Components</b> (operating-point solve)"))
+        self.comp_table = QTableWidget(0, 4)
+        self.comp_table.setHorizontalHeaderLabels(["Name", "Side", "Model", "Pads"])
+        self.comp_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.comp_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.comp_table.setToolTip("Double-click a component to change its name, side or value.")
+        self.comp_table.cellDoubleClicked.connect(lambda r, _c: self._edit_components([r]))
+        op_layout.addWidget(self.comp_table, 2)
+        row_c = QHBoxLayout()
+        ed_comp = QPushButton("Edit selected...")
+        ed_comp.setToolTip("One component: name, side and value. Several selected: the value is applied to all.")
+        ed_comp.clicked.connect(lambda: self._edit_components(
+            sorted({i.row() for i in self.comp_table.selectedIndexes()})))
+        rm_comp = QPushButton("Remove selected components")
+        rm_comp.clicked.connect(self._remove_selected_components)
+        row_c.addWidget(ed_comp)
+        row_c.addWidget(rm_comp)
+        op_layout.addLayout(row_c)
+        op_layout.addWidget(QLabel("<b>Current terminals</b>"))
+        self.drive_table = QTableWidget(0, 3)
+        self.drive_table.setHorizontalHeaderLabels(["Name", "0 V reference", "Pads"])
+        self.drive_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        op_layout.addWidget(self.drive_table, 1)
+        row = QHBoxLayout()
+        rm_drive = QPushButton("Remove selected terminals")
+        rm_drive.clicked.connect(self._remove_selected_drives)
+        tog = QPushButton("Toggle 0 V reference")
+        tog.clicked.connect(self._toggle_reference)
+        row.addWidget(rm_drive)
+        row.addWidget(tog)
+        op_layout.addLayout(row)
+        tabs.addTab(op_tab, "Operating point")
+
+        return tabs
+
+    # ------------------------------------------------------------ import
+    def _import_fab_folder(self):
+        directory = QFileDialog.getExistingDirectory(self, "Select folder with Gerbers + Excellon files")
+        if not directory:
+            return
+        self._import_directory(directory, None)
+
+    def _import_directory(self, directory: str, overrides):
+        """Import; when a file's role cannot be decided (or the user asks) show the mapping dialog."""
+        while True:
+            try:
+                model = load_fab_outputs(directory, overrides)
+                break
+            except FabMappingNeeded as need:
+                dlg = LayerMappingDialog(need.files, self, f"Could not decide automatically: {need}.")
+                if dlg.exec() != QDialog.Accepted:
+                    return
+                overrides = dlg.overrides()
+            except Exception as exc:                                    # noqa: BLE001
+                QMessageBox.critical(self, "Import failed", f"Could not load fab outputs:\n{exc}")
+                return
+        self.model = model
+        self._refresh_all()
+        roles = [r for r in model.import_report if r[2] and r[2] != "ignore"]
+        self.statusBar().showMessage(
+            f"Loaded {len(self.model.features)} copper features, {len(self.model.vias)} vias, "
+            f"{len(self.model.net_names())} nets from {directory} ({len(roles)} files used; "
+            f"File > Check / Edit Layer Mapping shows which is which)")
+
+    def _edit_layer_mapping(self):
+        directory = self.model.source_dir
+        if not directory:
+            QMessageBox.information(self, "Nothing imported", "Import a fabrication folder first.")
+            return
+        files = scan_folder(directory)
+        current = {r[0]: r[2] for r in self.model.import_report}
+        for f in files:
+            if current.get(f.name):
+                f.role = current[f.name]
+        dlg = LayerMappingDialog(files, self, "Current mapping of the imported folder (change and press Import "
+                                              "to re-import; stackup and ports of the current model are kept only "
+                                              "if you save and reload the annotations).")
+        if dlg.exec() == QDialog.Accepted:
+            self._import_directory(directory, dlg.overrides())
+
+    def _import_netlist(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select IPC-356 netlist file", filter="IPC-356 (*.ipc *.d356 *.356 *.net);;All files (*)")
+        if not path:
+            return
+        try:
+            load_netlist(self.model, path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Netlist import failed", f"{exc}")
+            return
+        self._refresh_all()
+        self.statusBar().showMessage(f"Applied netlist {os.path.basename(path)}: {len(self.model.net_names())} nets")
+
+    def _edit_stackup(self):
+        dlg = StackupDialog(self.model.stackup, self)
+        if dlg.exec() == QDialog.Accepted:
+            self.model.stackup = dlg.result_stackup()
+            self.model.resolve_stackup_z()
+            self.statusBar().showMessage(f"Stackup updated: {len(self.model.stackup)} layers")
+
+    def _export_json(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Save annotations", filter="JSON (*.json)")
+        if not path:
+            return
+        # Geometry regenerates identically from the same Gerber/Excellon
+        # files, so only the manual annotations need to survive an app
+        # restart: stackup, ports, and any net a user manually assigned to a
+        # zone/pour (those never auto-tag, see the Nets panel hint). uid is
+        # stable across re-imports of the same folder since it's assigned in
+        # a fixed iteration order, so re-applying by uid on reload is safe.
+        zone_overrides = [{"uid": f.uid, "net_name": f.net_name}
+                           for f in self.model.features if f.is_zone and f.net_name is not None]
+        data = {
+            "source_dir": self.model.source_dir,
+            "netlist_path": self.model.netlist_path,
+            "stackup": [dataclasses.asdict(l) for l in self.model.stackup],
+            "ports": [dataclasses.asdict(p) for p in self.model.ports],
+            "components": [dataclasses.asdict(c) for c in self.model.components],
+            "drive_terminals": [dataclasses.asdict(d) for d in self.model.drive_terminals],
+            "zone_net_overrides": zone_overrides,
+        }
+        with open(path, "w") as fh:
+            json.dump(data, fh, indent=2)
+        self.statusBar().showMessage(f"Saved annotations to {path}")
+
+    def _import_annotations(self):
+        if not self.model.features and not self.model.vias:
+            QMessageBox.information(self, "Import Fab Outputs first",
+                                     "Load the same Gerber/Excellon folder these annotations were "
+                                     "saved from before loading annotations, so uids line up.")
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Load annotations", filter="JSON (*.json)")
+        if not path:
+            return
+        with open(path) as fh:
+            data = json.load(fh)
+
+        self.model.stackup = [StackupLayer(**d) for d in data.get("stackup", [])]
+        self.model.resolve_stackup_z()
+        self.model.ports = [Port(**d) for d in data.get("ports", [])]
+        self.model.components = [Component(**d) for d in data.get("components", [])]
+        self.model.drive_terminals = [DriveTerminal(**d) for d in data.get("drive_terminals", [])]
+
+        by_uid = {f.uid: f for f in self.model.features}
+        applied, missing = 0, 0
+        for entry in data.get("zone_net_overrides", []):
+            feat = by_uid.get(entry["uid"])
+            if feat is not None:
+                feat.net_name = entry["net_name"]
+                applied += 1
+            else:
+                missing += 1
+
+        self._refresh_all()
+        msg = f"Loaded annotations: {len(self.model.ports)} ports, {applied} zone net(s) applied"
+        if missing:
+            msg += f", {missing} zone override(s) had no matching uid (re-import produced different geometry?)"
+        self.statusBar().showMessage(msg)
+
+    def _generate_fasthenry_deck(self):
+        try:
+            dlg = FastHenrySettingsDialog(self.model, self)
+        except DeckBuildError as exc:
+            QMessageBox.critical(self, "Cannot generate deck", str(exc))
+            return
+        if dlg.exec() != QDialog.Accepted:
+            return
+        try:
+            deck_text, warnings = generate_fasthenry_deck(self.model, dlg.settings())
+        except DeckBuildError as exc:
+            QMessageBox.critical(self, "Cannot generate deck", str(exc))
+            return
+
+        if warnings:
+            msg = "\n\n".join(w.message for w in warnings)
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle("Deck generated with warnings")
+            box.setText(f"{len(warnings)} warning(s) -- review before trusting the result:")
+            box.setDetailedText(msg)
+            box.exec()
+
+        path, _ = QFileDialog.getSaveFileName(self, "Save FastHenry deck", filter="FastHenry input (*.inp)")
+        if not path:
+            return
+        with open(path, "w") as fh:
+            fh.write(deck_text)
+        self._last_deck_path = path
+        self.statusBar().showMessage(f"Wrote FastHenry deck to {path}")
+
+    def _extract_with_pypeec(self):
+        try:
+            dlg = PeecSettingsDialog(self.model, self)
+        except (PeecBuildError, DeckBuildError) as exc:
+            QMessageBox.critical(self, "Cannot set up the extraction", str(exc))
+            return
+        if dlg.exec() != QDialog.Accepted or dlg.case() is None:
+            return
+        out_dir = QFileDialog.getExistingDirectory(
+            self, "Folder for the PyPEEC case and its result (Zc.mat)",
+            os.path.dirname(self._last_zc_path) if self._last_zc_path else (self.model.source_dir or ""))
+        if not out_dir:
+            return
+        case = dlg.case()
+        run = PeecRunDialog(case, out_dir, n_jobs=dlg.n_jobs(), max_gb=dlg.max_gb_value(),
+                            export_fields=dlg.export_fields(), field_drives=dlg.field_drives(), parent=self)
+        ok = run.exec() == QDialog.Accepted
+        res = run.result or {}
+        if not ok:
+            if res.get("status") not in (None, "cancelled"):
+                QMessageBox.critical(self, "PyPEEC extraction did not finish",
+                                     f"{res.get('status')}: {res.get('message', '')}")
+            self.statusBar().showMessage(f"PyPEEC extraction: {res.get('status', 'cancelled')}")
+            return
+        zc = os.path.join(out_dir, "Zc.mat")
+        self._last_zc_path = zc
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Information)
+        box.setWindowTitle("PyPEEC extraction finished")
+        g = res.get("grid", {})
+        box.setText(
+            f"Wrote {zc}\n\n"
+            f"{summarize_zc(zc, case.port_names)}\n\n"
+            f"Grid {g.get('nx')} x {g.get('ny')} x {g.get('nz')}, {res.get('n_sweeps')} sweeps in "
+            f"{res.get('solve_s', 0):.0f} s, peak memory {res.get('peak_gb', 0):.1f} GB; largest mismatch between "
+            f"Z[i][j] and Z[j][i]: {100 * res.get('asymmetry', 0):.2g} %.\n"
+            f"Next: SPICE > Generate SPICE Subcircuit (it will offer this Zc.mat)."
+            + (f"\n\nCurrent-density and voltage maps: {os.path.join(out_dir, 'fields')}" if res.get("fields") else ""))
+        font = box.font()
+        font.setFamily("Consolas")
+        box.setFont(font)
+        if res.get("notes"):
+            box.setDetailedText("\n\n".join(res["notes"]))
+        pv_btn = box.addButton("Open maps in ParaView", QMessageBox.ActionRole) if res.get("fields") else None
+        box.addButton(QMessageBox.Ok)
+        box.exec()
+        self.statusBar().showMessage(f"PyPEEC extraction finished: {zc}")
+        if pv_btn is not None and box.clickedButton() is pv_btn:
+            self._open_paraview(os.path.join(out_dir, "fields"))
+
+    # ------------------------------------------------------- ParaView (current-density maps)
+    def _paraview_exe(self) -> str:
+        from .peec_fields import find_paraview
+        exe = self._settings.value("paraview_exe_path", "") or ""
+        if exe and os.path.isfile(exe):
+            return exe
+        exe = find_paraview()
+        if exe:
+            self._settings.setValue("paraview_exe_path", exe)
+        return exe
+
+    def _set_paraview_path(self):
+        current = self._paraview_exe()
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select paraview.exe", os.path.dirname(current) if current else "",
+            filter="Executable (*.exe);;All files (*)")
+        if path:
+            self._settings.setValue("paraview_exe_path", path)
+            self.statusBar().showMessage(f"ParaView executable set to {path}")
+
+    def _view_fields_in_paraview(self):
+        start = os.path.join(os.path.dirname(self._last_zc_path), "fields") if self._last_zc_path else ""
+        folder = QFileDialog.getExistingDirectory(
+            self, "Folder with the maps ('fields' or 'op' inside a PyPEEC run folder)", start)
+        if folder:
+            for sub in ("fields", "op"):
+                if not os.path.isfile(os.path.join(folder, "open_in_paraview.py")) and \
+                        os.path.isfile(os.path.join(folder, sub, "open_in_paraview.py")):
+                    folder = os.path.join(folder, sub)
+            self._open_paraview(folder)
+
+    def _open_paraview(self, folder: str, script_name: str = "open_in_paraview.py"):
+        script = os.path.join(folder, script_name)
+        if not os.path.isfile(script):
+            QMessageBox.warning(self, "No maps in this folder",
+                                f"{folder} has no open_in_paraview.py. Maps are written by a PyPEEC extraction with "
+                                f"'Write current-density and voltage maps for ParaView' checked.")
+            return
+        exe = self._paraview_exe()
+        if not exe:
+            QMessageBox.information(self, "ParaView not found",
+                                    "ParaView was not found under C:\\Program Files. Install it (paraview.org, free) "
+                                    "or use Extract > Set ParaView Executable Path...")
+            return
+        ok = QProcess.startDetached(exe, [f"--script={script}"], folder)
+        ok = ok[0] if isinstance(ok, tuple) else ok
+        self.statusBar().showMessage(f"ParaView started with {script}" if ok else f"Could not start {exe}")
+
+    def _set_fasthenry_path(self):
+        current = self._settings.value("fasthenry_exe_path", "")
+        start_dir = os.path.dirname(current) if current else ""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select FastHenry2 executable", start_dir,
+            filter="Executable (*.exe);;All files (*)")
+        if not path:
+            return
+        self._settings.setValue("fasthenry_exe_path", path)
+        self.statusBar().showMessage(f"FastHenry executable set to {path}")
+
+    def _run_fasthenry(self):
+        exe_path = self._settings.value("fasthenry_exe_path", "")
+        if not exe_path or not os.path.isfile(exe_path):
+            QMessageBox.information(
+                self, "Set FastHenry path first",
+                "No valid FastHenry executable is configured yet -- "
+                "use Extract > Set FastHenry Executable Path... first.")
+            return
+
+        # Don't ask for the .inp file here: FastHenry's own Run Menu already
+        # has an input-file field (pre-filled from whatever's passed on the
+        # command line) with its own Browse button, so a second file picker
+        # in this app was pure redundancy. Use the deck this session last
+        # generated, if any; otherwise launch bare and let FastHenry's own
+        # dialog take it from there.
+        args = [self._last_deck_path] if self._last_deck_path else []
+        work_dir = os.path.dirname(self._last_deck_path) if self._last_deck_path else ""
+
+        ok = QProcess.startDetached(exe_path, args, work_dir)
+        if ok:
+            what = self._last_deck_path or "(no deck pre-selected -- use its Browse button)"
+            self.statusBar().showMessage(f"Launched FastHenry: {what}")
+        else:
+            QMessageBox.critical(self, "Launch failed", f"Could not start:\n{exe_path}")
+
+    def _generate_elmer_case(self):
+        point_ports = [p for p in self.model.ports if p.kind == "point"]
+        out_dir = QFileDialog.getExistingDirectory(self, "Select output directory for Elmer case")
+        if not out_dir:
+            return
+        try:
+            msh_path, net_tag, body_tag, region_by_label, warnings = build_elmer_geometry(
+                self.model, point_ports, out_dir, mesh_name="board")
+        except ElmerBuildError as exc:
+            QMessageBox.critical(self, "Cannot generate Elmer case", str(exc))
+            return
+
+        sif_text = build_elmer_sif("board", net_tag, body_tag, region_by_label)
+        sif_path = os.path.join(out_dir, "case.sif")
+        with open(sif_path, "w") as fh:
+            fh.write(sif_text)
+
+        self._last_elmer_case_dir = out_dir
+        self._last_elmer_mesh_path = msh_path
+
+        if warnings:
+            msg = "\n\n".join(w.message for w in warnings)
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle("Elmer case generated with warnings")
+            box.setText(f"{len(warnings)} warning(s) -- review before trusting the result:")
+            box.setDetailedText(msg)
+            box.exec()
+
+        self.statusBar().showMessage(
+            f"Wrote Elmer case to {out_dir} (mesh: {os.path.basename(msh_path)}, sif: case.sif)")
+
+    def _set_gmsh_path(self):
+        current = self._settings.value("gmsh_exe_path", "")
+        start_dir = os.path.dirname(current) if current else ""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select Gmsh executable", start_dir,
+            filter="Executable (*.exe);;All files (*)")
+        if not path:
+            return
+        self._settings.setValue("gmsh_exe_path", path)
+        self.statusBar().showMessage(f"Gmsh executable set to {path}")
+
+    def _open_mesh_in_gmsh(self):
+        # Mesh generation itself never needs this -- it uses the `gmsh`
+        # Python package directly (already proven end-to-end). This is only
+        # for visually opening the generated mesh in Gmsh's own GUI, the
+        # same human-verification step FastHenry's Run Menu has always
+        # required, applied here by choice rather than necessity.
+        exe_path = self._settings.value("gmsh_exe_path", "")
+        if not exe_path or not os.path.isfile(exe_path):
+            QMessageBox.information(
+                self, "Set Gmsh path first",
+                "No valid Gmsh executable is configured yet -- "
+                "use Extract > Set Gmsh Executable Path... first.")
+            return
+        if not self._last_elmer_mesh_path or not os.path.isfile(self._last_elmer_mesh_path):
+            QMessageBox.information(self, "No mesh yet",
+                                     "Generate an Elmer case first (Extract > Generate Elmer Case).")
+            return
+        ok = QProcess.startDetached(exe_path, [self._last_elmer_mesh_path])
+        if ok:
+            self.statusBar().showMessage(f"Opened {self._last_elmer_mesh_path} in Gmsh")
+        else:
+            QMessageBox.critical(self, "Launch failed", f"Could not start:\n{exe_path}")
+
+    def _set_elmer_bin_dir(self):
+        current = self._settings.value("elmer_bin_dir", "")
+        path = QFileDialog.getExistingDirectory(
+            self, "Select Elmer bin directory (containing ElmerGrid.exe / ElmerSolver.exe)", current)
+        if not path:
+            return
+        self._settings.setValue("elmer_bin_dir", path)
+        self.statusBar().showMessage(f"Elmer bin directory set to {path}")
+
+    def _run_elmer(self):
+        bin_dir = self._settings.value("elmer_bin_dir", "")
+        grid_exe = os.path.join(bin_dir, "ElmerGrid.exe") if bin_dir else ""
+        solver_exe = os.path.join(bin_dir, "ElmerSolver.exe") if bin_dir else ""
+        if not bin_dir or not os.path.isfile(grid_exe) or not os.path.isfile(solver_exe):
+            QMessageBox.information(
+                self, "Set Elmer bin directory first",
+                "ElmerGrid.exe / ElmerSolver.exe not found -- "
+                "use Extract > Set Elmer Bin Directory... first.")
+            return
+        if not self._last_elmer_case_dir:
+            QMessageBox.information(self, "No case yet",
+                                     "Generate an Elmer case first (Extract > Generate Elmer Case).")
+            return
+
+        case_dir = self._last_elmer_case_dir
+        mesh_file = os.path.basename(self._last_elmer_mesh_path)
+        # Unlike FastHenry, ElmerSolver needs no interactive click-through
+        # for this case (Direct linear solver, no prompts), so it's run
+        # synchronously here and its actual output -- including the
+        # capacitance matrix -- is shown directly, rather than launched
+        # detached the way FastHenry's own GUI popup forced.
+        try:
+            grid_result = subprocess.run([grid_exe, "14", "2", mesh_file], cwd=case_dir,
+                                          capture_output=True, text=True, timeout=120)
+            solve_result = subprocess.run([solver_exe, "case.sif"], cwd=case_dir,
+                                           capture_output=True, text=True, timeout=300)
+        except Exception as exc:
+            QMessageBox.critical(self, "Run failed", str(exc))
+            return
+
+        output = ("=== ElmerGrid ===\n" + grid_result.stdout[-3000:] +
+                  "\n\n=== ElmerSolver ===\n" + solve_result.stdout[-6000:])
+        labeled = self._label_cmatrix_in(case_dir)
+        box = QMessageBox(self)
+        box.setWindowTitle("Elmer run complete")
+        box.setText("ElmerGrid + ElmerSolver finished -- see details for the capacitance matrix output."
+                    + (f"\n\nLabeled capacitance matrix: {labeled}" if labeled else ""))
+        box.setDetailedText(output)
+        box.exec()
+
+    @staticmethod
+    def _find_mesh_names(case_dir: str):
+        for entry in sorted(os.listdir(case_dir)):
+            cand = os.path.join(case_dir, entry, "mesh.names")
+            if os.path.isfile(cand):
+                return cand
+        return None
+
+    def _label_cmatrix_in(self, case_dir: str):
+        """cmatrix_labeled.txt next to case_dir/cmatrix.txt (None if it can't be made)."""
+        cmatrix = os.path.join(case_dir, "cmatrix.txt")
+        names = self._find_mesh_names(case_dir)
+        if not os.path.isfile(cmatrix) or names is None:
+            return None
+        try:
+            return write_labeled_cmatrix(cmatrix, names)
+        except Exception:                                   # noqa: BLE001 -- a convenience copy only
+            return None
+
+    def _write_labeled_cmatrix_action(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select Elmer's cmatrix.txt", self._last_elmer_case_dir or "",
+            filter="Elmer capacitance matrix (cmatrix.txt);;All files (*)")
+        if not path:
+            return
+        out = self._label_cmatrix_in(os.path.dirname(path))
+        if out is None:
+            QMessageBox.critical(
+                self, "Cannot label the matrix",
+                "Needs a cmatrix.txt with the ElmerGrid mesh folder (containing mesh.names) beside it.")
+            return
+        self.statusBar().showMessage(f"Wrote {out}")
+        QMessageBox.information(self, "Labeled capacitance matrix", f"Wrote {out}")
+
+    def _generate_spice_subcircuit(self):
+        edge_ports = [p for p in self.model.ports if p.kind == "edge"]
+        if not edge_ports:
+            QMessageBox.information(
+                self, "No edge ports",
+                "Define at least one edge port (R/L extraction) before generating a "
+                "SPICE subcircuit -- each becomes a 2-terminal port in the output.")
+            return
+        # Edge ports created before net resolution was added at edge-port
+        # creation time carry net_name=None in memory -- resolve from their
+        # own click points here rather than forcing the user to redefine
+        # every port after an app restart.
+        for p in edge_ports:
+            if not p.net_name and len(p.points) >= 2:
+                p.net_name = (self.model.net_at_point(*p.points[0])
+                              or self.model.net_at_point(*p.points[1]))
+        missing_net = [p.name for p in edge_ports if not p.net_name]
+        if missing_net:
+            QMessageBox.critical(
+                self, "Edge port(s) missing a net",
+                "These edge ports have no resolved net, so they can't be matched to "
+                "FastHenry's Zc.mat rows or Elmer's capacitance matrix:\n" +
+                "\n".join(missing_net))
+            return
+
+        start_dir = self._last_zc_path or (os.path.dirname(self._last_deck_path) if self._last_deck_path else "")
+        zc_path, _ = QFileDialog.getOpenFileName(
+            self, "Select the R/L result: Zc.mat (from the PyPEEC extraction, or from FastHenry)",
+            start_dir, filter="Impedance matrix (Zc.mat);;All files (*)")
+        if not zc_path:
+            return
+
+        case_dir = QFileDialog.getExistingDirectory(
+            self, "Select Elmer case directory (containing cmatrix.txt)",
+            self._last_elmer_case_dir or "")
+        if not case_dir:
+            return
+        cmatrix_path = os.path.join(case_dir, "cmatrix.txt")
+        if not os.path.isfile(cmatrix_path):
+            QMessageBox.critical(self, "cmatrix.txt not found",
+                                  f"No cmatrix.txt in {case_dir} -- run Elmer first.")
+            return
+        mesh_names_path = None
+        if self._last_elmer_mesh_path:
+            mesh_name = os.path.splitext(os.path.basename(self._last_elmer_mesh_path))[0]
+            candidate = os.path.join(case_dir, mesh_name, "mesh.names")
+            if os.path.isfile(candidate):
+                mesh_names_path = candidate
+        if mesh_names_path is None:
+            for entry in os.listdir(case_dir):
+                candidate = os.path.join(case_dir, entry, "mesh.names")
+                if os.path.isfile(candidate):
+                    mesh_names_path = candidate
+                    break
+        if mesh_names_path is None:
+            QMessageBox.critical(self, "mesh.names not found",
+                                  f"Could not find a mesh.names under {case_dir} -- "
+                                  f"run ElmerGrid (part of Run Elmer) first.")
+            return
+
+        out_path, _ = QFileDialog.getSaveFileName(
+            self, "Save SPICE subcircuit", filter="SPICE subcircuit (*.sub *.cir);;All files (*)")
+        if not out_path:
+            return
+
+        # Name of the .SUBCKT. It defaults to one derived from the file name because QSpice
+        # silently gives EVERY instance the last of two same-named definitions, so two
+        # extracted models (say two versions) in one schematic need different names.
+        subckt_name = suggest_subckt_name(out_path)
+        while True:
+            subckt_name, ok = QInputDialog.getText(
+                self, "Subcircuit name",
+                "Name of the .SUBCKT in the file (your schematic symbol refers to it).\n"
+                "Use a different name for every extracted model placed in one schematic:",
+                text=subckt_name)
+            if not ok:
+                return
+            subckt_name = subckt_name.strip()
+            if valid_subckt_name(subckt_name):
+                break
+            QMessageBox.warning(self, "Invalid name",
+                                "Use letters, digits and underscores only, and don't start with a digit.")
+
+        # Every port pair costs two helper ladders, so the model grows as N^2 with the port count.
+        # Pairs whose coupling stays below this at every frequency are dropped (both directions).
+        # The dropped coupling is the error introduced for that pair. Only worth asking with >= 3 ports.
+        prune_below = DEFAULT_PRUNE_BELOW
+        if len(edge_ports) >= 3:
+            pct, ok = QInputDialog.getDouble(
+                self, "Coupling pruning",
+                "Drop port-to-port couplings that stay weaker than this (% of sqrt(Zii*Zjj), at every\n"
+                "frequency). The dropped coupling is the error you accept for that pair; 0 keeps them all:",
+                prune_below * 100, 0.0, 100.0, 2)
+            if not ok:
+                return
+            prune_below = pct / 100.0
+
+        # Elmer gives one capacitance per net pair. Lumped at one pin pair it is wrong for a plane with
+        # several terminals (a capacitor bank, a diode, a load): spread it over the overlap area instead,
+        # each share connected between the two ports' pins nearest to it.
+        distribute_cap = QMessageBox.question(
+            self, "Coupling capacitance",
+            "Distribute each net-to-net capacitance over the ports by the nearest-terminal share of the "
+            "overlap area?\n\nYes: capacitor slices between the closest port pins (recommended for planes "
+            "with several terminals).\nNo: one lumped capacitor at each net's first port.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) == QMessageBox.Yes
+
+        try:
+            freqs, mats = parse_zc_mat(zc_path)
+            cap = parse_cmatrix(cmatrix_path, mesh_names_path)
+            port_defs = [(p.name, p.net_name, p.points) for p in edge_ports]
+            cap_slices = None
+            if distribute_cap:
+                alloc = allocate_capacitance(self.model, port_defs, cap)
+                cap_slices = alloc.slices
+            subckt_text, warnings, fit_report = build_spice_subcircuit(
+                port_defs, freqs, mats, cap, subckt_name=subckt_name, prune_below=prune_below,
+                cap_slices=cap_slices)
+            if distribute_cap:
+                fit_report += [f"Capacitance note: {n}" for n in alloc.notes]
+        except SpiceGenError as exc:
+            QMessageBox.critical(self, "Cannot generate SPICE subcircuit", str(exc))
+            return
+
+        with open(out_path, "w") as fh:
+            fh.write(subckt_text)
+
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning if warnings else QMessageBox.Information)
+        box.setWindowTitle("SPICE subcircuit generated")
+        box.setText(f"Wrote {out_path}\nSubcircuit name: {subckt_name}\n\n" + "\n".join(fit_report))
+        if warnings:
+            box.setDetailedText("\n\n".join(w.message for w in warnings))
+        box.exec()
+        self.statusBar().showMessage(f"Wrote SPICE subcircuit to {out_path}")
+        self.statusBar().showMessage(f"Ran Elmer in {case_dir}")
+
+    # -------------------------------------------------------------- UI
+    def _refresh_all(self):
+        self.canvas.load_model(self.model)
+
+        self.layers_list.blockSignals(True)
+        self.layers_list.clear()
+        for layer in self.model.layers():
+            item = QListWidgetItem(layer)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked)
+            self.layers_list.addItem(item)
+        self.layers_list.blockSignals(False)
+        if self.layers_list.count():
+            self.layers_list.setCurrentRow(0)
+
+        self.net_list.clear()
+        for net in self.model.net_names():
+            self.net_list.addItem(QListWidgetItem(net))
+
+        self.assign_net_combo.clear()
+        self.assign_net_combo.addItems(self.model.net_names())
+
+        self._refresh_ports_table()
+        self._refresh_op_tables()
+
+    def _refresh_op_tables(self):
+        from .components import describe
+        self.comp_table.setRowCount(0)
+        for c in self.model.components:
+            r = self.comp_table.rowCount()
+            self.comp_table.insertRow(r)
+            for k, v in enumerate((c.name, c.side, describe(c.model),
+                                   " - ".join(f"({x:.2f}, {y:.2f})" for x, y in c.pads))):
+                self.comp_table.setItem(r, k, QTableWidgetItem(v))
+        self.drive_table.setRowCount(0)
+        for d in self.model.drive_terminals:
+            r = self.drive_table.rowCount()
+            self.drive_table.insertRow(r)
+            for k, v in enumerate((d.name, "yes" if d.reference else "",
+                                   ", ".join(f"({x:.2f}, {y:.2f})" for x, y in d.points))):
+                self.drive_table.setItem(r, k, QTableWidgetItem(v))
+        self.canvas.set_markers(self.model.components, self.model.drive_terminals)
+
+    def _edit_components(self, rows):
+        rows = [r for r in rows if 0 <= r < len(self.model.components)]
+        if not rows:
+            QMessageBox.information(self, "Edit component", "Select a component in the table first.")
+            return
+        first = self.model.components[rows[0]]
+        sides = [s for s in self._pad_sides(*first.pads[0]) if s in self._pad_sides(*first.pads[1])] or [first.side]
+        if first.side not in sides:
+            sides.append(first.side)
+        dlg = ComponentDialog(first.name, first.side, sides, first.model, self)
+        if len(rows) > 1:
+            dlg.setWindowTitle(f"Value for the {len(rows)} selected components")
+            dlg.name.setEnabled(False)
+            dlg.side.setEnabled(False)
+        else:
+            dlg.setWindowTitle(f"Edit {first.name}")
+        if dlg.exec() != QDialog.Accepted:
+            return
+        model = dlg.model()
+        for r in rows:
+            self.model.components[r].model = dict(model)
+        if len(rows) == 1:
+            first.name = dlg.name.text().strip() or first.name
+            first.side = dlg.side.currentText()
+        self._last_comp_model = model
+        self._refresh_op_tables()
+        from .components import describe
+        self.statusBar().showMessage(f"Changed {len(rows)} component(s): {describe(model)}")
+
+    def _remove_selected_components(self):
+        for r in sorted({i.row() for i in self.comp_table.selectedIndexes()}, reverse=True):
+            if 0 <= r < len(self.model.components):
+                del self.model.components[r]
+        self._refresh_op_tables()
+
+    def _remove_selected_drives(self):
+        for r in sorted({i.row() for i in self.drive_table.selectedIndexes()}, reverse=True):
+            if 0 <= r < len(self.model.drive_terminals):
+                del self.model.drive_terminals[r]
+        self._refresh_op_tables()
+
+    def _toggle_reference(self):
+        for r in {i.row() for i in self.drive_table.selectedIndexes()}:
+            if 0 <= r < len(self.model.drive_terminals):
+                d = self.model.drive_terminals[r]
+                d.reference = not d.reference
+        self._refresh_op_tables()
+
+    def _pad_sides(self, x, y):
+        """Outer copper layers ('top' / 'bottom') that have a pad at (x, y)."""
+        from .pypeec_gen import _copper_index, _pad_shape
+        keys = sorted(set(self.model.layers()), key=lambda k: _copper_index(k, max(1, len(
+            [l for l in self.model.stackup if l.kind == "copper"]))))
+        out = []
+        for side, key in (("top", keys[0]), ("bottom", keys[-1])):
+            g, net = _pad_shape(self.model, x, y, key)
+            if g is not None and net and net != "N/C":
+                out.append(side)
+        return out
+
+    def _on_component_requested(self, x0, y0, x1, y1):
+        if not self.model.stackup:
+            QMessageBox.information(self, "Stackup first", "Set the board stackup (Edit > Board Stackup) first.")
+            return
+        p0 = self.model.pad_center_at_point(x0, y0) or (x0, y0)
+        p1 = self.model.pad_center_at_point(x1, y1) or (x1, y1)
+        sides = [s for s in self._pad_sides(*p0) if s in self._pad_sides(*p1)]
+        if not sides:
+            QMessageBox.warning(self, "No pads there", "Both clicks must land on pads (with a net) on the top or "
+                                                       "the bottom copper.")
+            return
+        front = self.canvas._front_layer or ""
+        side = "bottom" if ("bottom" in sides and front.startswith("bottom")) else sides[0]
+        n = len(self.model.components) + 1
+        while any(c.name == f"C{n}" for c in self.model.components):
+            n += 1
+        dlg = ComponentDialog(f"C{n}", side, sides, self._last_comp_model, self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        self._last_comp_model = dlg.model()
+        self.model.components.append(Component(dlg.name.text().strip(), [tuple(p0), tuple(p1)],
+                                               dlg.side.currentText(), dlg.model()))
+        self._refresh_op_tables()
+        self.statusBar().showMessage(f"Placed {dlg.name.text().strip()} ({len(self.model.components)} components)")
+
+    def _on_drive_requested(self, x, y):
+        net = self.model.net_at_point(x, y)
+        if net is None:
+            QMessageBox.warning(self, "No copper there", "Click a pad of a net.")
+            return
+        p = self.model.pad_center_at_point(x, y) or (x, y)
+        n = len(self.model.drive_terminals) + 1
+        dlg = DriveTerminalDialog(f"T{n}", [d.name for d in self.model.drive_terminals], self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        if dlg.target.currentIndex() > 0:
+            d = self.model.drive_terminals[dlg.target.currentIndex() - 1]
+            d.points.append(tuple(p))
+        else:
+            self.model.drive_terminals.append(DriveTerminal(dlg.name.text().strip() or f"T{n}", [tuple(p)],
+                                                            dlg.ref.isChecked()))
+        self._refresh_op_tables()
+
+    def _run_operating_point(self):
+        if not self.model.stackup:
+            QMessageBox.information(self, "Stackup first", "Set the board stackup (Edit > Board Stackup) first.")
+            return
+        dlg = OperatingPointDialog(self.model, self, self._last_op_csv, self._last_op_gen)
+        if dlg.exec() != QDialog.Accepted or dlg.case() is None:
+            return
+        self._last_op_csv = dlg.csv.text().strip()
+        self._last_op_gen = dlg.generator_spec()
+        out_dir = QFileDialog.getExistingDirectory(self, "Folder for the operating-point case and its results",
+                                                   os.path.dirname(self._last_op_csv))
+        if not out_dir:
+            return
+        case = dlg.case()
+        meta = {"op_frames": dlg.frames_value(), "op_waveform": dlg.input_waveform()}
+        if self._last_op_gen["active"]:              # keep the generated waveform with the results
+            from .waveforms import write_csv
+            meta["op_generator"] = dict(self._last_op_gen)
+            name, k = "generated_waveform.csv", 1
+            while os.path.exists(os.path.join(out_dir, name)):       # never overwrite an earlier one
+                k += 1
+                name = f"generated_waveform_{k}.csv"
+            try:
+                write_csv(os.path.join(out_dir, name), dlg._w)
+                meta["op_generator"]["csv"] = name
+            except OSError:
+                pass
+        run = PeecRunDialog(case, out_dir, n_jobs=dlg.n_jobs(), max_gb=dlg.max_gb_value(), parent=self,
+                            extra_meta=meta)
+        ok = run.exec() == QDialog.Accepted
+        res = run.result or {}
+        if not ok:
+            if res.get("status") not in (None, "cancelled"):
+                QMessageBox.critical(self, "Operating-point solve did not finish",
+                                     f"{res.get('status')}: {res.get('message', '')}")
+            return
+        op_dir = os.path.join(out_dir, "op")
+        try:
+            with open(os.path.join(op_dir, "op_report.txt")) as fh:
+                text = fh.read()
+        except OSError:
+            text = "(no report written)"
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Information)
+        box.setWindowTitle("Operating point finished")
+        box.setText(f"Results in {op_dir}\n\n" + "\n".join(text.splitlines()[:9]))
+        box.setDetailedText(text)
+        font = box.font()
+        font.setFamily("Consolas")
+        box.setFont(font)
+        self._last_op_dir = out_dir
+        pv_btn = box.addButton("Open maps in ParaView", QMessageBox.ActionRole)
+        an_btn = box.addButton("Open animation", QMessageBox.ActionRole)             if os.path.isfile(os.path.join(op_dir, "open_animation.py")) else None
+        box.addButton(QMessageBox.Ok)
+        box.exec()
+        if box.clickedButton() is pv_btn:
+            self._open_paraview(op_dir)
+        elif an_btn is not None and box.clickedButton() is an_btn:
+            self._open_paraview(op_dir, "open_animation.py")
+
+    def _remake_op_animation(self):
+        """Redo the operating-point maps with another number of animation frames, from the solution kept
+        by the run (python -m app.pypeec_run <folder> --post-only --frames N): no solving."""
+        from PySide6.QtWidgets import QApplication, QInputDialog, QProgressDialog
+        folder = QFileDialog.getExistingDirectory(self, "Operating-point run folder (holds solution.pkl.gz)",
+                                                  getattr(self, "_last_op_dir", "") or "")
+        if not folder:
+            return
+        if not os.path.isfile(os.path.join(folder, "solution.pkl.gz")):
+            QMessageBox.warning(self, "No kept solution", f"{folder} has no solution.pkl.gz (it is written by an "
+                                                         f"operating-point run).")
+            return
+        try:
+            with open(os.path.join(folder, "case.json")) as fh:
+                cur = int(json.load(fh).get("op_frames", 24))
+        except (OSError, ValueError):
+            cur = 24
+        n, ok = QInputDialog.getInt(self, "Animation frames", "Frames over one period (each is one map of the "
+                                    "board on disk):", max(cur, 1), 1, 500)
+        if not ok:
+            return
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.MergedChannels)
+        proc.setWorkingDirectory(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        wait = QProgressDialog(f"Writing {n} frames ...", None, 0, 0, self)
+        wait.setWindowTitle("Remaking the animation")
+        wait.setMinimumDuration(0)
+        wait.show()
+        proc.start(sys.executable, ["-m", "app.pypeec_run", folder, "--post-only", "--frames", str(n)])
+        while not proc.waitForFinished(100):
+            QApplication.processEvents()
+        wait.close()
+        log = bytes(proc.readAll()).decode("utf-8", "replace")
+        if proc.exitCode() != 0 or "post-processing redone" not in log:
+            QMessageBox.critical(self, "Remake failed", log[-2000:] or "no output")
+            return
+        self._last_op_dir = folder
+        msg = f"{n} frames written to {os.path.join(folder, 'op')}.\n\nOpen the animation in ParaView?"
+        if QMessageBox.question(self, "Animation ready", msg) == QMessageBox.Yes:
+            self._open_paraview(os.path.join(folder, "op"), "open_animation.py")
+
+    def _on_layer_item_changed(self, item: QListWidgetItem):
+        self.canvas.set_layer_visible(item.text(), item.checkState() == Qt.Checked)
+
+    def _on_layer_selection_changed(self, current: QListWidgetItem, previous: QListWidgetItem):
+        if current is not None:
+            self.canvas.bring_layer_to_front(current.text())
+
+    def _assign_net_to_selection(self):
+        if self._selected_obj is None:
+            QMessageBox.information(self, "No selection", "Click a pour/trace/pad/via on the canvas first.")
+            return
+        net_name = self.assign_net_combo.currentText().strip()
+        if not net_name:
+            return
+        self._selected_obj.net_name = net_name
+        self._refresh_all()
+        self.statusBar().showMessage(f"Assigned net '{net_name}' to uid {self._selected_obj.uid}")
+
+    def _refresh_ports_table(self):
+        self.ports_table.setRowCount(0)
+        for port in self.model.ports:
+            row = self.ports_table.rowCount()
+            self.ports_table.insertRow(row)
+            self.ports_table.setItem(row, 0, QTableWidgetItem(port.name))
+            self.ports_table.setItem(row, 1, QTableWidgetItem(port.net_name or ""))
+            self.ports_table.setItem(row, 2, QTableWidgetItem(port.kind))
+            loc = ", ".join(f"({x:.3f}, {y:.3f})" for x, y in port.points)
+            self.ports_table.setItem(row, 3, QTableWidgetItem(loc))
+
+    def _remove_selected_port(self):
+        rows = sorted({idx.row() for idx in self.ports_table.selectedIndexes()}, reverse=True)
+        for r in rows:
+            if 0 <= r < len(self.model.ports):
+                del self.model.ports[r]
+        self._refresh_ports_table()
+
+    # --------------------------------------------------------- canvas cb
+    def _on_net_clicked(self, net_name):
+        self.canvas.highlight_net(net_name)
+        if net_name:
+            items = self.net_list.findItems(net_name, Qt.MatchExactly)
+            if items:
+                self.net_list.setCurrentItem(items[0])
+
+    def _on_net_list_selected(self, net_name):
+        self.canvas.highlight_net(net_name or None)
+
+    def _on_feature_clicked(self, obj):
+        self._selected_obj = obj
+        lines = [f"uid: {obj.uid}", f"net: {getattr(obj, 'net_name', None)}"]
+        if hasattr(obj, "layer"):
+            lines.append(f"layer: {obj.layer}")
+            lines.append(f"kind: {obj.kind}")
+            lines.append(f"geom: {obj.geom}")
+            if obj.ref_des:
+                lines.append(f"ref_des: {obj.ref_des}")
+        else:
+            lines.append(f"via at ({obj.x:.4f}, {obj.y:.4f}) mm, drill {obj.drill_dia:.4f} mm, plated={obj.is_plated}")
+        self.info_text.setPlainText("\n".join(lines))
+
+    def _on_point_port_requested(self, x, y, obj):
+        net_name = getattr(obj, "net_name", None) if obj is not None else None
+        layer = getattr(obj, "layer", None) if obj is not None else None
+        default_name = f"PORT_{len(self.model.ports) + 1}"
+        name, ok = QInputDialog.getText(self, "Name this port", "Port name:", text=default_name)
+        if not ok or not name:
+            return
+        self.model.ports.append(Port(name=name, net_name=net_name, kind="point", points=[(x, y)], layer=layer))
+        self._refresh_ports_table()
+        self.statusBar().showMessage(f"Added point port '{name}' on net {net_name}")
+
+    def _on_edge_port_requested(self, x1, y1, x2, y2):
+        default_name = f"PORT_{len(self.model.ports) + 1}"
+        name, ok = QInputDialog.getText(self, "Name this edge port", "Port name:", text=default_name)
+        if not ok or not name:
+            return
+        # Resolved from the click points (not required by fasthenry_gen's own
+        # geometry-based port resolution, but needed to later match this port
+        # to a net name in spice_gen -- FastHenry's Zc.mat rows and Elmer's
+        # cmatrix.txt are both correlated to edge/point ports by net name).
+        net_a = self.model.net_at_point(x1, y1)
+        net_b = self.model.net_at_point(x2, y2)
+        net_name = net_a or net_b
+        self.model.ports.append(Port(name=name, net_name=net_name, kind="edge", points=[(x1, y1), (x2, y2)]))
+        self._refresh_ports_table()
+        if net_a and net_b and net_a != net_b:
+            self.statusBar().showMessage(
+                f"Added edge port '{name}' -- WARNING: endpoints resolved to different nets "
+                f"({net_a} vs {net_b}); using {net_name}")
+        else:
+            self.statusBar().showMessage(f"Added edge port '{name}' on net {net_name}")
