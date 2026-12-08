@@ -187,6 +187,8 @@ class MainWindow(QMainWindow):
         act_report.triggered.connect(self._make_op_report)
         act_thermal = extract_menu.addAction("Board Temperature from the Losses (Elmer)...")
         act_thermal.triggered.connect(self._run_thermal)
+        act_thermal_open = extract_menu.addAction("Open a Board-Temperature Result (maps, ParaView)...")
+        act_thermal_open.triggered.connect(self._open_thermal_result)
         fh_menu = extract_menu.addMenu("FastHenry (manual cross-check)")
         act_fasthenry = fh_menu.addAction("Generate FastHenry Deck (R, L)...")
         act_fasthenry.triggered.connect(self._generate_fasthenry_deck)
@@ -1284,8 +1286,37 @@ class MainWindow(QMainWindow):
         if proc.exitCode() != 0 or "THERMAL DONE" not in text:
             QMessageBox.critical(self, "Thermal run failed", text[-2500:] or "no output")
             return
+        self._show_thermal_result(out_dir, fallback=text[-2000:])
+
+    def _open_thermal_result(self):
+        """Pick a thermal_<case> folder (or the operating-point folder holding them) and show its result."""
+        start = getattr(self, "_last_thermal_dir", "") or getattr(self, "_last_op_dir", "") or ""
+        folder = QFileDialog.getExistingDirectory(
+            self, "Board-temperature result (a thermal_<case> folder, or the operating-point folder)", start)
+        if not folder:
+            return
+        if not os.path.isfile(os.path.join(folder, "thermal_report.txt")):
+            cases = sorted(d for d in os.listdir(folder)
+                           if os.path.isfile(os.path.join(folder, d, "thermal_report.txt")))
+            if not cases:
+                QMessageBox.warning(self, "No board-temperature result",
+                                    f"{folder} has no thermal_report.txt, and no thermal_<case> folder with one.\n"
+                                    f"Results are written by Extract > Board Temperature from the Losses (Elmer).")
+                return
+            if len(cases) == 1:
+                folder = os.path.join(folder, cases[0])
+            else:
+                pick, ok = QInputDialog.getItem(self, "Board temperature", "Case:", cases, 0, False)
+                if not ok:
+                    return
+                folder = os.path.join(folder, pick)
+        self._show_thermal_result(folder)
+
+    def _show_thermal_result(self, out_dir: str, fallback: str = ""):
+        """The report of a thermal case, with buttons for the PNG maps and the prepared ParaView view."""
+        self._last_thermal_dir = os.path.dirname(out_dir)
         rep = os.path.join(out_dir, "thermal_report.txt")
-        body = open(rep, encoding="utf-8").read() if os.path.exists(rep) else text[-2000:]
+        body = open(rep, encoding="utf-8").read() if os.path.exists(rep) else fallback
         box = QMessageBox(self)
         box.setWindowTitle("Board temperature")
         box.setText(f"Results in {out_dir}")
@@ -1297,9 +1328,14 @@ class MainWindow(QMainWindow):
         box.addButton(QMessageBox.Close)
         box.exec()
         if box.clickedButton() is open_btn:
-            os.startfile(os.path.join(out_dir, "temperature_layers.png"))
+            for f in ("temperature_layers.png", "temperature_board.png"):
+                if os.path.isfile(os.path.join(out_dir, f)):
+                    os.startfile(os.path.join(out_dir, f))
         elif box.clickedButton() is pv_btn:
-            self._open_paraview_file(os.path.join(out_dir, "thermal_grid.vtr"))
+            if os.path.isfile(os.path.join(out_dir, "open_in_paraview.py")):
+                self._open_paraview(out_dir)                 # prepared view (board, layers, isotherms)
+            else:                                            # results made before the script existed
+                self._open_paraview_file(os.path.join(out_dir, "thermal_grid.vtr"))
 
     def _on_layer_item_changed(self, item: QListWidgetItem):
         self.canvas.set_layer_visible(item.text(), item.checkState() == Qt.Checked)

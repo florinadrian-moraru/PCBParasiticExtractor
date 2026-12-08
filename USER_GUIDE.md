@@ -646,9 +646,26 @@ enclosure, forced air. The result is the temperature rise from **this operating 
 | `thermal_report.txt`, `thermal_summary.json` | hottest point (°C, position, layer); hottest and loss-weighted mean temperature of the net's copper, also per layer; board mean; heat generated against heat leaving through top, bottom, edges and heatsink (the balance should be within a few %) |
 | `temperature_layers.png` | temperature of every copper layer around the net; the copper edge is drawn as a contour |
 | `temperature_board.png` | the whole board, hottest layer |
-| `thermal_grid.vtr` | ParaView: cell temperature `T_C`, heat `heat_W_per_mm3`, conductivities `k_xy`, `k_z` |
+| `thermal_grid.vtr` | ParaView: cell temperature `T_C`, heat `heat_W_per_mm3`, conductivities `k_xy`, `k_z`, `on_board`, copper `layer` (1 = top, 0 = dielectric) |
+| `open_in_paraview.py` | the prepared ParaView view (below) |
 | `elmer\` | mesh, `case.sif`, `elmer.log` |
 | `config.json`, `thermal_settings.json`, `run.log` | the settings and the log of the run |
+
+**Seeing the results.** When the run ends, a box shows the report with two buttons: *Open the temperature
+maps* (the two PNG files) and *Open in ParaView*. To come back to a result later use *Extract > Open a
+Board-Temperature Result (maps, ParaView)...* and choose the `thermal_<case>` folder, or the operating-point
+folder (with several cases you pick one from a list). The ParaView button runs `open_in_paraview.py`
+(also by hand: `paraview --script=open_in_paraview.py` in that folder). In the pipeline browser (left),
+click the eye icons:
+- **board (z x10)**: the whole board in 3D, thickness exaggerated ten times, coloured by `T_C` from ambient
+  to the hottest point (shown at start; the title gives the case and the hottest point);
+- **L1 (top) … Ln (bottom)**: one copper layer each, seen from above; show one at a time (hide the board)
+  for the temperature map of that layer, including the copper of all other nets around it;
+- **isotherms**: surfaces at 25, 50, 75 and 90 % of the temperature rise; set the board's *Opacity* to ~0.15
+  to see them inside it.
+
+Choose `heat_W_per_mm3` in the colour list to see where the loss is put. Elmer's own result (node
+temperatures in kelvin) is `elmer\mesh\thermal_t0001.vtu`.
 
 **Electro-thermal consistency.** The losses were solved at one copper temperature (§6.5d, *Copper
 temperature*). If the loss-weighted copper temperature found here is more than 10 K away from it, the
