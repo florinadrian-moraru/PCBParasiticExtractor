@@ -12,18 +12,20 @@ from PySide6.QtWidgets import (
     QListWidgetItem, QTableWidget, QTableWidgetItem, QPushButton, QLabel,
     QFileDialog, QMessageBox, QTabWidget, QInputDialog,
     QDialog, QDialogButtonBox, QComboBox,
-    QHeaderView, QRadioButton, QButtonGroup, QTextEdit, QAbstractItemView,
+    QHeaderView, QRadioButton, QButtonGroup, QTextEdit, QAbstractItemView, QCheckBox, QApplication,
 )
 
 from .model import BoardModel, StackupLayer, Port, Component, DriveTerminal
 from .canvas import BoardCanvas, MODE_SELECT, MODE_PORT_POINT, MODE_PORT_EDGE, MODE_COMPONENT, MODE_DRIVE
 from .op_dialog import ComponentDialog, DriveTerminalDialog, OperatingPointDialog
 from .importer import load_fab_outputs, load_netlist
+from . import connectivity
 from .fabfiles import FabMappingNeeded, scan_folder
 from .layer_mapping_dialog import LayerMappingDialog
 from .fasthenry_gen import generate_fasthenry_deck, DeckBuildError
 from .fh_settings_dialog import FastHenrySettingsDialog
 from .pypeec_gen import PeecBuildError
+from .fasthenry_gen import pad_at_point
 from .peec_dialog import PeecRunDialog, PeecSettingsDialog, summarize_zc
 from .elmer_gen import build_geometry as build_elmer_geometry, build_sif as build_elmer_sif, ElmerBuildError
 from .spice_gen import (
@@ -237,6 +239,20 @@ class MainWindow(QMainWindow):
         self.net_list.currentTextChanged.connect(self._on_net_list_selected)
         layout.addWidget(self.net_list, 2)
 
+        auto_row = QHBoxLayout()
+        self.auto_nets_cb = QCheckBox("Nets from copper connectivity (no netlist)")
+        self.auto_nets_cb.setToolTip(
+            "Fallback when the fab folder has no IPC-356 netlist: copper that touches, and copper joined by "
+            "plated holes, becomes one net (AUTO_0001, ...). Read the warning shown when you tick it.")
+        self.auto_nets_cb.toggled.connect(self._auto_nets_toggled)
+        rename_btn = QPushButton("Rename net...")
+        rename_btn.setToolTip("Give the net selected in the list (or clicked on the canvas) a real name. "
+                              "Only for nets derived from connectivity.")
+        rename_btn.clicked.connect(self._rename_net)
+        auto_row.addWidget(self.auto_nets_cb, 1)
+        auto_row.addWidget(rename_btn)
+        layout.addLayout(auto_row)
+
         hint = QLabel(
             "<i>Pours/zones aren't auto-tagged with a net (Gerber region "
             "objects carry no net attribute, and IPC-356 is point-based). "
@@ -331,6 +347,8 @@ class MainWindow(QMainWindow):
                 QMessageBox.critical(self, "Import failed", f"Could not load fab outputs:\n{exc}")
                 return
         self.model = model
+        if self.auto_nets_cb.isChecked():
+            self._apply_auto_nets(report=False)
         self._refresh_all()
         roles = [r for r in model.import_report if r[2] and r[2] != "ignore"]
         self.statusBar().showMessage(
@@ -358,11 +376,17 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, "Select IPC-356 netlist file", filter="IPC-356 (*.ipc *.d356 *.356 *.net);;All files (*)")
         if not path:
             return
+        auto = bool(self.model.auto_net_uids)
+        if auto:                       # the netlist decides first; connectivity only fills what it leaves
+            connectivity.clear_auto_nets(self.model)
         try:
             load_netlist(self.model, path)
         except Exception as exc:
             QMessageBox.critical(self, "Netlist import failed", f"{exc}")
             return
+        finally:
+            if auto:
+                self._apply_auto_nets(report=False)
         self._refresh_all()
         self.statusBar().showMessage(f"Applied netlist {os.path.basename(path)}: {len(self.model.net_names())} nets")
 
@@ -372,6 +396,8 @@ class MainWindow(QMainWindow):
             self.model.stackup = dlg.result_stackup()
             self.model.resolve_stackup_z()
             self.statusBar().showMessage(f"Stackup updated: {len(self.model.stackup)} layers")
+            if self.model.stackup_mismatch():
+                QMessageBox.warning(self, "Stackup does not fit the board", self.model.stackup_mismatch())
 
     def _export_json(self):
         path, _ = QFileDialog.getSaveFileName(self, "Save annotations", filter="JSON (*.json)")
@@ -384,7 +410,8 @@ class MainWindow(QMainWindow):
         # stable across re-imports of the same folder since it's assigned in
         # a fixed iteration order, so re-applying by uid on reload is safe.
         zone_overrides = [{"uid": f.uid, "net_name": f.net_name}
-                           for f in self.model.features if f.is_zone and f.net_name is not None]
+                           for f in self.model.features
+                           if f.is_zone and f.net_name is not None and f.uid not in self.model.auto_net_uids]
         data = {
             "source_dir": self.model.source_dir,
             "netlist_path": self.model.netlist_path,
@@ -393,6 +420,9 @@ class MainWindow(QMainWindow):
             "components": [dataclasses.asdict(c) for c in self.model.components],
             "drive_terminals": [dataclasses.asdict(d) for d in self.model.drive_terminals],
             "zone_net_overrides": zone_overrides,
+            # nets from copper connectivity are re-derived on load (same files -> same AUTO names)
+            "auto_nets": {"enabled": self.auto_nets_cb.isChecked(),
+                          "renames": dict(self.model.auto_net_renames)},
         }
         with open(path, "w") as fh:
             json.dump(data, fh, indent=2)
@@ -426,6 +456,15 @@ class MainWindow(QMainWindow):
             else:
                 missing += 1
 
+        auto = data.get("auto_nets") or {}
+        self.model.auto_net_renames = dict(auto.get("renames") or {})
+        if self.model.auto_net_uids:
+            connectivity.clear_auto_nets(self.model)
+        self.auto_nets_cb.blockSignals(True)
+        self.auto_nets_cb.setChecked(bool(auto.get("enabled")))
+        self.auto_nets_cb.blockSignals(False)
+        if auto.get("enabled"):
+            self._apply_auto_nets(report=False)
         self._refresh_all()
         msg = f"Loaded annotations: {len(self.model.ports)} ports, {applied} zone net(s) applied"
         if missing:
@@ -923,7 +962,11 @@ class MainWindow(QMainWindow):
             r = self.drive_table.rowCount()
             self.drive_table.insertRow(r)
             for k, v in enumerate((d.name, "yes" if d.reference else "",
-                                   ", ".join(f"({x:.2f}, {y:.2f})" for x, y in d.points))):
+                                   ("pin through hole: " if getattr(d, "through", False) else "")
+                                   + ", ".join(f"({x:.2f}, {y:.2f})"
+                                               + (f" {(d.pad_layers[i] or '').replace('_copper', '')}"
+                                                  if i < len(d.pad_layers or []) and d.pad_layers[i] else "")
+                                               for i, (x, y) in enumerate(d.points)))):
                 self.drive_table.setItem(r, k, QTableWidgetItem(v))
         self.canvas.set_markers(self.model.components, self.model.drive_terminals)
 
@@ -991,8 +1034,9 @@ class MainWindow(QMainWindow):
         if not self.model.stackup:
             QMessageBox.information(self, "Stackup first", "Set the board stackup (Edit > Board Stackup) first.")
             return
-        p0 = self.model.pad_center_at_point(x0, y0) or (x0, y0)
-        p1 = self.model.pad_center_at_point(x1, y1) or (x1, y1)
+        front_l = self.canvas._front_layer
+        p0 = (pad_at_point(self.model, x0, y0, front_l) or [None])[0] or self.model.pad_center_at_point(x0, y0) or (x0, y0)
+        p1 = (pad_at_point(self.model, x1, y1, front_l) or [None])[0] or self.model.pad_center_at_point(x1, y1) or (x1, y1)
         sides = [s for s in self._pad_sides(*p0) if s in self._pad_sides(*p1)]
         if not sides:
             QMessageBox.warning(self, "No pads there", "Both clicks must land on pads (with a net) on the top or "
@@ -1013,21 +1057,38 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Placed {dlg.name.text().strip()} ({len(self.model.components)} components)")
 
     def _on_drive_requested(self, x, y):
-        net = self.model.net_at_point(x, y)
+        inside = pad_at_point(self.model, x, y, self.canvas._front_layer)
+        net = (inside[2] if inside and inside[2] else None) or self.model.net_at_point(x, y)
         if net is None:
             QMessageBox.warning(self, "No copper there", "Click a pad of a net.")
             return
-        p = self.model.pad_center_at_point(x, y) or (x, y)
+        # inside a plated hole: the hole (slot) centre; inside a pad: that pad, the front layer's first
+        # (a large pad clicked off-centre used to snap to a neighbouring via or to nothing)
+        hole = next((v for v in self.model.vias if v.is_plated and v.net_name == net
+                     and (v.x - x) ** 2 + (v.y - y) ** 2 < (v.drill_dia / 2) ** 2), None)
+        pad = None if hole else pad_at_point(self.model, x, y, self.canvas._front_layer)
+        if hole is not None:
+            p, pad_layer = (hole.slot_center or (hole.x, hole.y)), None
+        elif pad is not None and pad[2] == net:
+            p, pad_layer = pad[0], pad[1]
+        else:
+            p, pad_layer = (self.model.pad_center_at_point(x, y) or (x, y)), None
+        on_hole = any(v.is_plated and v.net_name == net and
+                      abs((v.slot_center or (v.x, v.y))[0] - p[0]) < 1e-3 and
+                      abs((v.slot_center or (v.x, v.y))[1] - p[1]) < 1e-3 for v in self.model.vias)
         n = len(self.model.drive_terminals) + 1
-        dlg = DriveTerminalDialog(f"T{n}", [d.name for d in self.model.drive_terminals], self)
+        dlg = DriveTerminalDialog(f"T{n}", [d.name for d in self.model.drive_terminals], self, on_hole=on_hole)
         if dlg.exec() != QDialog.Accepted:
             return
         if dlg.target.currentIndex() > 0:
             d = self.model.drive_terminals[dlg.target.currentIndex() - 1]
+            d.pad_layers = (list(d.pad_layers) + [None] * len(d.points))[:len(d.points)] + [pad_layer]
             d.points.append(tuple(p))
         else:
             self.model.drive_terminals.append(DriveTerminal(dlg.name.text().strip() or f"T{n}", [tuple(p)],
-                                                            dlg.ref.isChecked()))
+                                                            dlg.ref.isChecked(),
+                                                            through=dlg.through.isChecked(),
+                                                            pad_layers=[pad_layer]))
         self._refresh_op_tables()
 
     def _run_operating_point(self):
@@ -1146,8 +1207,104 @@ class MainWindow(QMainWindow):
         if not net_name:
             return
         self._selected_obj.net_name = net_name
+        self.model.auto_net_uids.discard(self._selected_obj.uid)
         self._refresh_all()
         self.statusBar().showMessage(f"Assigned net '{net_name}' to uid {self._selected_obj.uid}")
+
+    _AUTO_NETS_WARNING = (
+        "<b>Nets will be worked out from the copper geometry alone.</b><br><br>"
+        "&bull; Copper that touches on a layer is one net. A plated hole joins the copper that reaches its "
+        "wall on every layer; an inner-layer clearance around the hole keeps that layer apart, as on the board."
+        "<br>&bull; Nothing in the Gerbers lets the program check the result: a short in the layout merges two "
+        "nets into one, and a missing or wrong drill file splits or joins nets. All plated holes are taken as "
+        "through holes (blind/buried vias and back-drilling are not known)."
+        "<br>&bull; The names are AUTO_0001, AUTO_0002 ... (largest copper first), with no reference "
+        "designators. Click the copper you want to analyse and use <i>Rename net...</i>; renames are kept in "
+        "saved annotations."
+        "<br>&bull; Before analysing, select the nets in the list and check on the canvas that the "
+        "highlighted copper is what you expect (on every layer)."
+        "<br><br>The IPC-356 netlist from the CAD tool is the reliable source (Altium: File &gt; Fabrication "
+        "Outputs &gt; Test Point Report, format IPC-D-356A). Use this only when you cannot get it."
+        "<br><br>Copper that already has a net (Gerber X2 or netlist) keeps it.")
+
+    def _auto_nets_toggled(self, checked: bool):
+        if checked:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle("Nets from copper connectivity")
+            box.setTextFormat(Qt.RichText)
+            box.setText(self._AUTO_NETS_WARNING)
+            ok = box.addButton("Derive nets", QMessageBox.AcceptRole)
+            box.addButton(QMessageBox.Cancel)
+            box.exec()
+            if box.clickedButton() is not ok:
+                self.auto_nets_cb.blockSignals(True)
+                self.auto_nets_cb.setChecked(False)
+                self.auto_nets_cb.blockSignals(False)
+                return
+            self._apply_auto_nets(report=True)
+            self._refresh_all()
+        else:
+            auto_names = {o.net_name for o in self.model.features + self.model.vias
+                          if o.uid in self.model.auto_net_uids}
+            n = connectivity.clear_auto_nets(self.model)
+            stale = [p.name for p in self.model.ports if p.net_name in auto_names]
+            self._refresh_all()
+            msg = f"Removed the connectivity nets from {n} copper objects"
+            if stale:
+                msg += f"; ports still naming them: {', '.join(stale)}"
+            self.statusBar().showMessage(msg)
+
+    def _apply_auto_nets(self, report: bool):
+        if not self.model.features:
+            self.statusBar().showMessage("Nets from connectivity will be derived when a board is imported.")
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            st = connectivity.derive_nets(self.model)
+        finally:
+            QApplication.restoreOverrideCursor()
+        msg = (f"Nets from connectivity: {st['new_nets']} new net(s); {st['features']} copper pieces and "
+               f"{st['vias']} holes named ({st['seconds']:.1f} s)")
+        self.statusBar().showMessage(msg)
+        self.model.import_report = [r for r in self.model.import_report if r[0] != "(connectivity nets)"] + [
+            ("(connectivity nets)", "info", "", msg)]
+        if st["conflicts"]:
+            lines = [" + ".join(c) for c in st["conflicts"][:20]]
+            QMessageBox.warning(
+                self, "Copper joins named nets",
+                f"{len(st['conflicts'])} group(s) of copper connect two or more nets that already had names "
+                f"(netlist or Gerber X2): a short in the data, or a hole/feature the netlist does not know. "
+                f"Their unnamed copper was left without a net:\n\n" + "\n".join(lines))
+        elif report:
+            QMessageBox.information(self, "Nets from connectivity",
+                                    msg + ".\n\nClick the copper you want to analyse, check the highlighted net "
+                                    "on every layer, and give it a name with Rename net...")
+
+    def _rename_net(self):
+        item = self.net_list.currentItem()
+        old = item.text() if item is not None else ""
+        if not old:
+            QMessageBox.information(self, "No net selected", "Select a net in the list or click its copper first.")
+            return
+        if not connectivity.is_auto_net(self.model, old):
+            QMessageBox.information(self, "Not a derived net",
+                                    f"'{old}' comes from the netlist or the Gerber attributes; only nets derived "
+                                    f"from copper connectivity are renamed here.")
+            return
+        new, ok = QInputDialog.getText(self, "Rename net", f"New name for {old}:", text=old)
+        new = new.strip() if ok else ""
+        if not new or new == old:
+            return
+        if new in self.model.net_names():
+            QMessageBox.warning(self, "Name in use", f"There is already a net '{new}'.")
+            return
+        connectivity.rename_net(self.model, old, new)
+        self._refresh_all()
+        hits = self.net_list.findItems(new, Qt.MatchExactly)
+        if hits:
+            self.net_list.setCurrentItem(hits[0])
+        self.statusBar().showMessage(f"Renamed net {old} -> {new}")
 
     def _refresh_ports_table(self):
         self.ports_table.setRowCount(0)

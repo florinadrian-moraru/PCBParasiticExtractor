@@ -61,6 +61,8 @@ def _copper_layers(model: BoardModel):
     coppers = [l for l in model.stackup if l.kind == "copper"]
     if not coppers:
         raise ElmerBuildError("No stackup defined -- set it via Edit > Board Stackup first.")
+    if model.stackup_mismatch():
+        raise ElmerBuildError(model.stackup_mismatch())
     for l in coppers:
         if l.z0 is None or l.z1 is None:
             raise ElmerBuildError("Stackup z-coordinates not resolved -- call resolve_stackup_z().")

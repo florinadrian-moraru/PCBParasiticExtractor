@@ -18,6 +18,7 @@ Files (out_dir):
   harmonics.pvd       one .vtu per solved frequency (time slider = frequency): |J| and J vector (peak), V, loss
   period.pvd          (if frames > 0) one period in time: J vector and |J|, V (time slider = time in us)
   op_summary.json, op_report.txt, components.csv, open_in_paraview.py, nets.txt
+  loss_by_layer.csv, loss_map_layers.png/.csv, loss_profile.png/.csv   (see loss_maps.py)
 """
 from __future__ import annotations
 
@@ -29,7 +30,7 @@ from xml.sax.saxutils import escape
 import numpy as np
 
 from .components import impedance
-from .peec_fields import base_grid
+from .peec_fields import RHO_CU, base_grid
 
 
 def _pvd(path, items):
@@ -266,7 +267,13 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
                     pad_check[t["name"]].append((complex(ip.sum()), it))
         cu_mask = part != 3
         p_cu = float((P[cu_mask] * wp).sum() * vol)
-        rows_h.append(dict(f=h["f"], k=h.get("k"), dc=dc, ok=bool(sw.get("solution_ok", True)),
+        # PyPEEC's solution_ok = solver converged AND matrix condition below its tolerance. A capacitor at the
+        # 1 Hz "DC" solve is nearly open, which alone can push the condition estimate past 1e15 although the
+        # iterative solve converged (residual checked on the full system) and the power balances: report
+        # that as a condition warning, not as non-convergence.
+        converged = bool(sw.get("solver_status", {}).get("status", sw.get("solution_ok", True)))
+        cond_warn = converged and not bool(sw.get("solution_ok", True))
+        rows_h.append(dict(f=h["f"], k=h.get("k"), dc=dc, ok=converged, cond_warn=cond_warn,
                            copper_W=p_cu, components_W=p_comp, input_W=s_in,
                            balance=(s_in - p_cu - p_comp) / s_in if abs(s_in) > 1e-30 else 0.0,
                            n_sys_eval=int(sw["solver_status"].get("n_sys_eval", 0))))
@@ -324,14 +331,20 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
                 t_frames.append((tf[fi] * 1e6, fname))
         del Js, Vs, Vds
 
+    # Via columns are solid with a scaled resistivity (the DC resistance of the real plated barrel): their
+    # current is right, but spread over the whole column. In the real barrel the same current flows in the
+    # plating only: J_barrel = J_column x (column area / barrel area) = J_column x the rho scale factor.
+    to_real = np.where(part == 1, g0["rho"] / RHO_CU, 1.0)
     g = base.copy()
     g.cell_data["J_rms_A_per_mm2"] = (np.sqrt(j2) * 1e-6).astype(np.float32)
+    g.cell_data["J_rms_real_A_per_mm2"] = (np.sqrt(j2) * to_real * 1e-6).astype(np.float32)
     g.cell_data["loss_W_per_mm3"] = (loss * 1e-9).astype(np.float32)
     g.cell_data["loss_mW"] = (loss * vol * 1e3).astype(np.float32)
     g.cell_data["V_rms_mV"] = (np.sqrt(v2) * 1e3).astype(np.float32)
     g.cell_data["Vdrop_rms_mV"] = (np.sqrt(vd2) * 1e3).astype(np.float32)
     if j_peak is not None:
         g.cell_data["J_peak_A_per_mm2"] = (j_peak * 1e-6).astype(np.float32)
+        g.cell_data["J_peak_real_A_per_mm2"] = (j_peak * to_real * 1e-6).astype(np.float32)
         g.cell_data["V_peak_mV"] = (v_peak * 1e3).astype(np.float32)
         g.cell_data["Vdrop_peak_mV"] = (vd_peak * 1e3).astype(np.float32)
     g.save(os.path.join(out_dir, "combined.vtu"), binary=True)
@@ -374,7 +387,7 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
     pin_mismatch = 0.0
     for t, lb in zip(case.terminals, labels):
         Vh, Ih = term_V[lb], term_I[lb]
-        row = dict(name=lb, V_rms=rms_of(Vh, dcs), I_rms=rms_of(Ih, dcs), I_peak=peak_of(Ih),
+        row = dict(name=lb, reference=bool(t.get("reference")), V_rms=rms_of(Vh, dcs), I_rms=rms_of(Ih, dcs), I_peak=peak_of(Ih),
                    per_harmonic=[[h["f"], v.real, v.imag, i.real, i.imag] for h, v, i in zip(harm, Vh, Ih)])
         if t["name"] in pad_I:
             refs = t.get("pad_refs") or [None] * len(t["points"])
@@ -394,15 +407,26 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
     by_net = {g0["nets"][k - 1]: float(loss[cu & (net_id == k)].sum() * vol) for k in range(1, len(g0["nets"]) + 1)}
     by_layer = {int(L): float(loss[cu & (layer == L)].sum() * vol) for L in np.unique(layer[cu])}
     jr = np.sqrt(j2) * 1e-6
-    imax = int(np.argmax(np.where(cu, jr, 0)))
+    # board copper only: not via columns, and not the terminals (source cell + lead = pad under the solder /
+    # the pin; 1 % resistivity, so their J is that of the lead, not of the board)
+    plane = cu & (part == 0)
+    if not plane.any():
+        plane = cu & (part != 1) & ~g0["spot"]
+    imax = int(np.argmax(np.where(plane, jr, 0)))
     cen = base.cell_centers().points[imax]
+    barrel = part == 1
+    jb = jr * to_real
+    ib = int(np.argmax(np.where(barrel, jb, 0))) if barrel.any() else None
+    cen_b = base.cell_centers().points[ib] if ib is not None else None
     summary = dict(
         f0=f0, harmonics=rows_h,
         copper_loss_W=float(loss[cu].sum() * vol), component_loss_W=float(sum(r["loss_W"] for r in comp_rows_out)),
         input_power_W=float(sum(r["input_W"] for r in rows_h)),
         loss_by_net_W=by_net, loss_by_layer_W=by_layer,
         J_rms_max_A_per_mm2=float(jr[imax]), J_rms_max_at_mm=[float(v) for v in cen],
-        J_peak_max_A_per_mm2=float(j_peak[cu].max() * 1e-6) if j_peak is not None else None,
+        J_peak_max_A_per_mm2=float(j_peak[plane].max() * 1e-6) if j_peak is not None else None,
+        J_rms_max_barrel_A_per_mm2=float(jb[ib]) if ib is not None else None,
+        J_rms_max_barrel_at_mm=[float(v) for v in cen_b] if cen_b is not None else None,
         V_peak_max_mV=float(v_peak[cu].max() * 1e3) if v_peak is not None else None,
         Vdrop_rms_max_mV=float(np.sqrt(vd2[cu]).max() * 1e3),
         Vdrop_peak_max_mV=float(vd_peak[cu].max() * 1e3) if v_peak is not None else None,
@@ -424,6 +448,14 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
             for p in t.get("pins", []):
                 pk = "" if p["peak_A"] is None else f"{p['peak_A']:.6g}"
                 fh.write(f"{t['name']},{p['pad']},{p['x']:.3f},{p['y']:.3f},{p['rms_A']:.6g},{pk},{p['share']:.4f}\n")
+    try:                                               # loss maps per layer and along the current path
+        from .loss_maps import write_loss_maps
+        n_cu = sum(1 for l in case.grid["layers"] if l[0].startswith("cu"))
+        summary["loss_maps"] = write_loss_maps(case, out_dir, base.cell_centers().points, layer, part, loss, d, n_cu)
+    except Exception as exc:                           # the maps are extras: never lose the solve over them
+        summary["loss_maps"] = dict(error=f"{type(exc).__name__}: {exc}")
+    with open(os.path.join(out_dir, "op_summary.json"), "w") as fh:
+        json.dump(summary, fh, indent=1)
     with open(os.path.join(out_dir, "op_report.txt"), "w") as fh:
         fh.write(report_text(summary))
     write_op_paraview_script(out_dir, bool(hfiles), bool(t_frames),
@@ -444,7 +476,7 @@ def report_text(s: dict) -> str:
     L.append(f"Component loss    {s['component_loss_W'] * 1e3:10.3f} mW")
     L.append(f"Power fed in      {s['input_power_W'] * 1e3:10.3f} mW   (check: = copper + components)")
     L.append(f"Max J rms         {s['J_rms_max_A_per_mm2']:10.3f} A/mm2 at ({s['J_rms_max_at_mm'][0]:.2f}, "
-             f"{s['J_rms_max_at_mm'][1]:.2f}) mm")
+             f"{s['J_rms_max_at_mm'][1]:.2f}) mm  (board copper: not in via barrels or terminal pads / pins)")
     if s.get("J_peak_max_A_per_mm2") is not None:
         L.append(f"Max J peak        {s['J_peak_max_A_per_mm2']:10.3f} A/mm2")
         L.append(f"Max |V| (peak)    {s['V_peak_max_mV']:10.3f} mV  (copper, relative to the 0 V reference: includes "
@@ -452,16 +484,28 @@ def report_text(s: dict) -> str:
         L.append(f"Max copper drop   {s['Vdrop_peak_max_mV']:10.3f} mV peak, {s['Vdrop_rms_max_mV']:.3f} mV rms  "
                  f"(inside each net, from its terminal: " +
                  ", ".join(f"{k} from {v}" for k, v in s["Vdrop_anchor"].items()) + ")")
+    if s.get("J_rms_max_barrel_A_per_mm2") is not None:
+        L.append(f"Max J rms in a via barrel {s['J_rms_max_barrel_A_per_mm2']:8.3f} A/mm2 at "
+                 f"({s['J_rms_max_barrel_at_mm'][0]:.2f}, {s['J_rms_max_barrel_at_mm'][1]:.2f}) mm  (in the plating; "
+                 f"ParaView field J_rms_real_A_per_mm2)")
     L.append("")
     L.append("Per harmonic:      f (Hz)   copper mW  components mW   fed in mW  balance  solver passes")
     for r in s["harmonics"]:
         L.append(f"  {'DC' if r['dc'] else r['k'] or '':>4} {r['f']:14.6g} {r['copper_W'] * 1e3:11.4f} {r['components_W'] * 1e3:14.4f}"
-                 f" {r['input_W'] * 1e3:11.4f} {100 * r['balance']:7.3f} % {r['n_sys_eval']:6d}{'' if r['ok'] else '  NOT CONVERGED'}")
+                 f" {r['input_W'] * 1e3:11.4f} {100 * r['balance']:7.3f} % {r['n_sys_eval']:6d}{'' if r['ok'] else '  NOT CONVERGED'}"
+                 f"{'  (ill-conditioned matrix; converged - trust it if the balance is ~0 %)' if r.get('cond_warn') else ''}")
     L.append("")
     L.append("Copper loss by net:   " + ", ".join(f"{k}: {v * 1e3:.3f} mW" for k, v in s["loss_by_net_W"].items()))
     L.append("Copper loss by layer: " + ", ".join(f"L{k}: {v * 1e3:.3f} mW" for k, v in s["loss_by_layer_W"].items()
-                                                 if k > 0) + "  (layer 0 = via columns in the dielectric "
-                                                                "and solder)")
+                                                 if k > 0)
+             + "".join(f", via columns between layers: {v * 1e3:.3f} mW" for k, v in s["loss_by_layer_W"].items()
+                       if k == 0))
+    lm = s.get("loss_maps") or {}
+    if "error" in lm:
+        L.append(f"Loss maps not written: {lm['error']}")
+    elif lm:
+        L.append("Loss maps: loss_map_layers.png (per layer, mW/mm2), loss_profile.png (mW per mm along the "
+                 "current path); numbers in loss_by_layer.csv, loss_map_layers.csv, loss_profile.csv")
     if s["components"]:
         L.append("")
         L.append("Component     I rms (A)   I peak (A)  % of mean   loss (mW)")
@@ -480,8 +524,14 @@ def report_text(s: dict) -> str:
     if s.get("pin_check"):
         c = s["pin_check"]
         L.append(f"  (per-pad currents from PyPEEC's face currents; pads sum to the terminal current within "
-                 f"{100 * c['sum_vs_terminal']:.2g} %; pads of one terminal are tied together, so they share the "
-                 f"current only through the board copper)")
+                 f"{100 * c['sum_vs_terminal']:.2g} %)")
+        if any(t.get("pins") and t.get("reference") for t in s["terminals"]):
+            L.append("  Pads of a REFERENCE terminal are all held at 0 V: how they share the current is solved "
+                     "by the copper.")
+        if any(t.get("pins") and not t.get("reference") for t in s["terminals"]):
+            L.append("  Pads of a DRIVEN terminal are NOT tied together: its current is injected into the pads in "
+                     "proportion to their source spot area (about equal per pad), so that split is imposed, not "
+                     "solved. To solve the split, make the multi-pad terminal the reference and drive the other end.")
     if s.get("notes"):
         L.append("")
         L += [f"- {n}" for n in s["notes"]]

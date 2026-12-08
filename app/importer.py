@@ -72,6 +72,101 @@ def _primitive_to_feature(prim, layer: str, net_name, ref_des, uid, is_zone=Fals
                          is_zone=is_zone, origin_xy=origin_xy)
 
 
+def _feature_polygon(f: CopperFeature):
+    """Shapely area of one copper feature (None if degenerate)."""
+    from shapely import affinity
+    from shapely.geometry import LineString, Point, Polygon, box
+    if f.kind == "line":
+        x1, y1, x2, y2, w = f.geom
+        if w <= 0:
+            return None
+        if math.hypot(x2 - x1, y2 - y1) < 1e-9:
+            sh = Point(x1, y1).buffer(w / 2.0, 12)
+        else:
+            sh = LineString([(x1, y1), (x2, y2)]).buffer(w / 2.0, 8)
+    elif f.kind == "circle":
+        x, y, r = f.geom
+        sh = Point(x, y).buffer(r, 16) if r > 0 else None
+    elif f.kind == "rect":
+        x, y, w, h, rot = f.geom
+        sh = affinity.rotate(box(x - w / 2, y - h / 2, x + w / 2, y + h / 2), rot, origin=(x, y))
+    elif f.kind == "arcpoly":
+        (outline,) = f.geom
+        if len(outline) < 3:
+            return None
+        sh = Polygon(outline)
+        if not sh.is_valid:
+            sh = sh.buffer(0)
+    else:
+        return None
+    return None if sh is None or sh.is_empty or sh.area <= 0 else sh
+
+
+def _hole_free(poly) -> list:
+    """Split a polygon with holes into hole-free polygons (the BoardModel 'arcpoly' is an outline
+    only). Each cut runs through a hole, so the hole opens into a notch on both sides; cutting at the
+    median hole keeps the piece count ~ number of holes. The pieces touch along the cuts, and every
+    consumer unions the copper of a net per layer, so they join again there."""
+    from shapely.geometry import Polygon, box
+    out, todo = [], [poly]
+    while todo:
+        p = todo.pop()
+        if not p.interiors:
+            out.append(p)
+            continue
+        minx, miny, maxx, maxy = p.bounds
+        holes = sorted(((h.bounds[0] + h.bounds[2]) / 2, (h.bounds[1] + h.bounds[3]) / 2) for h in p.interiors)
+        if maxx - minx >= maxy - miny:
+            xs = sorted(c[0] for c in holes)[len(holes) // 2]
+            halves = (box(minx - 1, miny - 1, xs, maxy + 1), box(xs, miny - 1, maxx + 1, maxy + 1))
+        else:
+            ys = sorted(c[1] for c in holes)[len(holes) // 2]
+            halves = (box(minx - 1, miny - 1, maxx + 1, ys), box(minx - 1, ys, maxx + 1, maxy + 1))
+        for hb in halves:
+            part = p.intersection(hb)
+            for g in getattr(part, "geoms", [part]):
+                if isinstance(g, Polygon) and g.area > 1e-9:
+                    todo.append(g)
+    return out
+
+
+def _apply_clear(feats: list, clear_shapes: list) -> list:
+    """Subtract a block of clear-polarity shapes from the dark features drawn before it. Untouched
+    features are kept as they are; a cut one is replaced by hole-free 'arcpoly' pieces carrying the
+    same net, reference, zone flag and pad origin; a fully erased one is dropped."""
+    from dataclasses import replace
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+    from shapely.strtree import STRtree
+    if not clear_shapes or not feats:
+        return feats
+    tree = STRtree(clear_shapes)
+    out = []
+    for f in feats:
+        sh = _feature_polygon(f)
+        if sh is None:
+            out.append(f)
+            continue
+        idx = tree.query(sh, predicate="intersects")
+        if len(idx) == 0:
+            out.append(f)
+            continue
+        cut = unary_union([clear_shapes[i] for i in idx])
+        rest = sh.difference(cut)
+        if rest.is_empty or rest.area < 1e-9:
+            continue                                          # erased completely
+        if sh.area - rest.area < 1e-9:
+            out.append(f)                                     # only touched
+            continue
+        for g in getattr(rest, "geoms", [rest]):
+            if not isinstance(g, Polygon) or g.area < 1e-9:
+                continue
+            for piece in _hole_free(g.buffer(0) if not g.is_valid else g):
+                out.append(replace(f, kind="arcpoly", geom=(list(piece.exterior.coords)[:-1],),
+                                   source_attrs=dict(f.source_attrs)))
+    return out
+
+
 _GERBONARA_KEY = {
     fabfiles.ROLE_TOP: "top copper", fabfiles.ROLE_BOTTOM: "bottom copper",
     fabfiles.ROLE_DRILL_PLATED: "drill plated", fabfiles.ROLE_DRILL_NONPLATED: "drill nonplated",
@@ -134,10 +229,23 @@ def model_from_stack(stack) -> BoardModel:
     going through gerbonara's directory-name autoguessing heuristics."""
     model = BoardModel()
     uid = 0
+    n_cleared = {}
 
     for (side, use), gerber_file in stack.copper_layers:
         layer = _layer_key(side, use)
+        # Gerber image polarity (%LPD*% dark / %LPC*% clear) is order dependent: a clear object erases
+        # whatever was drawn BEFORE it on the layer, never what comes after. Altium cuts every pour's
+        # clearances out this way (a dark pour region, then a block of clear regions); ignoring it
+        # turns the whole layer into solid copper. Dark features are collected per layer and each
+        # block of clear objects is subtracted from the dark features drawn so far.
+        layer_feats: list = []
+        clear_block: list = []
         for obj in gerber_file.objects:
+            dark = bool(getattr(obj, "polarity_dark", True))
+            if dark and clear_block:
+                layer_feats = _apply_clear(layer_feats, clear_block)
+                n_cleared[layer] = n_cleared.get(layer, 0) + len(clear_block)
+                clear_block = []
             is_zone = type(obj).__name__ == "Region"
             # A Flash's aperture macro (a rounded-rect pad, say) decomposes
             # into ~9 separate circle/rect/arcpoly primitives via
@@ -159,11 +267,28 @@ def model_from_stack(stack) -> BoardModel:
                     ref_des = str(v[0]) if isinstance(v, (list, tuple)) else str(v)
                     break
             for prim in obj.to_primitives(unit="mm"):
-                feat = _primitive_to_feature(prim, layer, net_name, ref_des, uid, is_zone=is_zone,
+                feat = _primitive_to_feature(prim, layer, net_name, ref_des, 0, is_zone=is_zone,
                                              origin_xy=origin_xy)
-                if feat is not None:
-                    model.features.append(feat)
-                    uid += 1
+                if feat is None:
+                    continue
+                if dark:
+                    layer_feats.append(feat)
+                else:
+                    sh = _feature_polygon(feat)
+                    if sh is not None:
+                        clear_block.append(sh)
+        if clear_block:
+            layer_feats = _apply_clear(layer_feats, clear_block)
+            n_cleared[layer] = n_cleared.get(layer, 0) + len(clear_block)
+        for feat in layer_feats:
+            feat.uid = uid
+            model.features.append(feat)
+            uid += 1
+    if n_cleared:
+        model.import_report.append((
+            "(clear polarity)", "info", "",
+            "clear (%LPC) shapes subtracted from the copper drawn before them: "
+            + ", ".join(f"{k} {v}" for k, v in n_cleared.items())))
 
     for drill_file in stack.drill_layers:
         for obj in drill_file.objects:
@@ -181,6 +306,38 @@ def model_from_stack(stack) -> BoardModel:
                 is_plated=bool(plated) if plated is not None else True,
             ))
             uid += 1
+    # Plated slots and routed holes (Excellon G85 / G00-M15-G01-M16 rout paths) are Line objects. A
+    # plated one is a barrel like any hole: it joins its pads on every layer (connector and press-fit
+    # pins sit in them). The model has round holes only, so each slot becomes a chain of overlapping
+    # plated holes of the slot width along its path. Rout lines without the plated flag (the board
+    # outline rout, milled cut-outs) are not holes in the copper and are skipped. Appended after all
+    # round holes so their uids stay what they were.
+    n_slot, n_slot_vias = 0, 0
+    for drill_file in stack.drill_layers:
+        for obj in drill_file.objects:
+            if type(obj).__name__ != "Line" or getattr(obj.aperture, "plated", None) is not True:
+                continue
+            c = obj.converted("mm")
+            w = getattr(obj.aperture, "diameter", None) or 0.0
+            if w <= 0:
+                continue
+            length = math.hypot(c.x2 - c.x1, c.y2 - c.y1)
+            n = max(1, math.ceil(length / (w / 4.0))) + 1 if length > 1e-9 else 1
+            centre = ((c.x1 + c.x2) / 2.0, (c.y1 + c.y2) / 2.0)
+            wall = 2.0 * length + math.pi * w                  # the slot's wall length (perimeter)
+            for k in range(n):
+                t = k / (n - 1) if n > 1 else 0.0
+                model.vias.append(Via(uid=uid, net_name=_net_from_attrs(getattr(obj, "attrs", None)),
+                                      x=c.x1 + t * (c.x2 - c.x1), y=c.y1 + t * (c.y2 - c.y1),
+                                      drill_dia=w, is_plated=True, slot_center=centre, barrel_mm=wall / n))
+                uid += 1
+            n_slot += 1
+            n_slot_vias += n
+    if n_slot:
+        model.import_report.append((
+            "(plated slots)", "info", "",
+            f"{n_slot} plated slot(s)/routed hole(s), each modelled as a chain of overlapping plated holes "
+            f"of the slot width ({n_slot_vias} holes)"))
 
     if getattr(stack, "netlist", None) is not None:
         apply_netlist(model, stack.netlist)

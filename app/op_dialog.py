@@ -115,7 +115,7 @@ class ComponentDialog(QDialog):
 class DriveTerminalDialog(QDialog):
     """A new current terminal at the clicked pad, or this pad added to an existing terminal."""
 
-    def __init__(self, default_name: str, existing: list, parent=None):
+    def __init__(self, default_name: str, existing: list, parent=None, on_hole: bool = False):
         super().__init__(parent)
         self.setWindowTitle("Current terminal at this pad")
         form = QFormLayout(self)
@@ -127,7 +127,16 @@ class DriveTerminalDialog(QDialog):
         form.addRow("New terminal name", self.name)
         self.ref = QCheckBox("0 V reference (takes whatever current balances the network; one per network)")
         form.addRow("", self.ref)
-        self.target.currentIndexChanged.connect(lambda i: (self.name.setEnabled(i == 0), self.ref.setEnabled(i == 0)))
+        self.through = QCheckBox("Pin through the hole: the pad on every layer and the plated hole between them\n"
+                                 "carry the current together (a pin soldered in the hole)")
+        self.through.setChecked(on_hole)
+        self.through.setEnabled(on_hole)
+        self.through.setToolTip("Off: the current enters/leaves the pad on the top (or first) copper layer only and "
+                                "reaches the other layers through the hole's barrel." if on_hole else
+                                "This pad is not on a plated hole.")
+        form.addRow("", self.through)
+        self.target.currentIndexChanged.connect(lambda i: (self.name.setEnabled(i == 0), self.ref.setEnabled(i == 0),
+                                                           self.through.setEnabled(i == 0 and on_hole)))
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)

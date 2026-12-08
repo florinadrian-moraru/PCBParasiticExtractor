@@ -289,6 +289,8 @@ def _copper_layers(model: BoardModel):
     coppers = [l for l in model.stackup if l.kind == "copper"]
     if not coppers:
         raise DeckBuildError("No stackup defined -- set it via Edit > Board Stackup first.")
+    if model.stackup_mismatch():
+        raise DeckBuildError(model.stackup_mismatch())
     for l in coppers:
         if l.z0 is None or l.z1 is None:
             raise DeckBuildError("Stackup z-coordinates not resolved -- call resolve_stackup_z().")
@@ -443,6 +445,28 @@ def _analyse(model: BoardModel) -> _Plan:
         zones.append(z)
     return _Plan(coppers, edge_ports, nets, warnings, zones, attach, trace_dims,
                  pads=_pad_footprints(model, nets))
+
+
+def pad_at_point(model: BoardModel, x: float, y: float, prefer_layer: Optional[str] = None):
+    """The pad CONTAINING (x, y): ((origin x, origin y), layer, net), or None. A click anywhere on a large
+    pad means that pad (pad_center_at_point only knows pads whose centre is within 0.6 mm). Pads on
+    `prefer_layer` (the front layer) win; among several, the smallest (the most specific) one."""
+    from shapely.geometry import Point as _P
+    pt = _P(x, y)
+    best = None
+    for f in model.features:
+        if f.is_zone or f.kind == "line":
+            continue
+        got = _feature_shape(f)
+        if got is None:
+            continue
+        sh, origin = got
+        if not sh.buffer(1e-6).contains(pt):
+            continue
+        key = (f.layer != prefer_layer, sh.area)
+        if best is None or key < best[0]:
+            best = (key, origin, f.layer, f.net_name)
+    return None if best is None else (best[1], best[2], best[3])
 
 
 def _feature_shape(f):

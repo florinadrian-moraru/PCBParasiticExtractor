@@ -71,7 +71,7 @@ choose their own path. The field solvers find the current distribution; the prog
 Python 3.12+ (developed on 3.14) and these packages (`requirements.txt`):
 
 ```
-pip install -r requirements.txt     # gerbonara shapely PySide6 gmsh numpy scipy pypeec pyvista matplotlib psutil
+pip install -r requirements.txt     # gerbonara shapely PySide6 gmsh numpy scipy pypeec psutil
 python main.py            # starts the application
 ```
 
@@ -214,7 +214,18 @@ If a file is still undecided the **layer-mapping dialog** opens:
 order was only guessed from names (Altium `G1`, `GP1`…) **check it**: the program cannot know how your CAD tool
 interleaves signal and plane layers.
 
-The IPC-356 file found in the folder is applied automatically.
+The IPC-356 file found in the folder is applied automatically. Hidden sub-folders (`.git`, `.history`…)
+are skipped.
+
+What the import also handles (reported as info rows in the layer-mapping view):
+
+* **Clear polarity.** Altium (and other tools) cut the clearances out of a pour with *clear* shapes
+  (`%LPC*%`): a clear shape removes the copper drawn **before** it on that layer. The import applies them
+  in file order ("clear (%LPC) shapes subtracted …"). Without this an Altium inner layer looks like one
+  solid plane.
+* **Plated slots and routed holes** (connector pins, press-fit) become a chain of overlapping plated holes
+  of the slot width along the slot ("N plated slot(s) …"). Rout paths without the plated flag (the board
+  outline rout) are ignored.
 
 ### 6.2 Net names: netlist and pours
 
@@ -238,6 +249,39 @@ The IPC-356 file found in the folder is applied automatically.
   piece(s) without a net (or 'N/C') the net of ..."). If it touches more than one net it is left alone.
 * **File > Save Annotations…** stores the stackup, ports and your pour-net assignments in a `.json`;
   **Load Annotations…** re-applies them after re-importing the same folder (matched by internal feature id).
+
+#### No netlist: nets from copper connectivity (fallback)
+
+When the folder has no IPC-356 netlist and the Gerbers carry no net names (Altium, Xpedition), nothing can
+be analysed: ports, components and current terminals all need a net. Tick **Nets from copper
+connectivity (no netlist)** under the net list. A warning explains the limits; *Derive nets* then:
+
+* joins copper that touches on a layer (gap below 0.01 mm), and copper on every layer that reaches the wall
+  of a plated hole (an inner-layer clearance around the hole keeps that layer apart, as on the board);
+* names each connected group **AUTO_0001, AUTO_0002 …**, largest copper area first. Copper that already
+  has a net keeps it and passes it on to the unnamed copper it touches; a group joining two named nets is
+  reported and left alone.
+
+Limits — nothing in the Gerbers lets the program check them: a short in the layout merges two nets; a
+missing or wrong drill file splits or joins nets; every plated hole is taken as a through hole (blind/buried
+vias and back-drilling are unknown); there are no reference designators (pins show without `J1-2`-type
+labels).
+
+Working with it, e.g. to analyse a few traces of a large board:
+
+1. Click the copper of interest: the info panel shows its net and the net is highlighted. **Check the
+   highlight on every layer** before you trust it.
+2. **Rename net…** gives it a real name (only derived nets can be renamed; the name must be new).
+3. Place ports / components / current terminals on it as usual. Every solver takes only the copper of the
+   nets that ports, components and terminals sit on, and the grid covers only that copper, so a small part
+   of a large board solves quickly.
+
+The option is re-applied on every import while ticked, and after an IPC-356 import (the netlist names
+first, connectivity fills what it leaves). Unticking removes the derived names. Saved annotations
+remember the option and your renames; the AUTO numbers stay the same as long as the Gerber and drill
+files are the same. Measured: 270 × 215 mm six-layer board, 56 000 copper pieces, 3925 holes →
+3082 nets in about 4 s; on the C-par board (nets known from Gerber X2) the derived nets matched the real
+ones exactly.
 
 ### 6.3 Board stackup
 
@@ -430,6 +474,37 @@ terminal in the dialog; all of a connector's pins, for example). Mark **one term
 0 V reference**: it takes whatever current balances the network, so its column in the CSV is not
 needed. Pads are blue, the reference dark. *File > Save Annotations* keeps components and terminals.
 
+* **Which pad.** A click anywhere on a pad means that pad. Where pads of several layers overlap, the pad
+  on the **front layer** wins (select the layer's row in *Layers* first; e.g. a pad on the bottom). The
+  terminal table shows the layer after the coordinates, and the terminal is that pad on that layer.
+* **Pin through the hole.** A click inside a plated hole or slot means the hole (a slot: its centre). The
+  dialog then offers *Pin through the hole* (on by default): the terminal is the hole's pad on every copper
+  layer plus the hole between them, all at one potential — a pin soldered in the hole, current leaving the
+  barrel on every layer. Off: the pad on the first layer only, and the current reaches the other layers
+  through the barrel (right for a pin that only touches the top pad, pessimistic for a soldered pin).
+* **Holes in the model** get the DC resistance of their real plated barrel, separately for each hole size
+  and for slots (barrel = the slot's perimeter × plating), so a few large connector holes no longer distort
+  the small vias of the same net.
+* **How a terminal is modelled.** The current enters through a small **source spot** at the click point (a
+  disc of about one cell, at least 0.2 mm radius, inside the pad); at the reference terminal it leaves through
+  the single cell nearest to each clicked point. The rest of the
+  pad, and for a pin the hole and its pads on all layers, is a **lead**: copper with 1 % of copper's
+  resistivity, like the solder and the component lead on top of the pad, so the pad is almost
+  equipotential and the current spreads into the trace from the whole pad edge. A source spread over a
+  whole large pad would form loops inside the pad at high frequency and absorb power that is not there (up to
+  17 % of the loss on a 6 × 9 mm pad at 125 kHz). Likewise a 0 V reference tied to several cells drives
+  circulating currents between them at AC (5 % on the same board). With these spots the power fed in equals
+  the copper loss to better than 0.01 %. Losses inside the spot and the lead are counted in the copper
+  loss (`part` = 2 in ParaView); with 1 % resistivity they are small. The source cells themselves carry the
+  whole terminal current, so the highest-J figures in the report leave them out.
+  How much this matters depends on the board: on XR800 (large pads, long trace) the loss changed by 1.4 %
+  between a lead of 10 % and 1 % of copper's resistivity, and by 0.2 % from 1 % to 0.3 %. On C-par at DC
+  (small connector pads, 20 A) it was 90 mW at 10 %, 63 mW at 1 %, and 253 mW without a lead (all the
+  current through one cell). A pad's spreading resistance is part of the answer, so say what
+  the terminal really is: a pin soldered through the hole (*Pin through the hole*) or a lead on the pad.
+* **Results in their own folder.** Choose a new, empty folder for the run, not the Gerber folder: results in
+  the fab folder are re-read by the next import (the import now skips them, but the folder gets cluttered).
+
 DC needs a copper path from where it enters to the reference. If the only way from a driven net to
 the reference is through capacitors (e.g. one terminal on the + net, the reference on the − net), feed
 that terminal a waveform **without DC** (the ripple only); otherwise put a reference terminal on that
@@ -466,9 +541,12 @@ cells, 20 capacitors) one solve took 2–4 minutes; components make the solver i
 
 | File | Content |
 |---|---|
-| `op_report.txt`, `op_summary.json` | total copper loss, component loss, power fed in (a check: equal to the two losses within ~1 %), loss by net and by copper layer, highest rms and peak current density and where, highest copper voltage drop, every component's rms / peak current, share of the mean and loss, every terminal's rms voltage, rms and peak current, and per pad for multi-pad terminals, a table per harmonic |
+| `op_report.txt`, `op_summary.json` | total copper loss, component loss, power fed in (a check: equal to the two losses; more than ~1 % apart means something is wrong), loss by net and by copper layer, highest rms and peak current density and where, highest copper voltage drop, every component's rms / peak current, share of the mean and loss, every terminal's rms voltage, rms and peak current, and per pad for multi-pad terminals, a table per harmonic |
 | `components.csv` | the component table |
-| `terminals.csv` | every terminal's rms / peak current and, for a terminal made of several pads (parallel connector pins), the current of **each pad** and its share. The pads of one terminal are tied together (same potential, as the mating connector does); how the current divides between them is solved, not imposed. It comes from PyPEEC's face currents, exact to the solver tolerance (the report states that the pads add up to the terminal current). Contact or cable resistance per pin is not in the model |
+| `terminals.csv` | every terminal's rms / peak current and, for a terminal made of several pads (parallel connector pins), the current of **each pad** and its share. The per-pad currents come from PyPEEC's face currents, exact to the solver tolerance (the report states that the pads add up to the terminal current). **Only for the reference terminal is the split solved**: its pads are all held at 0 V (as the mating connector would), so the copper decides how they share. A **driven** terminal of several pads injects its current into the pads in proportion to the source spot area (about equal per pad): that split is imposed, not solved. To find how parallel pins share a current, make them the reference terminal and drive the other end of the path. Contact or cable resistance per pin is not in the model |
+| `loss_by_layer.csv` | copper loss of every layer (mW and % of the total) and of the via columns between layers |
+| `loss_map_layers.png`, `loss_map_layers.csv` | **loss map per layer**: top view of every copper layer, loss per board area (mW/mm², summed over the layer thickness), all panels on one colour scale (clipped at the 99.5th percentile so one hot spot does not wash out the rest); the CSV has x, y, layer, mW/mm² for every non-zero cell |
+| `loss_profile.png`, `loss_profile.csv` | **loss along the current path**: mW per mm of length, one line per layer plus the total, in 0.5 mm bins (or one cell if larger). The axis is the straight line from the first driven terminal (s = 0) to the reference terminal; every cell is projected onto it, so for a bent trace read s as the distance along the main direction. The CSV adds the cumulative loss |
 | `combined.vtu` | the whole waveform: `J_rms_A_per_mm2`, `J_peak_A_per_mm2`, `loss_W_per_mm3`, `loss_mW`, `Vdrop_rms_mV`, `Vdrop_peak_mV`, `V_rms_mV`, `V_peak_mV` |
 | `harmonics.pvd` | one map per solved frequency (time slider = frequency): \|J\| and J vector (peak), V, loss |
 | `period.pvd`, `open_animation.py`, `waveform_curves.csv`, `waveform_dot.pvd` | one period in time. Open with *Open animation* (box at the end of the run) or `paraview --script=open_animation.py`, then press Play. Left: the board, coloured by the instantaneous current density on a fixed scale (one entry per copper layer; `arrows` = current direction on the top layer, direction only). Right: the terminal currents over the same period (solid = rebuilt from the solved harmonics, dashed = the CSV); a dot on each curve marks the instant shown on the left. Choose `Vdrop_mV` in the colour list for the copper voltage drop. *File > Save Animation* writes a video of both panels (MP4 is the best choice: small, plays everywhere including PowerPoint; also AVI / OGV, or a PNG series; tick *Save All Views* to include the chart). For a GIF: save as PNG, then `python tools/frames_to_gif.py <folder> --fps 8 --width 1200` |
@@ -762,7 +840,8 @@ resistance rise from skin effect (×4 here); the uniform RC line (`U`) has no in
 |---|---|---|
 | Import asks "Which file is which layer?" | names and X2 gave no answer | choose roles; only copper, drills and netlist matter |
 | Import says "no copper layer found" | roles not set | choose top/bottom/inner copper for the Gerbers |
-| Nets missing for pads/vias | Gerbers have no X2 net attribute | import the IPC-356 netlist (File menu) |
+| Nets missing for pads/vias | Gerbers have no X2 net attribute | import the IPC-356 netlist (File menu); without one, tick *Nets from copper connectivity* (§6.2) |
+| Altium layers look like solid copper | clear-polarity cut-outs not applied (versions before Dec 2026) | update; re-import |
 | A pour has no net | pours never carry one | *Assign net to selection* |
 | "Cannot generate deck: No edge ports" | none defined | define edge ports first |
 | Warning "point didn't match any net" | a click was on bare board | click on a pad, via, trace or pour of the net |
@@ -825,8 +904,11 @@ resistance rise from skin effect (×4 here); the uniform RC line (`U`) has no in
 | `*.sub` | Generate SPICE Subcircuit | the model |
 | annotations `*.json` | File > Save Annotations | stackup, ports, pour nets |
 
-Helper script (not in the menus): `tools/frames_to_gif.py` turns a PNG series saved by ParaView into a
-looping GIF (§6.5d).
+Helper scripts (not in the menus) in `tools/fh_scaling/`: `make_board_compare.py` (writes a family of decks
+of the demonstration board), `run_deck.py`, `run_all.py`, `run_board.py` (run decks one after another,
+copy the deck path to the clipboard, record CPU time and memory), `collect.py`, `collect_board.py` (tables of
+R and L). They need `pip install psutil` and contain hard-coded paths of the development machine; edit the constants
+at the top before use.
 `app/elmer_dc.py` is a DC-resistance and via-current-sharing extractor (Elmer); it is not connected to the GUI yet.
 
 ---

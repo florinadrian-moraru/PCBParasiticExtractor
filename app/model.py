@@ -63,6 +63,11 @@ class Via:
     is_plated: bool = True
     start_layer: Optional[str] = None
     end_layer: Optional[str] = None
+    # a plated slot is imported as a chain of overlapping holes: every hole of the chain carries the slot
+    # centre (a click on any of them means the slot) and its share of the slot's wall length (mm), so the
+    # barrel copper is counted once, not once per hole of the chain
+    slot_center: Optional[tuple] = None
+    barrel_mm: Optional[float] = None
 
 
 @dataclass
@@ -108,6 +113,12 @@ class DriveTerminal:
     name: str
     points: list = field(default_factory=list)        # [(x, y), ...] pad centres, mm
     reference: bool = False
+    # pin soldered in a plated hole: at points that are on a plated hole (or slot) of the net the terminal
+    # is the pad on every copper layer plus the hole between them, one equipotential (an ideal pin), instead
+    # of the pad on the first copper layer only
+    through: bool = False
+    # copper layer of each clicked pad (parallel to points; None = the first layer with a pad there)
+    pad_layers: list = field(default_factory=list)
 
 
 @dataclass
@@ -121,6 +132,10 @@ class BoardModel:
     source_dir: Optional[str] = None
     netlist_path: Optional[str] = None
     import_report: list = field(default_factory=list)  # [(file name, kind, role, evidence)] of the last import
+    # nets derived from copper connectivity (connectivity.derive_nets, the no-netlist fallback): uids of the
+    # features/vias that got their net that way, and the user's renames {AUTO_nnnn: new name}
+    auto_net_uids: set = field(default_factory=set)
+    auto_net_renames: dict = field(default_factory=dict)
 
     def net_names(self) -> list[str]:
         names = set()
@@ -144,6 +159,18 @@ class BoardModel:
 
     def vias_for_net(self, net_name: str) -> list[Via]:
         return [v for v in self.vias if v.net_name == net_name]
+
+    def stackup_mismatch(self) -> Optional[str]:
+        """Why the stackup does not fit the imported copper layers (None = it fits). Copper layers are matched
+        by order (top, inner 1, inner 2 ..., bottom): with fewer copper entries than Gerber copper layers two
+        layers end up on the same copper (seen: inner 4 merged into the bottom of a 6-layer board)."""
+        n_cu = sum(1 for l in self.stackup if l.kind == "copper")
+        gerber = [k for k in self.layers() if k.endswith("copper")]
+        if self.stackup and gerber and n_cu != len(gerber):
+            return (f"The stackup has {n_cu} copper layer(s) but the board has {len(gerber)} "
+                    f"({', '.join(gerber)}). Every copper layer needs its own copper entry in Edit > Board Stackup "
+                    f"(check that no copper layer was entered as dielectric).")
+        return None
 
     def resolve_stackup_z(self) -> None:
         """Fill in z0/z1 for every stackup entry, stacking from z=0 at the bottom
@@ -223,9 +250,11 @@ class BoardModel:
 
         best_xy, best_d = None, tol
         for v in self.vias:
+            # inside a hole counts as on it (a large slot is wider than tol); a slot means its centre
             d = math.hypot(v.x - x, v.y - y)
+            d = 0.0 if d < v.drill_dia / 2.0 else d
             if d < best_d:
-                best_xy, best_d = (v.x, v.y), d
+                best_xy, best_d = (v.slot_center or (v.x, v.y)), d
         if best_xy is not None:
             return best_xy
 

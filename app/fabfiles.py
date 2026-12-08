@@ -67,8 +67,25 @@ def is_inner(role: Optional[str]) -> bool:
     return bool(role) and role.startswith("inner_")
 
 
+# files this application (or ParaView, QSpice, KiCad ...) writes next to the CAM files; never CAM data.
+# Results saved into the fab folder put an XML .vtu there that gerbonara's sniffer took for Excellon.
+_NOT_CAM_SUFFIXES = {".vtu", ".vtp", ".vtk", ".pvd", ".pvsm", ".pkl", ".gz", ".zip", ".7z", ".json", ".csv",
+                     ".py", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".svg", ".mp4", ".avi", ".ogv", ".pdf",
+                     ".qraw", ".qsch", ".msh", ".mat", ".sif", ".inp", ".step", ".stp", ".md", ".html",
+                     ".kicad_pcb", ".kicad_pro", ".kicad_prl", ".kicad_sch", ".lck", ".log"}
+
+
 def _sniff(path: Path):
     """(kind, text head) from the content."""
+    if path.suffix.lower() in _NOT_CAM_SUFFIXES:
+        return "other", ""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return "other", ""
+    if b"\x00" in head or head.lstrip()[:5] in (b"<?xml", b"<VTKF") or head.lstrip()[:1] in (b"{", b"["):
+        return "other", ""                                # binary, XML or JSON: not Gerber/Excellon/IPC-356
     try:
         data = path.read_text(errors="replace")
     except OSError:
@@ -240,7 +257,11 @@ def _renumber_inner(files: list[FabFile]) -> None:
 
 
 def scan_folder(directory: str) -> list[FabFile]:
-    files = [p for p in Path(directory).glob("**/*") if p.is_file()]
+    # sub-folders are searched (some tools write the drill files into one), but hidden ones are not:
+    # a .git / .history version store holds compressed objects that can look like CAM files
+    root = Path(directory)
+    files = [p for p in root.glob("**/*")
+             if p.is_file() and not any(part.startswith(".") for part in p.relative_to(root).parts)]
     return classify_files(files)
 
 

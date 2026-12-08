@@ -59,6 +59,12 @@ from .model import BoardModel
 MM = 1e-3
 RHO_CU = 1.0 / (COPPER_SIGMA_S_PER_MM * 1000.0)          # ohm*m
 Z_SOURCE = 1e-6                 # internal impedance of the terminal voltage sources, ohm (pad = equipotential)
+# Terminal voxels conduct 100x better than copper: the terminal is the soldered lead / pin over the pad, one
+# potential. PyPEEC attaches a lumped source to EVERY voxel of its terminal (a current source as I/n per voxel,
+# a voltage source through n*Z per voxel), so with copper-resistivity terminals the pad was not equipotential:
+# a multi-pad current terminal split its current by voxel count, a large reference terminal absorbed up to
+# 16 % of the power in the source links, and the reported input power (mean voxel V x I) was off by as much.
+TERMINAL_RHO_FACTOR = 0.01
 SKIN_TARGET_FRAC = 1.0          # a voxel <= 1 skin depth is called "resolved" (see module docstring)
 VOXEL_BUDGET = 3.0e6            # FFT grid cells (nx*ny*nz) that solve in minutes on a desktop
 DEFAULT_FMIN, DEFAULT_FMAX, DEFAULT_NDEC = 1e3, 1.2e8, 3.0
@@ -192,6 +198,8 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
     non-reference model.drive_terminals; model.components are placed on the board."""
     s = s or PeecSettings()
     notes: list[str] = []
+    if model.stackup_mismatch():
+        raise PeecBuildError(model.stackup_mismatch())
     coppers = _copper_layers(model)
     n_cu = len(coppers)
     mode = "op" if op is not None else "ports"
@@ -276,7 +284,9 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
             raise PeecBuildError(f"Drive terminal '{d.name}': its pads are on different nets.")
         terminals.append(dict(name=f"term{len(terminals)}", label=d.name, net=pts[0][0], x=pts[0][1], y=pts[0][2],
                               points=[[p[1], p[2]] for p in pts], layer=None, reference=bool(d.reference),
-                              pad_refs=[model.ref_at_point(p[1], p[2]) for p in pts]))
+                              pad_refs=[model.ref_at_point(p[1], p[2]) for p in pts],
+                              through=bool(getattr(d, "through", False)),
+                              pad_layers=list(getattr(d, "pad_layers", None) or [])))
     comp_pads = []                                       # per component: [(geom, net), (geom, net)]
     for c in comps_in:
         if len(c.pads) != 2:
@@ -312,7 +322,62 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
         geometry_shape[f"net{net_id[n]}"] = entries
 
     # ---- terminal pads
+    t_pl = s.via_plating_um / 1000.0
+    pin_holes = set()                                    # holes taken by 'pin through the hole' terminals
     for t in terminals:
+        if t.get("through"):
+            entries, rest = [], []
+            for px, py in t.get("points", [[t["x"], t["y"]]]):
+                holes = [v for v in model.vias if v.net_name == t["net"] and v.is_plated and v.drill_dia > 0
+                         and math.hypot((v.slot_center or (v.x, v.y))[0] - px,
+                                        (v.slot_center or (v.x, v.y))[1] - py) < 1e-3]
+                if not holes:
+                    rest.append([px, py])
+                    continue
+                pin_holes.update(v.uid for v in holes)
+                column = unary_union([Point(v.x, v.y).buffer(max(v.drill_dia + 2 * t_pl, 1.5 * s.cell_mm) / 2.0, 16)
+                                      for v in holes])
+                for key in layer_keys:
+                    pad = _footprint(model, _Attach(px, py, t["net"]), key)
+                    shape = column if pad is None or pad.is_empty else unary_union([pad, column])
+                    entries += _shape_entries(shape, [tag_of_cu[_copper_index(key, n_cu)]])
+                entries += _shape_entries(column, through_tags)
+            if rest:
+                notes.append(f"Terminal '{t.get('label', t['name'])}': 'pin through the hole' is set but "
+                             f"{len(rest)} of its pads are not on a plated hole; those use the pad on one layer.")
+            if entries:
+                t["layer"] = layer_keys[0]
+                if rest:                                 # mixed: the other pads as usual, on the first layer found
+                    for key in layer_keys:
+                        sh = [g for g in (_footprint(model, _Attach(px, py, t["net"]), key) for px, py in rest)
+                              if g is not None and not g.is_empty]
+                        if sh:
+                            entries += _shape_entries(unary_union(sh), [tag_of_cu[_copper_index(key, n_cu)]])
+                            break
+                geometry_shape[t["name"]] = entries
+                net_domains[t["net"]].append(t["name"])
+                continue
+        pl = t.get("pad_layers") or []
+        if any(k in layer_keys for k in pl):              # pads clicked on a known layer: each on its own layer
+            entries = []
+            for k, (px, py) in enumerate(t["points"]):
+                key = pl[k] if k < len(pl) and pl[k] in layer_keys else None
+                fp = None
+                for kk in ([key] if key else layer_keys):
+                    g = _footprint(model, _Attach(px, py, t["net"]), kk)
+                    if g is not None and not g.is_empty:
+                        fp, key = g, kk
+                        break
+                if fp is None:
+                    raise PeecBuildError(f"Terminal '{t.get('label', t['name'])}': no pad of net '{t['net']}' at "
+                                         f"({px:.3f}, {py:.3f}) mm on {key or 'any layer'}.")
+                if min(fp.bounds[2] - fp.bounds[0], fp.bounds[3] - fp.bounds[1]) < 1.5 * s.cell_mm:
+                    fp = fp.buffer(0.75 * s.cell_mm)
+                entries += _shape_entries(fp, [tag_of_cu[_copper_index(key, n_cu)]])
+                t["layer"] = t.get("layer") or key
+            geometry_shape[t["name"]] = entries
+            net_domains[t["net"]].append(t["name"])
+            continue
         fp, layer = None, None
         for key in layer_keys:
             shapes = [_footprint(model, _Attach(px, py, t["net"]), key) for px, py in t.get("points", [[t["x"], t["y"]]])]
@@ -336,21 +401,68 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
         geometry_shape[t["name"]] = _shape_entries(fp, [tag_of_cu[_copper_index(layer, n_cu)]])
         net_domains[t["net"]].append(t["name"])
 
+    # ---- operating point: the source sits on a small SPOT at each clicked pad; the rest of the terminal
+    # footprint (the pad, or the pin through all layers) is a 'lead' conductor, 100x better than copper.
+    # PyPEEC wires a lumped source to every voxel of its domain: spread over a whole pad (or a 6-layer pin)
+    # those wires close loops around the magnetic field, and at 125 kHz circulating currents in them
+    # absorbed 7-16 % of the power at the reference terminal (none at DC). A spot has no room for loops.
+    lead_names = []
+    if mode == "op":
+        for t in terminals:
+            full = geometry_shape.pop(t["name"])
+            lead = "lead" + t["name"][4:]
+            geometry_shape[lead] = full
+            net_domains[t["net"]].insert(net_domains[t["net"]].index(t["name"]), lead)
+            lead_names.append(lead)
+            spots = []
+            r_spot = max(1.0 * s.cell_mm, 0.2)
+            for px, py in t.get("points", [[t["x"], t["y"]]]):
+                pt = Point(px, py)
+                hit = next((e for e in full if Polygon(e["shape_data"]["coord_shell"]).buffer(1e-12)
+                            .contains(Point(px * MM, py * MM))), None)
+                if hit is None:                          # clicked point outside its own pad: nearest piece
+                    hit = min(full, key=lambda e: Polygon(e["shape_data"]["coord_shell"]).distance(Point(px * MM, py * MM)))
+                    shell = Polygon([(x / MM, y / MM) for x, y in hit["shape_data"]["coord_shell"]])
+                    pt = shell.representative_point() if shell.distance(pt) > 0 else pt
+                shell = Polygon([(x / MM, y / MM) for x, y in hit["shape_data"]["coord_shell"]]).buffer(0)
+                spot = pt.buffer(r_spot, 16).intersection(shell)
+                if spot.is_empty or spot.area < (0.5 * s.cell_mm) ** 2:
+                    spot = pt.buffer(r_spot, 16)
+                spots += _shape_entries(spot, hit["shape_layer"][:1])
+            geometry_shape[t["name"]] = spots
+
     # ---- vias
     via_domains, via_area, via_count = [], {}, {}
     t_pl = s.via_plating_um / 1000.0
+    # One domain per net AND hole kind (drill size; plated slot): each column gets the resistivity that
+    # gives it the DC resistance of its own real barrels. A single domain per net forced one resistivity
+    # on columns of very different area/barrel ratio (a 0.3 mm via: column ~4x its barrel; a 3 mm slot:
+    # ~45x) -- small vias came out ~2x too resistive and large holes several times too conductive.
     for n in nets:
-        vias = [v for v in model.vias if v.net_name == n and v.is_plated and v.drill_dia > 0]
+        vias = [v for v in model.vias if v.net_name == n and v.is_plated and v.drill_dia > 0
+                and v.uid not in pin_holes]
         if not vias or n_cu < 2:
             continue
-        dom = f"via{net_id[n]}"
-        discs = unary_union([Point(v.x, v.y).buffer(max(v.drill_dia + 2 * t_pl, 1.5 * s.cell_mm) / 2.0, 12)
-                             for v in vias])
-        geometry_shape[dom] = _shape_entries(discs, through_tags)
-        via_domains.append(dom)
-        net_domains[n].append(dom)
-        via_area[dom] = sum(math.pi * t_pl * (v.drill_dia + t_pl) for v in vias) * MM * MM
-        via_count[dom] = len(vias)
+        kinds: dict = {}
+        for v in vias:
+            kinds.setdefault((round(v.drill_dia, 4), v.slot_center is not None), []).append(v)
+        taken = None
+        for gi, key in enumerate(sorted(kinds, key=lambda k: (-k[0], k[1]))):   # largest holes first
+            group = kinds[key]
+            dom = f"via{net_id[n]}" if len(kinds) == 1 else f"via{net_id[n]}_{gi}"
+            discs = unary_union([Point(v.x, v.y).buffer(max(v.drill_dia + 2 * t_pl, 1.5 * s.cell_mm) / 2.0, 12)
+                                 for v in group])
+            if taken is not None:                         # groups must not overlap (no conflict rule)
+                discs = discs.difference(taken)
+            if discs.is_empty:
+                continue
+            taken = discs if taken is None else taken.union(discs)
+            geometry_shape[dom] = _shape_entries(discs, through_tags)
+            via_domains.append(dom)
+            net_domains[n].append(dom)
+            via_area[dom] = sum(t_pl * v.barrel_mm if v.barrel_mm else math.pi * t_pl * (v.drill_dia + t_pl)
+                                for v in group) * MM * MM
+            via_count[dom] = len(group)
 
     # ---- components: solder over both pads (copper of the pad's net) + the block between them
     components = []
@@ -384,11 +496,13 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
     term_names = [t["name"] for t in terminals]
     net_names = [f"net{i}" for i in range(len(nets))]
     comp_doms = [c["dom"] for c in components]
-    conflict_rules = [{"domain_resolve": net_names + via_domains, "domain_keep": term_names}]
+    conflict_rules = [{"domain_resolve": net_names + via_domains + lead_names, "domain_keep": term_names}]
+    if lead_names:
+        conflict_rules.append({"domain_resolve": net_names + via_domains, "domain_keep": lead_names})
     if via_domains:
         conflict_rules.append({"domain_resolve": via_domains, "domain_keep": net_names})
     if comp_doms:
-        conflict_rules.append({"domain_resolve": comp_doms, "domain_keep": net_names + term_names})
+        conflict_rules.append({"domain_resolve": comp_doms, "domain_keep": net_names + term_names + lead_names})
 
     geometry = {
         "mesh_type": "shape",
@@ -416,6 +530,9 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
         "terminal": {"domain_list": term_names, "material_type": "electric",
                      "orientation_type": "isotropic", "var_type": "lumped"},     # copper; its own name for reports
     }
+    if lead_names:
+        material_def["lead"] = {"domain_list": lead_names, "material_type": "electric",
+                                "orientation_type": "isotropic", "var_type": "lumped"}
     for dom in via_domains:
         material_def[f"mat_{dom}"] = {"domain_list": [dom], "material_type": "electric",
                                       "orientation_type": "isotropic", "var_type": "lumped"}
@@ -426,7 +543,9 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
                               "source_type": "voltage" if (mode == "ports" or t["reference"]) else "current",
                               "var_type": "lumped"} for t in terminals}
     material_val = {"copper": {"rho_re": RHO_CU, "rho_im": 0.0},
-                    "terminal": {"rho_re": RHO_CU, "rho_im": 0.0}}
+                    "terminal": {"rho_re": RHO_CU * (TERMINAL_RHO_FACTOR if mode == "op" else 1.0), "rho_im": 0.0}}
+    if lead_names:
+        material_val["lead"] = {"rho_re": RHO_CU * TERMINAL_RHO_FACTOR, "rho_im": 0.0}
     for dom in via_domains:                               # final value set after meshing (needs voxel counts)
         material_val[f"mat_{dom}"] = {"rho_re": RHO_CU, "rho_im": 0.0}
     for c in components:                                  # final value set after meshing (needs voxel counts)
@@ -653,7 +772,45 @@ def mesh_case(case: PeecCase):
     if dropped:
         case.notes.append(f"{dropped} voxels of copper not connected to any port terminal were left out "
                           f"(floating copper has no defined potential).")
+    if case.mode == "op":
+        # A reference terminal is a 0 V voltage source tied to EVERY voxel of its spot through a tiny
+        # impedance. At AC the spot's voxels sit at slightly different induced potentials, and those stiff
+        # links then carry circulating currents whose loss is real power taken from the source (measured:
+        # 5 % of the copper loss on XR800 at 0.25 mm). One voxel per pad has no loop: keep the voxel nearest
+        # to each clicked point, the rest of the spot joins the pad's lead.
+        cen = np.asarray(vox["c"], float)
+        dd = np.asarray(vox["d"], float)
+        org = cen - np.array([nx, ny, nz]) * dd / 2.0
+        for t in case.terminals:
+            idx = dom.get(t["name"])
+            lead = "lead" + t["name"][4:]
+            if not t["reference"] or idx is None or len(idx) <= len(t["points"]) or lead not in dom:
+                continue
+            ix, iy, iz = idx % nx, (idx // nx) % ny, idx // (nx * ny)
+            xs = (org[0] + (ix + 0.5) * dd[0]) * 1e3
+            ys = (org[1] + (iy + 0.5) * dd[1]) * 1e3
+            keep = set()
+            for px, py in t["points"]:
+                r2 = (xs - px) ** 2 + (ys - py) ** 2 - 1e-9 * iz      # nearest; ties -> the upper voxel
+                keep.add(int(np.argmin(r2)))
+            sel = np.zeros(len(idx), bool)
+            sel[list(keep)] = True
+            dom[lead] = np.concatenate([dom[lead], idx[~sel]])
+            dom[t["name"]] = idx[sel]
     for name in list(dom):
+        if len(dom[name]) == 0 and name.startswith("lead"):     # a pad no larger than its source spot
+            del dom[name]
+            for doms in case.net_domains.values():
+                if name in doms:
+                    doms.remove(name)
+            lead_def = case.problem["material_def"].get("lead")
+            if lead_def and name in lead_def["domain_list"]:
+                lead_def["domain_list"].remove(name)
+                if not lead_def["domain_list"]:
+                    del case.problem["material_def"]["lead"]
+                    for sw in case.problem["sweep_solver"].values():
+                        sw["param"]["material_val"].pop("lead", None)
+            continue
         if len(dom[name]) == 0:
             raise PeecBuildError(f"Domain '{name}' is empty after voxelization: use a smaller cell.")
     vox["domain_def"] = {k: v for k, v in dom.items()}

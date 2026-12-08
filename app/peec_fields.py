@@ -41,7 +41,7 @@ from xml.sax.saxutils import escape
 
 import numpy as np
 
-from .pypeec_gen import PeecCase, RHO_CU
+from .pypeec_gen import PeecCase, RHO_CU, TERMINAL_RHO_FACTOR
 
 
 def _complex(a):
@@ -128,6 +128,7 @@ def base_grid(case: PeecCase, domain_def: dict, solution: dict, out_dir: str) ->
     pos_in_vc = {int(v): i for i, v in enumerate(idx_vc)}
     net_id = np.zeros(len(idx_vc), dtype=np.int32)
     part = np.zeros(len(idx_vc), dtype=np.int32)
+    spot = np.zeros(len(idx_vc), dtype=bool)          # the source voxels themselves (current injected there)
     rho = np.full(len(idx_vc), RHO_CU)
     via_factor = case.grid.get("via_rho_factor", {})
     term_names = {t["name"] for t in case.terminals}
@@ -136,8 +137,12 @@ def base_grid(case: PeecCase, domain_def: dict, solution: dict, out_dir: str) ->
             sel = [pos_in_vc[int(v)] for v in np.asarray(domain_def.get(dom, []), dtype=np.int64)
                    if int(v) in pos_in_vc]
             net_id[sel] = k
-            if dom in term_names:
+            if dom in term_names or dom.startswith("lead"):   # source spot / lead (pad under the lead, pin)
                 part[sel] = 2
+                if dom in term_names:
+                    spot[sel] = True
+                if getattr(case, "mode", "ports") == "op":
+                    rho[sel] = RHO_CU * TERMINAL_RHO_FACTOR
             elif dom in via_factor:
                 part[sel] = 1
                 rho[sel] = RHO_CU * via_factor[dom]
@@ -156,7 +161,7 @@ def base_grid(case: PeecCase, domain_def: dict, solution: dict, out_dir: str) ->
     base.field_data["net_names"] = np.array(nets)
     with open(os.path.join(out_dir, "nets.txt"), "w") as fh:
         fh.write("net_id net\n" + "".join(f"{k} {nm}\n" for k, nm in enumerate(nets, 1)))
-    return dict(base=base, net_id=net_id, part=part, rho=rho, idx_vc=idx_vc, pos_in_vc=pos_in_vc, n=n, d=d,
+    return dict(base=base, net_id=net_id, part=part, spot=spot, rho=rho, idx_vc=idx_vc, pos_in_vc=pos_in_vc, n=n, d=d,
                 vol_m3=float(np.prod(d)), nets=nets, comp_rows=comp_rows, layer=layer,
                 along={cmp["name"]: ((ix if cmp["axis"] == 0 else iy)[comp_rows[cmp["name"]]])
                        for cmp in (getattr(case, "components", []) or [])})
