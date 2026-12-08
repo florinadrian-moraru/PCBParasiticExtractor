@@ -10,6 +10,21 @@ Conventions
     skin depth is below the copper thickness, so harmonics are ranked by |I_k|^2 * max(1, sqrt(f_k / f_skin))
     summed over all terminals, and the strongest are kept until `keep_fraction` of that total is covered
     (always the fundamental; never more than `max_harmonics`). The rest is reported as left out.
+  * Two ways to turn a record into harmonics:
+      spectrum()           the LAST n whole periods (a steady state that repeats)
+      envelope_spectrum()  EVERY switching period of the record (a converter whose current is modulated by a
+                           slow envelope, e.g. the line-frequency envelope of a PFC or single-stage OBC). Each
+                           period n is FFT'd on its own: I_k(n). The loss of harmonic k averaged over the record
+                           is R_k mean_n |I_k(n)|^2 / 2, so ONE solve per harmonic at the amplitude
+                           sqrt(mean_n |I_k(n)|^2) (the rms of that harmonic over the envelope) gives the exact
+                           time-averaged loss of a single driven terminal (R taken at k f0: the sidebands of a slow
+                           envelope sit within a few % of the line). The loss of period n is then
+                           sum_k P_k |I_k(n)|^2 / mean|I_k|^2: the loss over time and its crest. The phases are
+                           those of the crest period (the period with the most loss), so the crest period can be
+                           rebuilt by scaling each harmonic (envelope_harmonics()). Several driven terminals: each
+                           harmonic is solved along the dominant direction of the terminals' currents over the
+                           record; exact if their ratio is the same in every period (coherence 1), else the
+                           incoherent rest is reported.
 """
 from __future__ import annotations
 
@@ -91,6 +106,7 @@ class Spectrum:
     harmonics: np.ndarray             # harmonic numbers 0..K
     phasors: dict                     # column -> complex peak phasors, index = harmonic number (0 = DC value)
     period_mismatch: dict = field(default_factory=dict)   # column -> |x(end) - x(start)| / peak-to-peak
+    envelope: dict = None             # envelope_spectrum() only: per-period phasors and checks
 
 
 def spectrum(w: Waveforms, f0: float, n_periods: int = 1, samples_per_period: int = 4096,
@@ -162,7 +178,10 @@ DC_PROXY_HZ = 1.0     # the DC term is solved at 1 Hz: inductive voltages ~1e-6 
 
 def harmonics_for_case(sp: Spectrum, keep: list, dc: bool, mapping: dict, scale: dict = None) -> list:
     """op["harmonics"] entries: mapping = {drive terminal name: (csv column, sign)} -- sign -1 if the
-    column measures current OUT of the board; scale = optional {terminal: factor}."""
+    column measures current OUT of the board; scale = optional {terminal: factor}. A whole-record spectrum
+    (envelope_spectrum) goes through envelope_harmonics."""
+    if sp.envelope is not None and not scale:
+        return envelope_harmonics(sp, keep, dc, mapping)[0]
     out = []
     ks = ([0] if dc else []) + [k for k in keep if k > 0]
     for k in ks:
@@ -172,6 +191,132 @@ def harmonics_for_case(sp: Spectrum, keep: list, dc: bool, mapping: dict, scale:
             cur[term] = [z.real, z.imag]
         out.append({"f": DC_PROXY_HZ if k == 0 else k * sp.f0, "k": int(k), "dc": k == 0, "I": cur})
     return out
+
+
+ENV_SAMPLES = 1024                    # samples per switching period for the whole-record analysis
+ENV_MAX_SAMPLES = 1 << 25             # whole record: fewer samples per period above this
+
+
+def _loss_weight(K: int, f0: float, f_skin: float = 3.5e6) -> np.ndarray:
+    """The ranking weight of choose_harmonics per harmonic 0..K (DC x 2: a peak phasor carries 1/2)."""
+    fk = np.arange(K + 1) * f0
+    w = np.maximum(1.0, np.sqrt(np.maximum(fk, 1.0) / f_skin))
+    w[0] = 2.0
+    return w
+
+
+def envelope_spectrum(w: Waveforms, f0: float, samples_per_period: int = ENV_SAMPLES, columns=None,
+                      f_skin: float = 3.5e6) -> Spectrum:
+    """Whole-record analysis: every whole switching period from the start of the record, FFT'd on its own.
+    Spectrum.phasors holds, per column and harmonic, the rms over the record of the per-period phasor
+    (sqrt(mean_n |I_k(n)|^2)) with the phase of the crest period; Spectrum.envelope the per-period phasors
+    and the checks:
+      X            column -> (N, K+1) complex peak phasors of every period
+      crest        index of the period with the largest loss-weighted current (sum_k w_k |I_k(n)|^2)
+      proxy        that loss-weighted current per period (relative loss over time, before the solve)
+      end_mismatch |proxy(first) - proxy(last)| / max: large = the record does not cover whole envelope
+                   periods (the average then depends on where the record starts and ends)
+      f_drift_hz   frequency error estimated from the phase drift of the fundamental from period to
+                   period (the true switching frequency is f0 + f_drift_hz, if it is constant)
+      leftover_s   the part at the end of the record that is not a whole period (not used)"""
+    T = 1.0 / f0
+    span = w.t[-1] - w.t[0]
+    N = int(math.floor(span * f0 * (1 + 1e-9)))
+    if N < 2:
+        raise WaveformError(f"The record is {span * 1e6:.4g} us long: the whole-record analysis needs at least two "
+                            f"periods of {f0:g} Hz.")
+    spp = int(samples_per_period)
+    while N * spp > ENV_MAX_SAMPLES and spp > 128:
+        spp //= 2
+    t_start = w.t[0]
+    tt = t_start + np.arange(N * spp) * (T / spp)
+    X, proxy = {}, np.zeros(N)
+    K = spp // 2
+    wk = _loss_weight(K, f0, f_skin)
+    for c in (columns or list(w.columns)):
+        x = np.interp(tt, w.t, w.columns[c]).reshape(N, spp)
+        Xc = np.fft.rfft(x, axis=1) / spp
+        Xc[:, 1:] *= 2.0
+        Xc[:, 0] = Xc[:, 0].real
+        X[c] = Xc
+        proxy += (np.abs(Xc) ** 2 * wk).sum(1)
+    crest = int(np.argmax(proxy))
+    out = {}
+    for c, Xc in X.items():
+        mag = np.sqrt((np.abs(Xc) ** 2).mean(0))
+        ph = np.angle(Xc[crest])
+        out[c] = mag * np.exp(1j * ph)
+        out[c][0] = mag[0] * (1.0 if Xc[crest, 0].real >= 0 else -1.0)
+    z = sum((Xc[1:, 1] * np.conj(Xc[:-1, 1])).sum() for Xc in X.values())
+    dphi = float(np.angle(z)) if abs(z) > 0 else 0.0
+    pmax = float(proxy.max()) or 1.0
+    env = dict(X=X, crest=crest, proxy=proxy, T=T, t_start=float(t_start), n=N, spp=spp,
+               end_mismatch=float(abs(proxy[0] - proxy[-1]) / pmax), crest_to_mean=float(pmax / max(proxy.mean(), 1e-300)),
+               f_drift_hz=dphi / (2 * math.pi) * f0, leftover_s=float(span - N * T))
+    return Spectrum(f0=f0, n_periods=N, t0=float(t_start + crest * T), harmonics=np.arange(K + 1), phasors=out,
+                    period_mismatch={}, envelope=env)
+
+
+def _sig(v, n=5):
+    return float(f"{v:.{n}g}")
+
+
+def envelope_harmonics(sp: Spectrum, keep: list, dc: bool, mapping: dict) -> tuple[list, dict]:
+    """op["harmonics"] entries for a whole-record spectrum, and the envelope data the results need.
+    Per harmonic k, with I(n) the vector of the mapped terminal currents in period n:
+        M = mean_n I(n) I(n)^H,  lambda, v = its largest eigenvalue and eigenvector
+        solved current      sqrt(lambda) v   (phase: the crest period's projection is real and positive)
+        a(n) = v^H I(n)     the projection of period n:  g(n) = |a(n)|^2 / lambda  (mean 1)
+        loss of period n    P_k g(n);  crest period: currents x crest = |a(crest)| / sqrt(lambda)
+        coherence           lambda / trace(M): 1 when the terminals keep the same ratio in every period
+    One terminal: the solved amplitude is the rms of I_k(n) over the record and the coherence is 1.
+    The entries carry "crest" and "coherence"; the dict: n, T_s, t_start_s, crest (index), crest_t_s,
+    t_ms (period centres), g {k: [...]}, rms_in {terminal: [... A rms per period]}, coherence_min,
+    end_mismatch, f_drift_hz, crest_to_mean (loss-weighted current, before the solve), spp."""
+    env = sp.envelope
+    X, N, crest = env["X"], env["n"], env["crest"]
+    terms = list(mapping)
+    out, g, cohs = [], {}, {}
+    ks = ([0] if dc else []) + [k for k in keep if k > 0]
+    for k in ks:
+        A = np.stack([X[col][:, k] * sign for col, sign in (mapping[t] for t in terms)], axis=1)   # (N, m)
+        M = (A.T @ A.conj()) / N
+        lam, V = np.linalg.eigh(M)
+        lam1, v = float(max(lam[-1], 0.0)), V[:, -1]
+        a = A @ v.conj()
+        if abs(a[crest]) > 0:
+            v = v * np.exp(1j * np.angle(a[crest]))
+            a = A @ v.conj()
+        tr = float(np.trace(M).real)
+        if lam1 > 0:
+            Is = math.sqrt(lam1) * v
+            gk = np.abs(a) ** 2 / lam1
+            s = float(abs(a[crest]) / math.sqrt(lam1))
+        else:
+            Is, gk, s = np.zeros(len(terms), complex), np.zeros(N), 1.0
+        coh = lam1 / tr if tr > 0 else 1.0
+        cur = {}
+        for t, z in zip(terms, Is):
+            z = complex(z)
+            cur[t] = [z.real, 0.0] if k == 0 else [z.real, z.imag]
+        out.append({"f": DC_PROXY_HZ if k == 0 else k * sp.f0, "k": int(k), "dc": k == 0, "I": cur,
+                    "crest": s, "coherence": float(coh)})
+        g[str(k)] = [_sig(x, 4) for x in gk]
+        cohs[k] = coh
+    rms_in = {}
+    for t in terms:
+        col, sign = mapping[t]
+        Xc = X[col]
+        r2 = np.abs(Xc[:, 0]) ** 2 + 0.5 * (np.abs(Xc[:, 1:]) ** 2).sum(1)
+        rms_in[t] = [_sig(x, 4) for x in np.sqrt(r2) * abs(sign)]
+    T = env["T"]
+    info = dict(n=N, T_s=T, t_start_s=env["t_start"], crest=crest, crest_t_s=env["t_start"] + crest * T,
+                t_ms=[_sig((env["t_start"] + (n + 0.5) * T) * 1e3, 7) for n in range(N)], g=g, rms_in=rms_in,
+                coherence_min=float(min(cohs.values())) if cohs else 1.0,
+                coherence_worst_k=int(min(cohs, key=cohs.get)) if cohs else 1,
+                end_mismatch=env["end_mismatch"], f_drift_hz=env["f_drift_hz"], crest_to_mean=env["crest_to_mean"],
+                spp=env["spp"], leftover_s=env["leftover_s"])
+    return out, info
 
 
 def synth_csv(path: str, f0: float = 125e3, i_dc: float = 20.0, i_pp: float = 30.0, periods: int = 6,
@@ -208,7 +353,7 @@ def gen_check(shape: str, f: float, rise_s: float = 0.0, fall_s: float = 0.0, on
 
 def generate(shape: str, f: float, amplitude: float, offset: float = 0.0, rise_s: float = 0.0,
              fall_s: float = 0.0, on_s: float = 0.0, periods: int = 1, name: str = "I(gen)",
-             ac_only: bool = False) -> Waveforms:
+             ac_only: bool = False, envelope_s: float = 0.0, samples: int = GEN_SAMPLES) -> Waveforms:
     """A test waveform swinging between offset - amplitude and offset + amplitude, starting at t = 0:
       sine       offset + A sin(2 pi f t)
       triangle   rises from the low to the high level in rise_s, falls back in the rest of the period
@@ -217,13 +362,17 @@ def generate(shape: str, f: float, amplitude: float, offset: float = 0.0, rise_s
       trapezoid  rise_s, then high, fall_s, then low; on_s is the width at the 50 % level
                  (rise = fall = 0: rectangular)
     Edges shorter than one sample (T / 4096) are one sample long. ac_only: the mean is removed (offset
-    ignored), e.g. for a current into a capacitor bank, which cannot carry DC."""
+    ignored), e.g. for a current into a capacitor bank, which cannot carry DC.
+    envelope_s > 0: a record of that length (rounded to whole periods) multiplied by the half-sine envelope
+    |sin(pi t / envelope_s)| -- e.g. 10 ms: the envelope of a 50 Hz line, rectified; `periods` is ignored."""
     err = gen_check(shape, f, rise_s, fall_s, on_s)
     if err:
         raise WaveformError(err)
     T = 1.0 / f
-    n = GEN_SAMPLES
+    n = int(samples)
     dt = T / n
+    if envelope_s > 0:
+        periods = max(1, int(round(envelope_s * f)))
     i = np.arange(periods * n + 1)                         # whole periods, end point included
     t = i * dt
     ph = (i % n) * dt                                      # time within the period, exact
@@ -241,8 +390,10 @@ def generate(shape: str, f: float, amplitude: float, offset: float = 0.0, rise_s
     else:
         raise WaveformError(f"unknown shape {shape}")
     x = amplitude * u
-    x = x - x[:-1].mean() if ac_only else x + offset
-    return Waveforms(t=t, columns={name: x}, source=f"generated {shape}")
+    x = x - x[:n].mean() if ac_only else x + offset
+    if envelope_s > 0:
+        x = x * np.abs(np.sin(np.pi * t / (periods * T)))
+    return Waveforms(t=t, columns={name: x}, source=f"generated {shape}" + (" with an envelope" if envelope_s > 0 else ""))
 
 
 def gen_describe(spec: dict) -> str:
@@ -256,6 +407,8 @@ def gen_describe(spec: dict) -> str:
     elif s == "trapezoid":
         txt += (f", rise {spec['rise_s'] * 1e6:g} us, on {spec['on_s'] * 1e6:g} us (50 %), "
                 f"fall {spec['fall_s'] * 1e6:g} us")
+    if spec.get("envelope_ms"):
+        txt += f"; half-sine envelope over {spec['envelope_ms']:g} ms (amplitude and offset are the crest values)"
     return txt
 
 

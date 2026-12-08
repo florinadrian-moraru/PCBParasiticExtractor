@@ -568,16 +568,45 @@ Two setups for a capacitor bank:
 |---|---|
 | CSV file / Built-in waveform | where the currents come from (choose at the top) |
 | CSV | first column time in seconds, then one column per current in amperes. Separator `,` `;` or tab, header lines are skipped. A QSpice export (*File > Export data*) works as is. |
-| Built-in waveform | one column `I(gen)`, map it to the driven terminal(s) like a CSV column (scale −1 where it flows out). It swings between offset − amplitude and offset + amplitude (amplitude = half of peak-to-peak). **Sine**: frequency, amplitude, offset. **Triangle**: + rise time (low → high; half the period = symmetric). **Trapezoid / rectangular**: + rise time, on-time (pulse width at the 50 % level), fall time (rise = fall = 0: rectangular; edges shorter than period/4096 are one sample). **Sawtooth**: + fall time (0 = ideal edge). **AC only** removes the mean (the offset is then ignored): use it for a current that cannot carry DC, e.g. into a capacitor bank. The fundamental follows the frequency; one period is analysed. The generated waveform is saved with the results (`generated_waveform.csv`) and the settings in `case.json` (`op_generator`) |
+| Built-in waveform | one column `I(gen)`, map it to the driven terminal(s) like a CSV column (scale −1 where it flows out). It swings between offset − amplitude and offset + amplitude (amplitude = half of peak-to-peak). **Sine**: frequency, amplitude, offset. **Triangle**: + rise time (low → high; half the period = symmetric). **Trapezoid / rectangular**: + rise time, on-time (pulse width at the 50 % level), fall time (rise = fall = 0: rectangular; edges shorter than period/4096 are one sample). **Sawtooth**: + fall time (0 = ideal edge). **AC only** removes the mean (the offset is then ignored): use it for a current that cannot carry DC, e.g. into a capacitor bank. **Envelope**: *Half-sine envelope over … ms* multiplies the waveform by \|sin(π t / record)\| over a record of that length (10 ms = a rectified 50 Hz line); amplitude and offset are then the crest values, and the record is analysed as a whole (see *Modulated currents* below). The fundamental follows the frequency; without an envelope one period is analysed. The generated waveform is saved with the results (`generated_waveform.csv`) and the settings in `case.json` (`op_generator`) |
 | Show spectrum (FFT)… | opens a window that follows the settings live. Top: the harmonics of each mapped current as bars over frequency (harmonic number on the top axis), **solid = solved, faded = left out**, DC hatched; rms, peak or dB re. the fundamental; linear or logarithmic axes (log amplitude by default, since harmonics fall as 1/k to 1/k²; log frequency for wide spectra). Bottom: the share of the loss-weighted spectrum covered by the N strongest harmonics, with the "cover this share" target (dotted) and the number actually solved (dashed): where the curve flattens, more harmonics add little loss but a full solve each. The toolbar zooms and saves the plot |
-| Fundamental | the period of the steady state; *Detect* finds it from the spectrum |
-| Periods analysed | whole periods at the **end** of the record (the steady state). A warning appears if the window's start and end differ (not a whole period, or not settled) |
+| Fundamental | the switching period; *Detect* finds it from the spectrum |
+| Analysis | **Steady-state window**: the current repeats from period to period; the last periods are analysed. **Whole record, averaged over the envelope**: the current is modulated by a slow envelope (PFC, single-stage charger, anything following the line); every switching period of the record is used. See *Modulated currents* below. In the window mode the review says when the periods of the record differ by more than 15 % in loss-weighted current |
+| Periods analysed | (steady-state window) whole periods at the **end** of the record. A warning appears if the window's start and end differ (not a whole period, or not settled) |
 | Mapping | which column feeds which terminal. Current **into** the board is positive: use −1 if the column measures the current out of the board, or any factor (probe ratio) |
 | Cover this share / at most N harmonics | harmonics are added strongest first, weighted by √f above the skin-effect onset (as their copper loss), until this share is covered. A triangular inductor ripple needs 2–3; a pulsed current needs more |
 | Cell, voxels through the copper | as in §6.5 (the suggestion considers the component pads too) |
 | Subtract the blocks' own inductance | on by default: the part's ESL already contains its own current path (see below) |
 | Copper temperature (°C) | sets the resistivity of the copper, the vias and the terminal leads: +0.393 % per K from 20 °C (100 °C = 1.314 ×). The report states it. The temperature is the same everywhere; the loss rises less than the resistivity where the current distribution is set by resistance (it spreads out more): on XR800 TC_to_TR, 20 → 100 °C gave +21.8 % loss for +31.4 % resistivity. Also in the R, L extraction settings (§6.5) |
 | Animation frames | time steps of one period written for ParaView (0 = none). Each frame is one map of the board on disk (C-par: ~15 MB). Change it later without solving: *Extract > Remake Operating-Point Animation…* (or `python -m app.pypeec_run <folder> --post-only --frames N`) |
+
+**Modulated currents (whole record).** A converter whose current follows the line (a PFC, a single-stage
+charger's transformer current) has a different switching period at every point of the line cycle. The loss
+that heats the board is the **average over the line cycle**, not the loss at the crest: under a half-sine
+envelope the average is half the crest loss, so analysing a few crest periods doubles the loss and the
+temperature rise. With *Whole record, averaged over the envelope*:
+
+* Every whole switching period of the record is cut out (from its start; a part period at the end is left
+  out) and FFT'd on its own: I_k(n), harmonic k in period n.
+* Each harmonic is solved **once**, at its rms over the record, √(mean_n |I_k(n)|²). The loss of a
+  harmonic is R_k |I|²/2, so this gives the **exact time-averaged loss** (R taken at k·f0: the envelope
+  only adds sidebands a few hundred Hz from each line). The number of solves is the same as for one
+  period.
+* The loss of **every period** follows from the same solves: P(n) = Σ_k P_k |I_k(n)|² / mean|I_k|².
+  `envelope_loss.csv` and `envelope_loss.png` show it over the record, with the average and the crest.
+* The phases are those of the **crest period** (the one with the most loss), so peaks, the animation and
+  the waveform chart show the crest period. Loss, rms currents, `J_rms` and the loss maps are averages
+  (they feed the thermal analysis); `J_rms_crest_A_per_mm2` and `loss_crest_W_per_mm3` in
+  `combined.vtu` are the crest period's.
+* **Record what you analyse**: a whole number of envelope periods (e.g. 10 ms or 20 ms at 50 Hz) of a
+  fixed switching frequency. The review warns when the record starts and ends at different envelope
+  levels, and when the phase of the fundamental drifts from period to period (the fundamental is set wrong,
+  or the frequency varies: a variable-frequency converter is not modelled).
+* **Several driven terminals**: each harmonic is solved along the terminals' dominant current pattern over
+  the record. Exact when their ratio is the same in every period; otherwise the review gives the coherence
+  (1 = same ratio) and how much is left out.
+* The spectrum window shows the rms of each harmonic over the record and, below, the rms current of every
+  period with the crest marked.
 
 **Report (PDF).** *Extract > Operating-Point Report (PDF)…* writes a report of a finished result folder:
 tick the sections to include (summary, setup with terminals and stackup, excitation waveform and
@@ -604,7 +633,8 @@ cells, 20 capacitors) one solve took 2–4 minutes; components make the solver i
 | `loss_by_layer.csv` | copper loss of every layer (mW and % of the total) and of the via columns between layers |
 | `loss_map_layers.png`, `loss_map_layers.csv` | **loss map per layer**: top view of every copper layer, loss per board area (mW/mm², summed over the layer thickness), all panels on one colour scale (clipped at the 99.5th percentile so one hot spot does not wash out the rest); the CSV has x, y, layer, mW/mm² for every non-zero cell |
 | `loss_profile.png`, `loss_profile.csv` | **loss along the current path**: mW per mm of length, one line per layer plus the total, in 0.5 mm bins (or one cell if larger). The axis is the straight line from the first driven terminal (s = 0) to the reference terminal; every cell is projected onto it, so for a bent trace read s as the distance along the main direction. The CSV adds the cumulative loss |
-| `combined.vtu` | the whole waveform: `J_rms_A_per_mm2`, `J_peak_A_per_mm2`, `loss_W_per_mm3`, `loss_mW`, `Vdrop_rms_mV`, `Vdrop_peak_mV`, `V_rms_mV`, `V_peak_mV` |
+| `combined.vtu` | the whole waveform: `J_rms_A_per_mm2`, `J_peak_A_per_mm2`, `loss_W_per_mm3`, `loss_mW`, `Vdrop_rms_mV`, `Vdrop_peak_mV`, `V_rms_mV`, `V_peak_mV`; whole-record runs also `J_rms_crest_A_per_mm2`, `loss_crest_W_per_mm3` (the crest period) |
+| `envelope_loss.csv`, `envelope_loss.png` | (whole-record runs) the copper and component loss of every switching period and the rms input current of every period over the record, with the average and the crest |
 | `harmonics.pvd` | one map per solved frequency (time slider = frequency): \|J\| and J vector (peak), V, loss |
 | `period.pvd`, `open_animation.py`, `waveform_curves.csv`, `waveform_dot.pvd` | one period in time. Open with *Open animation* (box at the end of the run) or `paraview --script=open_animation.py`, then press Play. Left: the board, coloured by the instantaneous current density on a fixed scale (one entry per copper layer; `arrows` = current direction on the top layer, direction only). Right: the terminal currents over the same period (solid = rebuilt from the solved harmonics, dashed = the CSV); a dot on each curve marks the instant shown on the left. Choose `Vdrop_mV` in the colour list for the copper voltage drop. *File > Save Animation* writes a video of both panels (MP4 is the best choice: small, plays everywhere including PowerPoint; also AVI / OGV, or a PNG series; tick *Save All Views* to include the chart). For a GIF: save as PNG, then `python tools/frames_to_gif.py <folder> --fps 8 --width 1200` |
 | `solution.pkl.gz` | the solution, so `python -m app.pypeec_run <folder> --post-only` redoes the maps (e.g. with other animation frames) without solving again |

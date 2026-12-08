@@ -16,8 +16,8 @@ from PySide6.QtWidgets import (
 from .components import ComponentError, describe, impedance
 from .pypeec_gen import PeecBuildError, PeecSettings, build_case, estimate_cost, pick_n_jobs, suggest_settings
 from .waveforms import (
-    GEN_SHAPES, WaveformError, choose_harmonics, coverage_curve, estimate_fundamental, gen_check, gen_describe,
-    generate, harmonics_for_case, read_csv, spectrum, window_waveform,
+    GEN_SAMPLES, GEN_SHAPES, WaveformError, choose_harmonics, coverage_curve, estimate_fundamental, gen_check, gen_describe,
+    envelope_harmonics, envelope_spectrum, generate, harmonics_for_case, read_csv, spectrum, window_waveform,
 )
 
 
@@ -196,9 +196,11 @@ class SpectrumWindow(QDialog):
         self._user_upto = False
         self.upto.editingFinished.connect(lambda: setattr(self, "_user_upto", True))
 
-    def set_data(self, sp, series: list, keep: list, dc: bool, keep_fraction: float, max_h: int, note: str = ""):
-        """series = [(label, peak phasors indexed by harmonic number)]; keep = solved harmonic numbers."""
-        self._data = (sp, series, list(keep), dc, keep_fraction, max_h)
+    def set_data(self, sp, series: list, keep: list, dc: bool, keep_fraction: float, max_h: int, note: str = "",
+                 env_series: list = None):
+        """series = [(label, peak phasors indexed by harmonic number)]; keep = solved harmonic numbers;
+        env_series (whole-record spectrum) = [(label, column, scale)] for the rms-per-period plot."""
+        self._data = (sp, series, list(keep), dc, keep_fraction, max_h, env_series)
         if not self._user_upto:
             self.upto.blockSignals(True)
             self.upto.setValue(int(min(2048, max(40, 2 * max(keep or [1]) + 10))))
@@ -218,8 +220,24 @@ class SpectrumWindow(QDialog):
         if not self._data:
             self.canvas.draw_idle()
             return
-        sp, series, keep, dc, keep_fraction, max_h = self._data
-        ax, ax2 = self.fig.subplots(2, 1, height_ratios=[3, 1.3])
+        sp, series, keep, dc, keep_fraction, max_h, env_series = self._data
+        if env_series and sp.envelope is not None:
+            ax, ax2, ax3 = self.fig.subplots(3, 1, height_ratios=[3, 1.3, 1.5])
+            e = sp.envelope
+            tms = (e["t_start"] + (np.arange(e["n"]) + 0.5) * e["T"]) * 1e3
+            for si, (label, col, sc) in enumerate(env_series):
+                Xc = e["X"][col]
+                r = np.sqrt(np.abs(Xc[:, 0]) ** 2 + 0.5 * (np.abs(Xc[:, 1:]) ** 2).sum(1)) * abs(sc)
+                ax3.plot(tms, r, color=self.COLORS[si % len(self.COLORS)], lw=1.2, label=f"{label}: rms per period")
+                ax3.plot([tms[e["crest"]]], [r[e["crest"]]], "o", color=self.COLORS[si % len(self.COLORS)])
+            ax3.axvline(tms[e["crest"]], color="0.4", lw=0.8, ls=":")
+            ax3.annotate(" crest period", (tms[e["crest"]], ax3.get_ylim()[1]), fontsize=8, va="top", color="0.3")
+            ax3.set_xlabel("time in the record (ms)")
+            ax3.set_ylabel("A rms\n(each period)", fontsize=8)
+            ax3.grid(True, alpha=0.3)
+            ax3.legend(fontsize=8, loc="lower right")
+        else:
+            ax, ax2 = self.fig.subplots(2, 1, height_ratios=[3, 1.3])
         K = min(self.upto.value(), len(sp.harmonics) - 1)
         k = np.arange(1, K + 1)
         f = k * sp.f0
@@ -317,6 +335,8 @@ class OperatingPointDialog(QDialog):
         self._sugg = None
         self._spec_win = None
         self._spec_args = None
+        self._env_cache = (None, None)
+        self._env = None
         root = QVBoxLayout(self)
 
         top = QGroupBox("Current waveforms")
@@ -393,6 +413,23 @@ class OperatingPointDialog(QDialog):
         self.gen_form.addRow("Rise time", self.g_rise)
         self.gen_form.addRow("On-time (at 50 %)", self.g_on)
         self.gen_form.addRow("Fall time", self.g_fall)
+        erow = QHBoxLayout()
+        self.g_env = QCheckBox("Half-sine envelope over")
+        self.g_env.setChecked(bool(g.get("envelope_ms", 0.0)))
+        self.g_env.setToolTip("Multiply the waveform by |sin(pi t / record)| over a record of this length: the envelope of "
+                              "a rectified line (10 ms at 50 Hz). Amplitude and offset are the crest values. The record "
+                              "is then analysed as a whole ('Whole record, averaged over the envelope').")
+        self.g_env_ms = QDoubleSpinBox()
+        self.g_env_ms.setRange(0.01, 1000)
+        self.g_env_ms.setDecimals(3)
+        self.g_env_ms.setValue(float(g.get("envelope_ms") or 10.0))
+        self.g_env_ms.setSuffix(" ms")
+        self.g_env.toggled.connect(self._regen)
+        self.g_env_ms.valueChanged.connect(self._regen)
+        erow.addWidget(self.g_env)
+        erow.addWidget(self.g_env_ms)
+        erow.addStretch(1)
+        self.gen_form.addRow("Envelope", erow)
         self.g_info = QLabel("")
         self.g_info.setWordWrap(True)
         self.gen_form.addRow("", self.g_info)
@@ -411,6 +448,16 @@ class OperatingPointDialog(QDialog):
         frow.addWidget(self.f0, 1)
         frow.addWidget(self.det)
         form.addRow("Fundamental", frow)
+        self.mode = QComboBox()
+        self.mode.addItems(["Steady-state window: whole periods at the end of the record",
+                            "Whole record, averaged over the envelope (modulated converters)"])
+        self.mode.setToolTip(
+            "Steady-state window: the current repeats from period to period; the last periods are analysed.\n"
+            "Whole record: the current is modulated by a slow envelope (e.g. the line envelope of a PFC or a "
+            "single-stage charger: record one half or one full line period). Every switching period is analysed; "
+            "each harmonic is solved once at its rms amplitude over the record, so the loss is the time average "
+            "(for the temperature), and the loss of every period, with its crest, follows from the same solves.")
+        form.addRow("Analysis", self.mode)
         self.periods = QSpinBox()
         self.periods.setRange(1, 1000)
         self.periods.setToolTip("Whole periods at the END of the record (the steady state) used for the FFT.")
@@ -493,6 +540,7 @@ class OperatingPointDialog(QDialog):
             w.valueChanged.connect(self._changed)
         for w in (self.periods, self.maxh, self.nz, self.frames):
             w.valueChanged.connect(self._changed)
+        self.mode.currentIndexChanged.connect(self._mode_changed)
         self.sub_l.toggled.connect(self._changed)
         self.csv.editingFinished.connect(self._load)
         self._fill_map([])
@@ -508,7 +556,8 @@ class OperatingPointDialog(QDialog):
         self.src_stack.setCurrentIndex(1 if gen else 0)
         self.f0.setEnabled(not gen)
         self.det.setEnabled(not gen)
-        self.periods.setEnabled(not gen)
+        self.mode.setEnabled(not gen)
+        self.periods.setEnabled(not gen and not self._whole())
         if gen:
             self._regen()
         elif self.csv.text().strip() and os.path.isfile(self.csv.text().strip()):
@@ -517,6 +566,13 @@ class OperatingPointDialog(QDialog):
             self._w = None
             self._fill_map([])
             self._review()
+
+    def _whole(self) -> bool:
+        return self.mode.currentIndex() == 1
+
+    def _mode_changed(self, *_):
+        self.periods.setEnabled(not self.rb_gen.isChecked() and not self._whole())
+        self._changed()
 
     def _shape(self) -> str:
         return GEN_SHAPES[self.g_shape.currentIndex()]
@@ -551,16 +607,27 @@ class OperatingPointDialog(QDialog):
     def generator_spec(self) -> dict:
         return dict(active=self.rb_gen.isChecked(), shape=self._shape(), f=self.g_f.value(),
                     amplitude=self.g_amp.value(), offset=self.g_off.value(), rise_s=self.g_rise.value() * 1e-6,
-                    fall_s=self.g_fall.value() * 1e-6, on_s=self.g_on.value() * 1e-6, ac_only=self.g_ac.isChecked())
+                    fall_s=self.g_fall.value() * 1e-6, on_s=self.g_on.value() * 1e-6, ac_only=self.g_ac.isChecked(),
+                    envelope_ms=self.g_env_ms.value() if self.g_env.isChecked() else 0.0)
 
     def _regen(self, *_):
         if not self.rb_gen.isChecked():
             return
         spec = self.generator_spec()
         try:
+            env_s = spec["envelope_ms"] * 1e-3
+            if env_s and env_s * spec["f"] > 20000:
+                raise WaveformError(f"{env_s * spec['f']:.0f} periods in the envelope: at most 20000.")
+            if env_s and env_s * spec["f"] < 2:
+                raise WaveformError("The envelope must be at least two periods long.")
             self._w = generate(spec["shape"], spec["f"], spec["amplitude"], spec["offset"], spec["rise_s"],
-                               spec["fall_s"], spec["on_s"], periods=1, ac_only=spec["ac_only"])
+                               spec["fall_s"], spec["on_s"], periods=1, ac_only=spec["ac_only"],
+                               envelope_s=env_s, samples=GEN_SAMPLES if not env_s else 512)
             self.g_off.setEnabled(not spec["ac_only"])
+            self.g_env_ms.setEnabled(bool(env_s))
+            self.mode.blockSignals(True)
+            self.mode.setCurrentIndex(1 if env_s else 0)
+            self.mode.blockSignals(False)
         except WaveformError as exc:
             self._w = None
             self.g_info.setText(f"<span style='color:#e05050'>{exc}</span>")
@@ -568,8 +635,9 @@ class OperatingPointDialog(QDialog):
             return
         x = self._w.columns["I(gen)"][:-1]
         self.g_info.setText(f"Column I(gen): mean (DC) {x.mean():.4g} A, rms {np.sqrt((x ** 2).mean()):.4g} A, "
-                            f"from {x.min():.4g} to {x.max():.4g} A. Map it to the driven terminal(s) below "
-                            f"(scale -1 for a terminal where it flows out).")
+                            f"from {x.min():.4g} to {x.max():.4g} A"
+                            + (f" over {len(x) // 512} periods" if env_s else "") +
+                            ". Map it to the driven terminal(s) below (scale -1 for a terminal where it flows out).")
         self.f0.blockSignals(True)
         self.f0.setValue(spec["f"])
         self.f0.blockSignals(False)
@@ -708,13 +776,25 @@ class OperatingPointDialog(QDialog):
         """One period of the mapped input currents (for the waveform chart beside the animation)."""
         if self._w is None or getattr(self, "_sp", None) is None:
             return {}
-        return window_waveform(self._w, self._sp, self._mp)
+        out = window_waveform(self._w, self._sp, self._mp)
+        if self._sp.envelope is not None and self._env:
+            out["envelope"] = self._env               # whole record: the crest period above, and the envelope
+        return out
 
     def max_gb_value(self) -> float:
         return self.max_gb.value()
 
     def n_jobs(self) -> int:
         return pick_n_jobs(self._case, self.max_gb.value()) if self._case else 1
+
+    def _envelope_spectrum(self, cols):
+        """Whole-record spectrum, cached (the FFT of every period of a long record takes a moment)."""
+        spp = 512 if self.rb_gen.isChecked() else None
+        key = (id(self._w), self.f0.value(), tuple(cols), spp)
+        if self._env_cache[0] != key:
+            from .waveforms import ENV_SAMPLES
+            self._env_cache = (key, envelope_spectrum(self._w, self.f0.value(), spp or ENV_SAMPLES, columns=cols))
+        return self._env_cache[1]
 
     def _review(self):
         ok = self.buttons.button(QDialogButtonBox.Ok)
@@ -735,8 +815,10 @@ class OperatingPointDialog(QDialog):
             return
         mp = self._mapping()
         cols = sorted({c for c, _ in mp.values()}) or list(self._w.columns)
+        whole = self._whole()
         try:
-            sp = spectrum(self._w, self.f0.value(), self.periods.value(), columns=cols)
+            sp = self._envelope_spectrum(cols) if whole else spectrum(self._w, self.f0.value(), self.periods.value(),
+                                                                       columns=cols)
         except WaveformError as exc:
             self.info.setPlainText(str(exc))
             self._push_spectrum()
@@ -752,16 +834,53 @@ class OperatingPointDialog(QDialog):
                  "loss-weighted spectrum (|I|^2, weighted by sqrt(f) above ~3.5 MHz) covered by the N strongest "
                  "harmonics; the dotted line is the 'cover this share' setting, the dashed line the harmonics "
                  "actually solved (limited by 'at most this many').")
-        self._spec_args = (sp, series, keep, rep["dc"], self.keep.value() / 100.0, self.maxh.value(), note.strip())
+        if whole:
+            note += (" Whole record: the bars are the rms of each harmonic over the record (the amplitudes solved); "
+                     "the bottom plot is the rms current of every switching period over the record (crest marked).")
+            env_series = [(f"{t}" if s == 1 else f"{t} (x {s:g})", c, s) for t, (c, s) in mp.items()] if mp else \
+                [(c, c, 1.0) for c in cols]
+        else:
+            env_series = None
+        self._spec_args = (sp, series, keep, rep["dc"], self.keep.value() / 100.0, self.maxh.value(), note.strip(),
+                           env_series)
         self._push_spectrum()
         if not mp:
             self.info.setPlainText("Map at least one column to a terminal.")
             return
         mapping = {t: (c, s) for t, (c, s) in mp.items()}
-        self._harm = harmonics_for_case(sp, keep, rep["dc"], mapping)
+        if whole:
+            self._harm, self._env = envelope_harmonics(sp, keep, rep["dc"], mapping)
+        else:
+            self._harm, self._env = harmonics_for_case(sp, keep, rep["dc"], mapping), None
         self._sp, self._mp = sp, mapping
         if self.rb_gen.isChecked():
             lines.append("Built-in waveform I(gen): " + gen_describe(self.generator_spec()))
+        if whole:
+            e = self._env
+            lines.append(f"Whole record: {e['n']} periods of {sp.f0:.6g} Hz = {e['n'] * e['T_s'] * 1e3:.4g} ms from "
+                         f"t = {e['t_start_s'] * 1e3:.4g} ms"
+                         + (f" ({e['leftover_s'] * 1e6:.3g} us at the end, not a whole period, left out)"
+                            if e["leftover_s"] > 1e-3 * e["T_s"] else "") +
+                         f". Crest period: #{e['crest'] + 1} at t = {e['crest_t_s'] * 1e3:.4g} ms. Each harmonic is "
+                         f"solved at its rms amplitude over the record: the loss is the AVERAGE over the record; the "
+                         f"loss of every period (and the crest) follows from the same solves.")
+            lines.append(f"  Before the solve: the loss-weighted current of the crest period is {e['crest_to_mean']:.3g} x "
+                         f"the average (the crest loss is about that much above the average loss).")
+            if e["end_mismatch"] > 0.1:
+                lines.append(f"  WARNING: the record starts and ends at different envelope levels ({100 * e['end_mismatch']:.0f} % "
+                             f"of the crest): it does not seem to cover whole envelope periods, so the average depends "
+                             f"on where it was cut. Export a whole number of envelope periods (e.g. 10 or 20 ms at 50 Hz).")
+            if abs(e["f_drift_hz"]) > 0.005 * sp.f0:
+                lines.append(f"  WARNING: the phase of the fundamental drifts from period to period as if the switching "
+                             f"frequency were {sp.f0 + e['f_drift_hz']:.6g} Hz (or it varies over the record). The "
+                             f"periods are cut at {sp.f0:.6g} Hz: set the fundamental right (Detect); a frequency that "
+                             f"varies along the envelope is not modelled (the losses are taken at fixed harmonic "
+                             f"frequencies).")
+            if len(mapping) > 1 and e["coherence_min"] < 0.99:
+                lines.append(f"  WARNING: the terminal currents do not keep the same ratio over the envelope (coherence "
+                             f"{e['coherence_min']:.3f} at harmonic {e['coherence_worst_k']}; 1 = same ratio in every "
+                             f"period). Each harmonic is solved along the dominant pattern; up to "
+                             f"{100 * (1 - e['coherence_min']):.1f} % of that harmonic's current pattern is left out.")
         lines.append(f"Fundamental {sp.f0:.6g} Hz, {sp.n_periods} period(s) analysed; solving "
                      f"{'DC + ' if rep['dc'] else ''}{len(keep)} harmonic(s): {', '.join(str(k) for k in keep)} "
                      f"(up to {rep['highest_hz'] / 1e6:.4g} MHz), covering {100 * rep['covered']:.3f} % of the "
@@ -772,6 +891,16 @@ class OperatingPointDialog(QDialog):
                          f"harmonics {rep['rms_kept'][c] * abs(s):.4g} A"
                          + (f"  -- start/end of the window differ by {100 * mis:.1f} % of peak-to-peak: not a whole "
                             f"period or not steady state" if mis > 0.02 else ""))
+        if not whole and sp.n_periods < self.periods.maximum() and not self.rb_gen.isChecked():
+            try:                                            # does the record have an envelope the window misses?
+                e = self._envelope_spectrum(cols).envelope
+                if e["crest_to_mean"] > 1.15:
+                    lines.append(f"  NOTE: the switching periods of this record differ: the loss-weighted current of the "
+                                 f"strongest period is {e['crest_to_mean']:.3g} x the average over the record. The "
+                                 f"window analyses only the last {sp.n_periods} period(s); for the average loss (the "
+                                 f"temperature) choose 'Whole record, averaged over the envelope'.")
+            except WaveformError:
+                pass
         dc_sum = sum(h["I"][t][0] for h in self._harm if h.get("dc") for t in h["I"])
         if rep["dc"]:
             lines.append(f"  DC into the board over the driven terminals: {dc_sum:.4g} A (the reference "

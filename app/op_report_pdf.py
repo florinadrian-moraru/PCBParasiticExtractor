@@ -197,6 +197,8 @@ def excitation_figures(d: dict, out_dir: str) -> dict:
         solved, dc = {}, 0.0
         for h in harm:
             z = complex(*h["I"].get(keyname[nm], (0.0, 0.0)))
+            if wav.get("envelope"):                    # whole record: show the crest period
+                z *= float(h.get("crest", 1.0))
             if h.get("dc"):
                 rec += z.real
                 dc = z.real
@@ -209,7 +211,7 @@ def excitation_figures(d: dict, out_dir: str) -> dict:
             ax.plot(t_us, inp, lw=2, color=MUTED, label=f"{nm}: input waveform" if len(names) > 1 else
                     "input waveform (one period, as imported)")
         ax.plot(t_us, rec, lw=2, color=col, label=f"{nm}: solved harmonics" if len(names) > 1 else
-                "solved harmonics")
+                "solved harmonics" + (" (x crest factors)" if wav.get("envelope") else ""))
         x = np.asarray(inp[:-1]) if inp is not None else rec[:-1]
         X = np.fft.rfft(x) / len(x)
         amp = np.abs(X) * 2
@@ -221,7 +223,9 @@ def excitation_figures(d: dict, out_dir: str) -> dict:
     ax.set_xlim(0, T * 1e6)
     ax.set_xlabel("time (\u00b5s)")
     ax.set_ylabel("current into the board (A)")
-    ax.set_title(f"Excitation current, one period at {f0 / 1e3:.4g} kHz", loc="left", fontsize=10, color=INK)
+    ax.set_title(f"Excitation current, one period at {f0 / 1e3:.4g} kHz"
+                 + (" (the crest period of the record)" if wav.get("envelope") else ""), loc="left", fontsize=10,
+                 color=INK)
     _clean(ax)
     ax.legend(frameon=False, fontsize=8, loc="lower left")
     fig.tight_layout()
@@ -357,6 +361,11 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
         if lay:
             top2 = sorted((n for n in lay if n != "via columns"), key=lambda n: -lay[n])[:2]
             kp.append((f"{100 * sum(lay[n] for n in top2) / d['total']:.0f} %", f"of the loss in {' + '.join(top2)}"))
+        env = s.get("envelope")
+        if env:
+            kp.insert(1, (f"{env['copper_loss_max_W']:.3g} W", f"copper loss in the crest period "
+                                                                f"({env['crest_to_avg']:.2f} x the average)"))
+            kp[0] = (kp[0][0], f"copper loss, average over the {env['record_ms']:.3g} ms record, {d['cell']:g} mm grid")
         kp.append((f"{d['bal_max']:.2f} %", "worst power balance (fed in vs losses)"))
         out.append("<h2>Summary</h2><div class='kpis'>" + "".join(
             f"<div class='kpi'><div class='v'>{v}</div><div class='l'>{_e(l)}</div></div>" for v, l in kp) + "</div><ul>")
@@ -364,7 +373,14 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
             out.append(f"<li>Current {d['i_rms']:.4g} A rms into <code>{_e(d['driven'][0]['label'])}</code>, fundamental "
                        f"{d['f0'] / 1e3:.4g} kHz, {sum(1 for r in rows if not r['dc'])} harmonic(s) solved"
                        f"{' plus DC' if any(r['dc'] for r in rows) else ''}.</li>")
-        out.append(f"<li>Copper loss <b>{d['total']:.1f} mW</b>"
+        if env:
+            out.append(f"<li>Whole-record analysis: {env['n_periods']} switching periods ({env['record_ms']:.4g} ms). Each "
+                       f"harmonic was solved at its rms amplitude over the record, so the copper loss, the rms currents "
+                       f"and J rms are <b>averages over the record</b> (what heats the board); the loss of every "
+                       f"period follows from the same solves (crest {env['copper_loss_max_W'] * 1e3:.1f} mW at "
+                       f"t = {env['copper_loss_max_t_ms']:.3g} ms). Peaks and the waveform are those of the crest period."
+                       f"</li>")
+        out.append(f"<li>Copper loss <b>{d['total']:.1f} mW</b>" + (" (average)" if env else "")
                    + (f"; effective resistance {d['R_eff']:.4g} m&Omega;" if d["R_eff"] else "") + ".</li>")
         if any(not r["dc"] for r in rows):
             out.append("<li>Share of the loss: " + ", ".join(
@@ -417,10 +433,28 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
                 if e["has_input"]:
                     cap += (f" {_e(nm)}: input {e['rms_in']:.4g} A rms, {e['peak_in']:.4g} A peak; solved "
                             f"{e['rms_solved']:.4g} A rms, {e['peak_solved']:.4g} A peak.")
+            env = s.get("envelope")
+            if env:
+                cap += (" Whole record: the period shown is the crest period; the field solve used every harmonic at "
+                        "its rms over the record (the crest amplitude divided by its crest factor, about 1.41 for a "
+                        "half-sine envelope).")
             out.append(fig(os.path.join(build, "excitation_waveform.png"), cap))
+            if env and os.path.exists(os.path.join(op, "envelope_loss.png")):
+                ratio = env["crest_to_avg"]
+                out.append(fig(os.path.join(op, "envelope_loss.png"),
+                               f"Loss of every switching period over the record (top) and the rms of the input current "
+                               f"per period (bottom). Average {env['copper_loss_avg_W'] * 1e3:.4g} mW, crest "
+                               f"{env['copper_loss_max_W'] * 1e3:.4g} mW ({ratio:.3g} x). Analysing only the crest "
+                               f"periods would overstate the average loss, and the temperature rise, by that factor. "
+                               f"Numbers in envelope_loss.csv."
+                               + (f" The terminal currents do not keep one ratio over the envelope (coherence "
+                                  f"{env['coherence_min']:.3f}): approximate." if env.get("coherence_min", 1) < 0.99
+                                  else "")))
             out.append(fig(os.path.join(build, "excitation_spectrum.png"),
-                           "Harmonic amplitudes, log scale. Coloured: the harmonics solved, at the amplitudes used. Grey: "
-                           "the FFT of the period shown above (harmonics not solved). DC is not shown."))
+                           "Harmonic amplitudes, log scale. Coloured: the harmonics solved, "
+                           + ("in the crest period (the solve used each one divided by its crest factor: its rms over "
+                              "the record). " if env else "at the amplitudes used. ")
+                           + "Grey: the FFT of the period shown above (harmonics not solved). DC is not shown."))
     # ---- harmonics
     if "harmonics" in on:
         single = d["single"]

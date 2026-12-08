@@ -11,6 +11,13 @@ and peaks come from rebuilding one period, x(t) = X_dc + sum_h Re(X_h exp(j k w0
 Phasors are PEAK amplitudes (PyPEEC's convention, loss = 1/2 Re(V I*)); a DC entry (solved at 1 Hz) is
 counted with the full square. Potentials are relative to the 0 V reference terminal(s).
 
+Whole-record ("envelope") cases (waveforms.envelope_harmonics; waveform["envelope"] present): every harmonic
+was solved at its rms amplitude over the record, so loss, J_rms, V_rms and the rms currents above are the
+AVERAGE over the record (the loss the temperature needs). The crest period is rebuilt by scaling each solved
+harmonic by its "crest" factor: peaks, the animation and the waveform chart show the crest period, and
+J_rms_crest / loss_crest the rms and loss in it. The loss of every switching period is
+sum_h P_h g_h(n) -> envelope_loss.csv / envelope_loss.png and summary["envelope"].
+
 Files (out_dir):
   combined.vtu        J_rms_A_per_mm2, J_peak_A_per_mm2, loss_W_per_mm3, loss_mW, V_rms_mV, V_peak_mV,
                       Vdrop_rms_mV, Vdrop_peak_mV (potential inside each net from that net's first terminal:
@@ -18,6 +25,7 @@ Files (out_dir):
   harmonics.pvd       one .vtu per solved frequency (time slider = frequency): |J| and J vector (peak), V, loss
   period.pvd          (if frames > 0) one period in time: J vector and |J|, V (time slider = time in us)
   op_summary.json, op_report.txt, components.csv, open_in_paraview.py, nets.txt
+  envelope_loss.csv/.png  (whole-record cases) the loss of every switching period over the record
   loss_by_layer.csv, loss_map_layers.png/.csv, loss_profile.png/.csv   (see loss_maps.py)
 """
 from __future__ import annotations
@@ -175,8 +183,13 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
     labels = [t.get("label", t["name"]) for t in case.terminals]
     comps = list(case.components)
     harm = list(case.harmonics)
+    env = (waveform or {}).get("envelope")
+    # whole record: the solved currents are the rms over the envelope; x crest -> the crest period
+    crest = [float(h.get("crest", 1.0)) if env else 1.0 for h in harm]
 
     loss = np.zeros(nv)                 # W/m3, time average
+    loss_c = np.zeros(nv) if env else None
+    j2c = np.zeros(nv) if env else None
     j2 = np.zeros(nv)
     v2 = np.zeros(nv)
     vd2 = np.zeros(nv)
@@ -217,6 +230,9 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
             J, V = J.real.astype(complex), V.real.astype(complex)
         loss += P * wp
         j2 += wr * (np.abs(J) ** 2).sum(1)
+        if env:
+            loss_c += P * wp * crest[hi] ** 2
+            j2c += wr * crest[hi] ** 2 * (np.abs(J) ** 2).sum(1)
         v2 += wr * np.abs(V) ** 2
         sv0 = sw["source_values"]
         offs = np.zeros(len(g0["nets"]) + 1, complex)
@@ -227,10 +243,10 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
         Vd = V - offs[net_id]
         Vd[part == 3] = 0.0
         vd2 += wr * np.abs(Vd) ** 2
-        if f0:
-            keepJ.append(J.astype(np.complex64))
-            keepV.append(V.astype(np.complex64))
-            keepVd.append(Vd.astype(np.complex64))
+        if f0:                                         # for peaks / frames: the crest period (envelope)
+            keepJ.append((J * crest[hi]).astype(np.complex64))
+            keepV.append((V * crest[hi]).astype(np.complex64))
+            keepVd.append((Vd * crest[hi]).astype(np.complex64))
             ks.append(0 if dc else int(round(h["f"] / f0)))
         # components: current of the full slices (median), loss from the part's own impedance
         p_comp = 0.0
@@ -342,6 +358,9 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
     g.cell_data["loss_mW"] = (loss * vol * 1e3).astype(np.float32)
     g.cell_data["V_rms_mV"] = (np.sqrt(v2) * 1e3).astype(np.float32)
     g.cell_data["Vdrop_rms_mV"] = (np.sqrt(vd2) * 1e3).astype(np.float32)
+    if env:
+        g.cell_data["J_rms_crest_A_per_mm2"] = (np.sqrt(j2c) * 1e-6).astype(np.float32)
+        g.cell_data["loss_crest_W_per_mm3"] = (loss_c * 1e-9).astype(np.float32)
     if j_peak is not None:
         g.cell_data["J_peak_A_per_mm2"] = (j_peak * 1e-6).astype(np.float32)
         g.cell_data["J_peak_real_A_per_mm2"] = (j_peak * to_real * 1e-6).astype(np.float32)
@@ -352,36 +371,35 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
         _pvd(os.path.join(out_dir, "harmonics.pvd"), hfiles)
     if t_frames:
         _pvd(os.path.join(out_dir, "period.pvd"), t_frames)
-        write_waveform_files(out_dir, harm, term_I, f0, [ts * 1e-6 for ts, _ in t_frames], waveform)
+        write_waveform_files(out_dir, harm, {lb: [p * c for p, c in zip(phs, crest)] for lb, phs in term_I.items()},
+                             f0, [ts * 1e-6 for ts, _ in t_frames], waveform)
 
     # ---- summary
     def rms_of(phs, dcs):
         return math.sqrt(sum(abs(p) ** 2 * (1.0 if dc else 0.5) for p, dc in zip(phs, dcs)))
 
     dcs = [bool(h.get("dc")) for h in harm]
+
+    def peak_of(phs):
+        """Peak over one period (whole record: of the crest period)."""
+        if not f0:
+            return None
+        tt = np.arange(256) / (256 * f0)
+        wave = sum((c * i.real if dc else (c * i * np.exp(1j * 2 * np.pi * h["f"] * tt)).real)
+                   for h, i, dc, c in zip(harm, phs, dcs, crest))
+        return float(np.max(np.abs(wave)))
+
     comp_rows_out = []
     for c in comps:
         I = comp_I[c["name"]]
         p = sum(impedance(c["model"], h["f"]).real * abs(i) ** 2 * (1.0 if dc else 0.5)
                 for h, i, dc in zip(harm, I, dcs))
-        pk = None
-        if f0:
-            tt = np.arange(256) / (256 * f0)
-            wave = sum((i.real if dc else (i * np.exp(1j * 2 * np.pi * h["f"] * tt)).real)
-                       for h, i, dc in zip(harm, I, dcs))
-            pk = float(np.max(np.abs(wave)))
+        pk = peak_of(I)
         comp_rows_out.append(dict(name=c["name"], rms_A=rms_of(I, dcs), peak_A=pk, loss_W=p,
                                   per_harmonic=[[h["f"], i.real, i.imag] for h, i in zip(harm, I)]))
     mean_rms = np.mean([r["rms_A"] for r in comp_rows_out]) if comp_rows_out else 0.0
     for r in comp_rows_out:
         r["share_of_mean"] = r["rms_A"] / mean_rms if mean_rms else 0.0
-    def peak_of(phs):
-        if not f0:
-            return None
-        tt = np.arange(256) / (256 * f0)
-        wave = sum((i.real if dc else (i * np.exp(1j * 2 * np.pi * h["f"] * tt)).real)
-                   for h, i, dc in zip(harm, phs, dcs))
-        return float(np.max(np.abs(wave)))
 
     terms = []
     pin_mismatch = 0.0
@@ -434,6 +452,9 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
         components=comp_rows_out, terminals=terms, notes=list(case.notes),
         copper_temp_c=float(getattr(case, "copper_temp_c", 20.0)), rho_cu=float(getattr(case, "rho_cu", RHO_CU)),
         pin_check=dict(sum_vs_terminal=pin_mismatch, line_end_residual=face_resid) if pad_I else None)
+    if env:
+        summary["envelope"] = envelope_results(out_dir, env, harm, rows_h, summary, jc_max=float(
+            (np.sqrt(j2c) * 1e-6)[plane].max()))
     with open(os.path.join(out_dir, "op_summary.json"), "w") as fh:
         json.dump(summary, fh, indent=1)
     with open(os.path.join(out_dir, "components.csv"), "w") as fh:
@@ -469,13 +490,91 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
     return summary
 
 
+def envelope_results(out_dir: str, env: dict, harm: list, rows_h: list, summary: dict, jc_max: float) -> dict:
+    """Loss of every switching period of a whole-record case: P(n) = sum_h P_h g_h(n) (copper and components
+    separately), envelope_loss.csv and envelope_loss.png; returns summary["envelope"]."""
+    N = int(env["n"])
+    t_ms = np.asarray(env["t_ms"], float)
+    cu = np.zeros(N)
+    comp = np.zeros(N)
+    for h, r in zip(harm, rows_h):
+        g = np.asarray(env["g"].get(str(int(h.get("k", 0))), np.ones(N)), float)
+        cu += r["copper_W"] * g
+        comp += r["components_W"] * g
+    ic = int(np.argmax(cu))
+    terms = list(env.get("rms_in") or {})
+    with open(os.path.join(out_dir, "envelope_loss.csv"), "w") as fh:
+        fh.write("period,t_ms,copper_loss_W,component_loss_W" + "".join(f",{t} input A rms" for t in terms) + "\n")
+        for n in range(N):
+            fh.write(f"{n + 1},{t_ms[n]:.6g},{cu[n]:.6g},{comp[n]:.6g}"
+                     + "".join(f",{env['rms_in'][t][n]:.5g}" for t in terms) + "\n")
+    out = dict(n_periods=N, record_ms=N * env["T_s"] * 1e3, t_start_ms=env["t_start_s"] * 1e3,
+               crest_index=int(env["crest"]), crest_t_ms=env["crest_t_s"] * 1e3,
+               copper_loss_avg_W=float(cu.mean()), copper_loss_max_W=float(cu[ic]), copper_loss_max_t_ms=float(t_ms[ic]),
+               copper_loss_crest_period_W=float(cu[int(env["crest"])]),
+               component_loss_avg_W=float(comp.mean()), component_loss_max_W=float(comp.max()),
+               crest_to_avg=float(cu[ic] / cu.mean()) if cu.mean() > 0 else 1.0,
+               J_rms_crest_max_A_per_mm2=jc_max, coherence_min=float(env.get("coherence_min", 1.0)),
+               coherence_worst_k=env.get("coherence_worst_k"), f_drift_hz=env.get("f_drift_hz", 0.0),
+               end_mismatch=env.get("end_mismatch", 0.0), csv="envelope_loss.csv")
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        fig, (a1, a2) = plt.subplots(2, 1, figsize=(9, 5), sharex=True, facecolor="#fcfcfb",
+                                     gridspec_kw=dict(height_ratios=[1.4, 1]))
+        a1.plot(t_ms, cu * 1e3, color="#2a78b5", lw=2, label="copper loss of each switching period")
+        if comp.max() > 0:
+            a1.plot(t_ms, comp * 1e3, color="#c0573e", lw=2, label="component loss")
+        a1.axhline(cu.mean() * 1e3, color="#555", lw=1, ls="--")
+        a1.annotate(f"average {cu.mean() * 1e3:.4g} mW", (t_ms[0], cu.mean() * 1e3), xytext=(2, 4),
+                    textcoords="offset points", fontsize=8, color="#333")
+        a1.plot([t_ms[ic]], [cu[ic] * 1e3], "o", color="#2a78b5")
+        a1.annotate(f"crest {cu[ic] * 1e3:.4g} mW ({cu[ic] / max(cu.mean(), 1e-300):.3g} x average)",
+                    (t_ms[ic], cu[ic] * 1e3), xytext=(8, 5), textcoords="offset points", fontsize=8, color="#333")
+        a1.set_ylabel("loss (mW)")
+        a1.set_ylim(0, max(cu.max(), comp.max()) * 1e3 * 1.2 or 1.0)
+        a1.legend(frameon=False, fontsize=8, loc="lower center")
+        for i, t in enumerate(terms):
+            a2.plot(t_ms, env["rms_in"][t], lw=1.5, color=("#555", "#2f9e72", "#8a5cc2", "#d08a1d")[i % 4],
+                    label=f"{t}: input current, rms of each period")
+        a2.set_ylabel("A rms")
+        a2.set_xlabel("time in the record (ms)")
+        a2.set_ylim(bottom=0)
+        a2.legend(frameon=False, fontsize=8, loc="upper right")
+        for a in (a1, a2):
+            a.grid(True, alpha=0.3)
+            a.spines[["top", "right"]].set_visible(False)
+        a1.set_title("Loss over the envelope (from the per-harmonic solves, scaled period by period)", loc="left",
+                     fontsize=10)
+        fig.tight_layout()
+        fig.savefig(os.path.join(out_dir, "envelope_loss.png"), dpi=150)
+        plt.close(fig)
+        out["png"] = "envelope_loss.png"
+    except Exception as exc:                           # a figure is an extra: never lose the result over it
+        out["png_error"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
 def report_text(s: dict) -> str:
     L = []
     f0txt = f", fundamental {s['f0']:g} Hz" if s["f0"] else ""
     L.append("Operating point" + f0txt)
     if s.get("rho_cu"):
         L.append(f"Copper at {s.get('copper_temp_c', 20.0):g} degC (resistivity {s['rho_cu']:.4g} ohm*m)")
-    L.append(f"Copper loss       {s['copper_loss_W'] * 1e3:10.3f} mW")
+    e = s.get("envelope")
+    if e:
+        L.append(f"Whole record: {e['n_periods']} switching periods, {e['record_ms']:.4g} ms; the losses, rms values "
+                 f"and J rms below are the AVERAGE over the record, the peaks those of the crest period "
+                 f"(t = {e['crest_t_ms']:.4g} ms)")
+    L.append(f"Copper loss       {s['copper_loss_W'] * 1e3:10.3f} mW" + ("  (average over the record)" if e else ""))
+    if e:
+        L.append(f"Copper loss crest {e['copper_loss_max_W'] * 1e3:10.3f} mW  (period at t = {e['copper_loss_max_t_ms']:.4g} ms: "
+                 f"{e['crest_to_avg']:.3g} x the average; every period in envelope_loss.csv)")
+        L.append(f"Max J rms, crest period {e['J_rms_crest_max_A_per_mm2']:8.3f} A/mm2")
+        if e.get("coherence_min", 1.0) < 0.99:
+            L.append(f"WARNING: the terminal currents change their ratio over the envelope (coherence "
+                     f"{e['coherence_min']:.3f} at harmonic {e['coherence_worst_k']}): the loss is approximate.")
     L.append(f"Component loss    {s['component_loss_W'] * 1e3:10.3f} mW")
     L.append(f"Power fed in      {s['input_power_W'] * 1e3:10.3f} mW   (check: = copper + components)")
     L.append(f"Max J rms         {s['J_rms_max_A_per_mm2']:10.3f} A/mm2 at ({s['J_rms_max_at_mm'][0]:.2f}, "
