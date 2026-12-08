@@ -13,6 +13,7 @@ This guide assumes you have never used a field solver. Read section 1–3 once, 
 1. [What the program does](#1-what-the-program-does)
 2. [Installing and the four external tools](#2-installing-and-the-four-external-tools)
 3. [Quick start: from Gerbers to a SPICE file](#3-quick-start-from-gerbers-to-a-spice-file)
+   - 3a The project folder: where every result goes
 4. [Ideas you need (plain-language)](#4-ideas-you-need-plain-language)
 5. [The window](#5-the-window)
 6. [Step by step, with every setting explained](#6-step-by-step-with-every-setting-explained)
@@ -100,6 +101,8 @@ The minimum for a first result (a few minutes of work, ~5 minutes of computing):
 
 1. **File > Import Fab Outputs Folder…** — pick the folder with the Gerber, drill and (optionally) IPC-356 files.
    If the program cannot tell which file is which layer it opens the layer-mapping dialog (§6.1).
+   Then **File > New Project…** — the folder where every result of this board will go (§3a). Next time,
+   **File > Open Project…** brings back the board and everything you set up.
 2. **File > Import / Reload IPC-356 Netlist…** if your Gerbers carry no net names (Altium, Xpedition and most
    non-KiCad tools do not write them).
 3. **Edit > Board Stackup…** — enter the copper and dielectric thicknesses (§6.3). *Do this before extracting.*
@@ -107,15 +110,48 @@ The minimum for a first result (a few minutes of work, ~5 minutes of computing):
 5. Choose **Define edge port** (left panel) and click **two points** on the *same net* for every piece of
    copper you want a model of. Name each port. (§6.4)
 6. **Extract > Extract R, L with PyPEEC (automatic)…** — keep the suggested settings, read the review text,
-   press *Run extraction*, choose a folder. A progress window follows the solver; at the end `Zc.mat` is in
-   that folder and a table of R and L is shown. (§6.5)
+   press *Run extraction*, give the run a name. A progress window follows the solver; at the end `Zc.mat` is
+   in `RL_PyPEEC\<run>` and a table of R and L is shown. (§6.5)
 7. *(Optional, when high-frequency resistance matters — §6.5b)* **Extract > FastHenry (manual cross-check)** —
    generate the deck and run FastHenry, which writes another `Zc.mat` next to the deck. (§6.5c, §6.6)
 8. *(Optional, for capacitance)* Choose **Define point port** and click one pad on each net that matters;
    **Extract > Generate Elmer Case (C)…**, then **Extract > Run Elmer (Convert + Solve)**.
-9. **SPICE > Generate SPICE Subcircuit (R+L+C)…** — select `Zc.mat`, the Elmer case folder, the output file,
-   a subcircuit name; accept the defaults for the two questions.
+9. **SPICE > Generate SPICE Subcircuit (R+L+C)…** — select `Zc.mat`, the Elmer case folder (`C_Elmer\<run>`),
+   the output file (offered in the project's `SPICE` folder), a subcircuit name; accept the defaults for the
+   two questions.
 10. In QSpice: `.include` the file and wire each port as a series element (§6.9).
+
+### 3a. The project folder: where every result goes
+
+All results of a board live in **one project folder** with a fixed folder per kind of analysis. Create it
+with *File > New Project…* (after importing the Gerbers, or before your first analysis: the program asks
+when a project is needed), open it later with *File > Open Project…*, save with *File > Save Project*
+(Ctrl+S; it is also saved at every new run). *File > Show Project Folder* opens it in Explorer.
+
+```
+<board>\
+  project.json        the board: Gerber folder, layer mapping, netlist, stackup, ports, pour nets,
+                      components, current terminals (the geometry is read again from the Gerbers)
+  README.txt          this layout, for anyone who opens the folder
+  RL_PyPEEC\<run>\     R, L with PyPEEC: case.json, result.json, Zc.mat, fields\ (ParaView)
+  RL_FastHenry\<run>\  FastHenry deck <run>.inp and its Zc.mat
+  C_Elmer\<run>\       capacitance: board.msh, case.sif, cmatrix.txt, cmatrix_labeled.txt
+  Losses\<run>\        operating point: case.json, solution.pkl.gz, waveform, run.log,
+                      Results\ (op_report.txt, loss maps, combined.vtu, animation)
+  Thermal\<loss run>__<case>\   board temperature: config.json, run.log, Elmer\ (solver files),
+                      Results\ (thermal_report.txt, maps, thermal_grid.vtr, open_in_paraview.py)
+  SPICE\               subcircuits (.sub)
+  Reports\             PDF reports: <run>.pdf and the files they are made of (<run>_files\)
+```
+
+Every analysis asks only for a **run name** (a sensible one is suggested, e.g. `TC_to_TR_55C` for an
+operating point of net TC_to_TR with copper at 55 °C). A name already used is refused: **runs are never
+overwritten**. A thermal case is named after the loss run it was computed from (`TC_to_TR_55C__still_air`),
+and its `config.json` records that run, so the report of a loss run finds all its thermal cases.
+
+Results made before projects existed (an operating-point folder with `op\` and `thermal_<case>\` inside)
+are still read everywhere: reports, thermal runs, ParaView, *Remake animation*. A thermal case computed from
+such a run is written inside it, as before.
 
 ---
 
@@ -557,7 +593,7 @@ The review lists the solved harmonics, rms of every terminal current (total and 
 balance, the grid and the cost. **One solve per harmonic, all currents at once.** On C-par (1.97 million
 cells, 20 capacitors) one solve took 2–4 minutes; components make the solver iterate more than bare copper.
 
-**Results** (folder `op` in the chosen folder; the box at the end shows the report and offers
+**Results** (folder `Results` in `Losses\<run>`; `op` in runs made before projects; the box at the end shows the report and offers
 *Open maps in ParaView*):
 
 | File | Content |
@@ -629,7 +665,7 @@ enclosure, forced air. The result is the temperature rise from **this operating 
 |---|---|
 | Operating-point result | folder of the §6.5d run (`case.json`, `op\combined.vtu`) |
 | Fab-output folder | the board's Gerbers and drill files (copper of every net, holes, outline) |
-| Case name | results go to `<result folder>\thermal_<name>` |
+| Case name | the case goes to `Thermal\<loss run>__<name>` in the project (`<result folder>\thermal_<name>` for a run outside a project); a name already used is refused |
 | Ambient temperature | air and radiation surroundings |
 | Board orientation | horizontal or vertical (vertical: the board's y axis points up) |
 | Emissivity | 0.9 for solder mask, ~0.05 for bare copper |
@@ -639,7 +675,7 @@ enclosure, forced air. The result is the temperature rise from **this operating 
 | Via plating | barrel wall thickness (µm) |
 | Fine cell, Largest cell | grid near the net and towards the edges |
 
-**Results** (in `thermal_<name>\`):
+**Results** (in `Thermal\<loss run>__<name>\`: `Results\` holds the files below, `Elmer\` the solver's; for a run outside a project all in `thermal_<name>\`):
 
 | File | Content |
 |---|---|
@@ -653,8 +689,9 @@ enclosure, forced air. The result is the temperature rise from **this operating 
 
 **Seeing the results.** When the run ends, a box shows the report with two buttons: *Open the temperature
 maps* (the two PNG files) and *Open in ParaView*. To come back to a result later use *Extract > Open a
-Board-Temperature Result (maps, ParaView)...* and choose the `thermal_<case>` folder, or the operating-point
-folder (with several cases you pick one from a list). The ParaView button runs `open_in_paraview.py`
+Board-Temperature Result (maps, ParaView)...*: it lists the thermal cases of the open project and you pick
+one (without a project, choose a case folder, or an operating-point run holding `thermal_<case>` folders
+from before projects). The ParaView button runs `open_in_paraview.py`
 (also by hand: `paraview --script=open_in_paraview.py` in that folder). In the pipeline browser (left),
 click the eye icons:
 - **board (z x10)**: the whole board in 3D, thickness exaggerated ten times, coloured by `T_C` from ambient
@@ -999,7 +1036,9 @@ resistance rise from skin effect (×4 here); the uniform RC line (`U`) has no in
 | `Zc.mat` | PyPEEC or FastHenry | impedance matrix per frequency (PyPEEC: in the folder you chose; FastHenry: next to the `.inp`) |
 | `case.json`, `result.json` | PyPEEC extraction | the problem as solved; status, timing, grid and notes of the run |
 | `op/`, `solution.pkl.gz` | Operating point | report, maps (`combined.vtu`, `harmonics.pvd`, `period.pvd`), component table; the kept solution (§6.5d) |
-| `thermal_<name>/` | Board Temperature from the Losses | `thermal_report.txt`, `thermal_summary.json`, temperature maps, `thermal_grid.vtr`, the Elmer case in `elmer\` (§6.5e) |
+| `project.json`, `README.txt` | File > New / Save Project | the board and the folder layout (§3a) |
+| `Thermal\<loss run>__<case>/` | Board Temperature from the Losses | `Results\`: `thermal_report.txt`, `thermal_summary.json`, temperature maps, `thermal_grid.vtr`, `open_in_paraview.py`; `Elmer\`: the solver case (§6.5e) |
+| `Reports\<run>.pdf` | Operating-Point Report | the PDF and `<run>_files\` (its HTML and figures) |
 | `fields/` | PyPEEC extraction with maps | `<port>.pvd` (open in ParaView; time = frequency), `<port>_fNNN.vtu` (one per frequency), `open_in_paraview.py` (prepared view: `paraview --script=open_in_paraview.py`), `summary.csv`, `nets.txt`. An earlier `fields` folder in the same place is renamed `fields.previousN`, never deleted |
 | `board.msh`, `case.sif` | Generate Elmer Case | mesh and solver input |
 | `cmatrix.txt` | Elmer | raw capacitance matrix (farads) |

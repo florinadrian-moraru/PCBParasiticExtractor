@@ -41,11 +41,12 @@ class ThermalDialog(QDialog):
 
         form = QFormLayout()
         self.op_dir = self._path_row(form, "Operating-point result", op_dir, folder=True,
-                                     tip="The folder of a finished operating-point run (case.json, op\\combined.vtu).")
+                                     tip="The folder of a finished operating-point run: Losses\\<run> in a project.")
         self.fab_dir = self._path_row(form, "Fab-output folder", fab_dir, folder=True,
                                       tip="The board's Gerbers and drill files: copper of every net, holes, outline.")
         self.name = QLineEdit("still_air")
-        self.name.setToolTip("Results go to <result folder>\\thermal_<name>.")
+        self.name.setToolTip("In a project the case goes to Thermal\\<loss run>__<name>; outside a project to "
+                             "<result folder>\\thermal_<name>.")
         form.addRow("Case name", self.name)
         lay.addLayout(form)
 
@@ -152,8 +153,10 @@ class ThermalDialog(QDialog):
             cell_max_mm=self.cmax.value(), scale_loss_with_t=self.scale_t.isChecked())
 
     def _accept(self):
-        if not os.path.isfile(os.path.join(self.op_dir.text().strip(), "op", "combined.vtu")):
-            self.msg.setText("The result folder has no op\\combined.vtu: choose a finished operating-point run.")
+        from .layout import op_results_dir
+        if not os.path.isfile(os.path.join(op_results_dir(self.op_dir.text().strip()), "combined.vtu")):
+            self.msg.setText("That folder has no Results\\combined.vtu: choose a finished operating-point run "
+                             "(Losses\\<run> in a project).")
             return
         if not os.path.isdir(self.fab_dir.text().strip()):
             self.msg.setText("Choose the board's fab-output folder.")

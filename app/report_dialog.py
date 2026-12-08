@@ -28,7 +28,7 @@ class ReportDialog(QDialog):
         form = QFormLayout()
         row = QHBoxLayout()
         self.folder = QLineEdit(folder)
-        self.folder.setToolTip("The folder an operating-point run wrote (it holds case.json and op\\).")
+        self.folder.setToolTip("The folder of an operating-point run: Losses\\<run> in a project (case.json, Results\\).")
         b = QPushButton("Browse...")
         b.clicked.connect(self._browse)
         row.addWidget(self.folder, 1)
@@ -78,7 +78,7 @@ class ReportDialog(QDialog):
         lay.addWidget(self.notes)
         orow = QHBoxLayout()
         self.out = QLineEdit()
-        self.out.setPlaceholderText("default: report.pdf in the result folder")
+        self.out.setPlaceholderText("default: Reports\\<run>.pdf in the project (report.pdf in the run folder otherwise)")
         ob = QPushButton("Save as...")
         ob.clicked.connect(self._browse_out)
         orow.addWidget(QLabel("PDF"))
@@ -107,15 +107,18 @@ class ReportDialog(QDialog):
             self.checks["comparison"].setChecked(True)
 
     def _browse_out(self):
+        from .layout import report_paths
         p, _ = QFileDialog.getSaveFileName(self, "Report PDF", self.out.text() or
-                                           os.path.join(self.folder.text(), "report.pdf"), "PDF (*.pdf)")
+                                           report_paths(self.folder.text())[0], "PDF (*.pdf)")
         if p:
             self.out.setText(p)
 
     def _accept(self):
         f = self.folder.text().strip()
-        if not os.path.isfile(os.path.join(f, "op", "op_summary.json")):
-            self.msg.setText("That folder has no op\\op_summary.json: choose the folder of a finished operating-point run.")
+        from .layout import is_op_run
+        if not is_op_run(f):
+            self.msg.setText("That folder has no Results\\op_summary.json: choose the folder of a finished "
+                             "operating-point run (Losses\\<run> in a project).")
             return
         if not self.sections():
             self.msg.setText("Tick at least one section.")

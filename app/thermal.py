@@ -6,9 +6,13 @@
 <out_dir>\\elmer (no new solve; the settings must be those of that solve).
 
 The settings file (written by the dialog, or by hand; see ThermalSettings and the keys below) names:
-  op_dir      the operating-point result folder (case.json, op\\combined.vtu with the loss per voxel)
+  op_dir      the operating-point run folder (case.json, Results\\combined.vtu -- op\\ in earlier runs --
+              with the loss per voxel)
   fab_dir     the fab-output folder of the board (all copper of every net, the holes, the outline)
-  out_dir     where the thermal case and its results go (default <op_dir>\\thermal_<name>)
+  name        the case name
+  out_dir     the case folder; default (app.layout): <project>\\Thermal\\<loss run>__<name> with Elmer\\ and
+              Results\\ inside (layout 2) when the run is in a project, else <op_dir>\\thermal_<name> (layout 1, flat)
+  layout      1 or 2, with out_dir
   settings    the ThermalSettings fields
 
 What is modelled
@@ -226,7 +230,8 @@ def build(op_dir: str, fab_dir: str, s: ThermalSettings, log=print) -> dict:
     n_cu = sum(1 for L in layers if L[0].startswith("cu"))
 
     # --- losses per voxel
-    g = pv.read(os.path.join(op_dir, "op", "combined.vtu"))
+    from .layout import op_results_dir
+    g = pv.read(os.path.join(op_results_dir(op_dir), "combined.vtu"))
     cen = np.asarray(g.cell_centers().points, float)
     p_w = np.asarray(g.cell_data["loss_mW"], float) * 1e-3
     keep = p_w > 0
@@ -657,7 +662,7 @@ def post(m: dict, e: dict, s: ThermalSettings, case_dir: str, out_dir: str, log=
         t_amb_c=s.t_amb_c, t_max_c=float(np.nanmax(Tc)), t_max_at_mm=[float(xc[a]), float(yc[b]), float(zc[c])],
         t_max_layer=zc_layer.get(c), t_net_max_c=float(Tc[src].max()), t_net_mean_c=float(np.average(Tc[src], weights=w)),
         t_board_mean_c=float(np.average(Tc[ex], weights=vol[ex])), per_layer=per_layer, q_gen_W=q_gen, q_out_W=q_out,
-        q_out_by=dict(top=out[1], bottom=out[2], edges=out[3], heatsink=out[4]), loss_op_W=m["p_total"],
+        q_out_by=dict(top=out[1], bottom=out[2], edges=out[3], heatsink=out[4]), loss_op_W=m["p_total"], op_dir=m.get("op_dir", ""),
         t_op_c=m["t_op"], settings=asdict(s), areas_m2=dict(top=e["tags_area"][1], bottom=e["tags_area"][2],
                                                             edges=e["tags_area"][3], heatsink=e["tags_area"][4]),
         h_heatsink=e["h_hs"], L_char_mm=dict(horizontal=e["L_h"] * 1e3, vertical=e["L_v"] * 1e3),
@@ -691,6 +696,8 @@ def write_paraview_script(out_dir: str, summary: dict, layers: list) -> str:
     """open_in_paraview.py next to thermal_grid.vtr (paraview --script=open_in_paraview.py)."""
     st = summary["settings"]
     case = os.path.basename(os.path.normpath(out_dir))
+    if case == "Results":                                  # project layout: the case folder is one up
+        case = os.path.basename(os.path.dirname(os.path.normpath(out_dir)))
     x, y, _z = summary["t_max_at_mm"]
     title = (f"{case}: ambient {summary['t_amb_c']:g} C"
              + (f", heatsink {st['hs_side']} {st['hs_r_value']:g} "
@@ -888,19 +895,24 @@ def run(cfg: dict, log=print, post_only: bool = False) -> dict:
     s = ThermalSettings(**cfg.get("settings", {}))
     op_dir = os.path.abspath(cfg["op_dir"])
     name = cfg.get("name") or ("heatsink" if s.heatsink else "still_air")
-    out_dir = os.path.abspath(cfg.get("out_dir") or os.path.join(op_dir, f"thermal_{name}"))
-    os.makedirs(out_dir, exist_ok=True)
-    case_dir = os.path.join(out_dir, "elmer")
-    os.makedirs(case_dir, exist_ok=True)
+    from .layout import thermal_case_dir, thermal_dirs
+    if cfg.get("out_dir"):
+        out_dir, lay = os.path.abspath(cfg["out_dir"]), int(cfg.get("layout", 1))
+    else:
+        out_dir, lay = thermal_case_dir(op_dir, name)
+    case_dir, res_dir = thermal_dirs(out_dir, lay)      # solver files / results (the same as out_dir in layout 1)
+    for d in (out_dir, case_dir, res_dir):
+        os.makedirs(d, exist_ok=True)
     with open(os.path.join(out_dir, "thermal_settings.json"), "w") as fh:
-        json.dump(dict(cfg, settings=asdict(s)), fh, indent=1)
+        json.dump(dict(cfg, out_dir=out_dir, layout=lay, settings=asdict(s)), fh, indent=1)
     m = build(op_dir, cfg["fab_dir"], s, log)
+    m["op_dir"] = op_dir
     e = write_elmer(m, s, case_dir, log)
     if post_only:
         log("post-processing only: using the Elmer result already in the case folder")
     else:
         run_elmer(case_dir, log)
-    return post(m, e, s, case_dir, out_dir, log)
+    return post(m, e, s, case_dir, res_dir, log)
 
 
 def main(argv=None):

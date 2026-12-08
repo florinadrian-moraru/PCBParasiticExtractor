@@ -259,7 +259,7 @@ class PeecRunDialog(QDialog):
             p = os.path.join(case_dir, old)
             if os.path.exists(p):
                 os.replace(p, os.path.join(case_dir, old + ".previous"))
-        for sub in ("fields", "op"):                          # keep earlier maps: rename, never delete
+        for sub in ("fields", "op", "Results"):                          # keep earlier maps: rename, never delete
             fdir = os.path.join(case_dir, sub)
             if os.path.isdir(fdir):
                 k = 1

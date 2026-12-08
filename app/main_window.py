@@ -116,6 +116,7 @@ class MainWindow(QMainWindow):
         self._last_zc_path: Optional[str] = None            # Zc.mat of the last PyPEEC extraction
         self._last_elmer_case_dir: Optional[str] = None
         self._last_elmer_mesh_path: Optional[str] = None
+        self.project_root: Optional[str] = None             # board project folder (app.layout)
 
         self.canvas = BoardCanvas()
         self.canvas.netClicked.connect(self._on_net_clicked)
@@ -146,12 +147,23 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(splitter)
 
         self._build_menu()
-        self.statusBar().showMessage("Import Gerbers/Excellon to begin.")
+        self._update_title()
+        self.statusBar().showMessage("Open a project (File > Open Project) or import Gerbers/Excellon to begin.")
 
     # ------------------------------------------------------------- menu
     def _build_menu(self):
         m = self.menuBar()
         file_menu = m.addMenu("&File")
+        act_new_proj = file_menu.addAction("New Project (folder for all results of a board)...")
+        act_new_proj.triggered.connect(self._new_project)
+        act_open_proj = file_menu.addAction("Open Project...")
+        act_open_proj.triggered.connect(self._open_project)
+        act_save_proj = file_menu.addAction("Save Project")
+        act_save_proj.setShortcut("Ctrl+S")
+        act_save_proj.triggered.connect(lambda: self._save_project(quiet=False))
+        act_proj_dir = file_menu.addAction("Show Project Folder")
+        act_proj_dir.triggered.connect(self._show_project_folder)
+        file_menu.addSeparator()
         act_import_fab = file_menu.addAction("Import Fab Outputs Folder (Gerbers + Excellon)...")
         act_import_fab.triggered.connect(self._import_fab_folder)
         act_map = file_menu.addAction("Check / Edit Layer Mapping of the Imported Folder...")
@@ -407,9 +419,15 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Stackup does not fit the board", self.model.stackup_mismatch())
 
     def _export_json(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Save annotations", filter="JSON (*.json)")
+        path, _ = QFileDialog.getSaveFileName(self, "Save annotations", self.project_root or "",
+                                              filter="JSON (*.json)")
         if not path:
             return
+        with open(path, "w") as fh:
+            json.dump(self._annotations(), fh, indent=2)
+        self.statusBar().showMessage(f"Saved annotations to {path}")
+
+    def _annotations(self) -> dict:
         # Geometry regenerates identically from the same Gerber/Excellon
         # files, so only the manual annotations need to survive an app
         # restart: stackup, ports, and any net a user manually assigned to a
@@ -431,9 +449,7 @@ class MainWindow(QMainWindow):
             "auto_nets": {"enabled": self.auto_nets_cb.isChecked(),
                           "renames": dict(self.model.auto_net_renames)},
         }
-        with open(path, "w") as fh:
-            json.dump(data, fh, indent=2)
-        self.statusBar().showMessage(f"Saved annotations to {path}")
+        return data
 
     def _import_annotations(self):
         if not self.model.features and not self.model.vias:
@@ -441,12 +457,158 @@ class MainWindow(QMainWindow):
                                      "Load the same Gerber/Excellon folder these annotations were "
                                      "saved from before loading annotations, so uids line up.")
             return
-        path, _ = QFileDialog.getOpenFileName(self, "Load annotations", filter="JSON (*.json)")
+        path, _ = QFileDialog.getOpenFileName(self, "Load annotations", self.project_root or "",
+                                              filter="JSON (*.json)")
         if not path:
             return
         with open(path) as fh:
             data = json.load(fh)
+        self._apply_annotations(data)
 
+    # ------------------------------------------------------------ project (app.layout)
+    def _update_title(self):
+        base = "PCB Parasitic Extractor"
+        self.setWindowTitle(f"{base} - {os.path.basename(self.project_root)}  [{self.project_root}]"
+                            if self.project_root else f"{base} - no project")
+
+    def _new_project(self) -> Optional[str]:
+        """Create a board project folder (fixed sub-folder per analysis) and save the board into it."""
+        from . import layout
+        src = self.model.source_dir or ""
+        start = os.path.dirname(os.path.normpath(src)) if src else (self._settings.value("project/last_parent", "") or "")
+        parent = QFileDialog.getExistingDirectory(self, "Where to create the project folder (the project will be a "
+                                                        "new folder inside this one)", start)
+        if not parent:
+            return None
+        guess = os.path.basename(os.path.normpath(src)) if src else "Board"
+        for tail in ("_Gerber", "_gerber", "_GERBER", "_Fab", "_fab"):
+            if guess.endswith(tail):
+                guess = guess[:-len(tail)]
+        name, ok = QInputDialog.getText(self, "New project", f"Project name (folder in {parent}):",
+                                        text=layout.safe_name(guess, "Board"))
+        if not ok or not name.strip():
+            return None
+        root = os.path.join(parent, layout.safe_name(name, "Board"))
+        if os.path.isfile(os.path.join(root, layout.PROJECT_FILE)):
+            if QMessageBox.question(self, "Project exists", f"{root} is already a project. Use it (the board "
+                                    f"currently loaded is saved into it)?") != QMessageBox.Yes:
+                return None
+        layout.create_project(root, os.path.basename(root))
+        self._settings.setValue("project/last_parent", parent)
+        self.project_root = root
+        self._save_project(quiet=True)
+        self._update_title()
+        self.statusBar().showMessage(f"Project {root}: every analysis now writes into its own folder there")
+        return root
+
+    def _project_data(self) -> dict:
+        from . import layout
+        data = layout.load_project(self.project_root) if os.path.isfile(
+            os.path.join(self.project_root, layout.PROJECT_FILE)) else {}
+        data.update(name=os.path.basename(self.project_root), gerber_dir=self.model.source_dir,
+                    netlist=self.model.netlist_path,
+                    layer_roles={r[0]: r[2] for r in self.model.import_report
+                                 if r[2] and not str(r[0]).startswith("(")},
+                    annotations=self._annotations())
+        return data
+
+    def _save_project(self, quiet: bool = True) -> bool:
+        from . import layout
+        if not self.project_root:
+            if quiet:
+                return False
+            return self._new_project() is not None
+        if not self.model.source_dir:                   # nothing loaded: keep what the file has
+            return False
+        layout.save_project(self.project_root, self._project_data())
+        self._settings.setValue("project/last", self.project_root)
+        if not quiet:
+            self.statusBar().showMessage(f"Saved {os.path.join(self.project_root, layout.PROJECT_FILE)}")
+        return True
+
+    def _open_project(self):
+        from . import layout
+        start = self._settings.value("project/last", "") or ""
+        path, _ = QFileDialog.getOpenFileName(self, "Open project", start, filter="Project (project.json)")
+        if not path:
+            return
+        root = os.path.dirname(path)
+        data = layout.load_project(root)
+        layout.create_project(root)                     # make missing sub-folders / README (keeps project.json)
+        self.project_root = root
+        self._settings.setValue("project/last", root)
+        self._update_title()
+        gd = data.get("gerber_dir")
+        if not gd or not os.path.isdir(gd):
+            QMessageBox.warning(self, "Gerber folder not found",
+                                f"The project's Gerber folder\n{gd or '(none)'}\nis not there. Import it with "
+                                f"File > Import Fab Outputs Folder, then File > Save Project.")
+            return
+        self._import_directory(gd, data.get("layer_roles") or None)
+        if not self.model.source_dir:
+            return
+        nl = data.get("netlist")
+        if nl and os.path.isfile(nl):
+            try:
+                load_netlist(self.model, nl)
+            except Exception as exc:                    # noqa: BLE001
+                QMessageBox.warning(self, "Netlist not loaded", f"{nl}\n{exc}")
+        if data.get("annotations"):
+            self._apply_annotations(data["annotations"])
+        self.statusBar().showMessage(f"Opened project {root}")
+
+    def _show_project_folder(self):
+        if not self.project_root:
+            QMessageBox.information(self, "No project", "No project is open (File > New Project / Open Project).")
+            return
+        os.startfile(self.project_root)
+
+    def _require_project(self) -> Optional[str]:
+        """The project folder; offers to create one when none is open."""
+        if self.project_root:
+            return self.project_root
+        if QMessageBox.question(
+                self, "Project folder",
+                "Results are kept in a project folder, one per board, with a fixed folder for every kind of "
+                "analysis (RL_PyPEEC, C_Elmer, Losses, Thermal, SPICE, Reports ...).\n\nCreate the project now?"
+        ) != QMessageBox.Yes:
+            return None
+        return self._new_project()
+
+    def _run_folder(self, kind: str, default: str, what: str) -> Optional[str]:
+        """Ask for the name of a new run and return <project>\\<kind folder>\\<name> (created); never an
+        existing folder, so earlier results are never overwritten."""
+        from . import layout
+        root = self._require_project()
+        if not root:
+            return None
+        parent = layout.kind_dir(root, kind)
+        name = layout.unique_name(parent, default)
+        while True:
+            name, ok = QInputDialog.getText(self, what, f"Name of this run (a new folder in\n{parent}):", text=name)
+            if not ok or not name.strip():
+                return None
+            name = layout.safe_name(name)
+            path = os.path.join(parent, name)
+            if not os.path.exists(path):
+                os.makedirs(path)
+                self._save_project(quiet=True)
+                return path
+            QMessageBox.warning(self, "Name in use", f"{path} exists already: runs are never overwritten. "
+                                                     f"Choose another name.")
+            name = layout.unique_name(parent, name)
+
+    def _default_op_run(self) -> str:
+        """The last operating-point run used, else the newest finished Losses run of the project."""
+        from . import layout
+        last = getattr(self, "_last_op_dir", "") or ""
+        if last or not self.project_root:
+            return last
+        base = os.path.join(self.project_root, layout.FOLDERS["losses"])
+        return next((os.path.join(base, r) for r in layout.list_runs(self.project_root, "losses")
+                     if layout.is_op_run(os.path.join(base, r))), "")
+
+    def _apply_annotations(self, data: dict):
         self.model.stackup = [StackupLayer(**d) for d in data.get("stackup", [])]
         self.model.resolve_stackup_z()
         self.model.ports = [Port(**d) for d in data.get("ports", [])]
@@ -501,9 +663,11 @@ class MainWindow(QMainWindow):
             box.setDetailedText(msg)
             box.exec()
 
-        path, _ = QFileDialog.getSaveFileName(self, "Save FastHenry deck", filter="FastHenry input (*.inp)")
-        if not path:
+        ports = "_".join(p.name for p in self.model.ports if p.kind == "edge")[:40]
+        run_dir = self._run_folder("rl_fasthenry", ports or "FH", "FastHenry deck")
+        if not run_dir:
             return
+        path = os.path.join(run_dir, os.path.basename(run_dir) + ".inp")
         with open(path, "w") as fh:
             fh.write(deck_text)
         self._last_deck_path = path
@@ -517,12 +681,10 @@ class MainWindow(QMainWindow):
             return
         if dlg.exec() != QDialog.Accepted or dlg.case() is None:
             return
-        out_dir = QFileDialog.getExistingDirectory(
-            self, "Folder for the PyPEEC case and its result (Zc.mat)",
-            os.path.dirname(self._last_zc_path) if self._last_zc_path else (self.model.source_dir or ""))
+        case = dlg.case()
+        out_dir = self._run_folder("rl_pypeec", "_".join(case.port_names)[:40] or "RL", "R, L extraction (PyPEEC)")
         if not out_dir:
             return
-        case = dlg.case()
         run = PeecRunDialog(case, out_dir, n_jobs=dlg.n_jobs(), max_gb=dlg.max_gb_value(),
                             export_fields=dlg.export_fields(), field_drives=dlg.field_drives(), parent=self)
         ok = run.exec() == QDialog.Accepted
@@ -582,9 +744,10 @@ class MainWindow(QMainWindow):
     def _view_fields_in_paraview(self):
         start = os.path.join(os.path.dirname(self._last_zc_path), "fields") if self._last_zc_path else ""
         folder = QFileDialog.getExistingDirectory(
-            self, "Folder with the maps ('fields' or 'op' inside a PyPEEC run folder)", start)
+            self, "Folder with the maps (an RL_PyPEEC or Losses run, or its fields / Results folder)",
+            start or (self.project_root or ""))
         if folder:
-            for sub in ("fields", "op"):
+            for sub in ("fields", "Results", "op"):
                 if not os.path.isfile(os.path.join(folder, "open_in_paraview.py")) and \
                         os.path.isfile(os.path.join(folder, sub, "open_in_paraview.py")):
                     folder = os.path.join(folder, sub)
@@ -656,7 +819,9 @@ class MainWindow(QMainWindow):
 
     def _generate_elmer_case(self):
         point_ports = [p for p in self.model.ports if p.kind == "point"]
-        out_dir = QFileDialog.getExistingDirectory(self, "Select output directory for Elmer case")
+        from .layout import stamp
+        out_dir = self._run_folder("c_elmer", "_".join(p.name for p in point_ports)[:40] or stamp(),
+                                   "Capacitance case (Elmer)")
         if not out_dir:
             return
         try:
@@ -829,7 +994,9 @@ class MainWindow(QMainWindow):
                 "\n".join(missing_net))
             return
 
-        start_dir = self._last_zc_path or (os.path.dirname(self._last_deck_path) if self._last_deck_path else "")
+        from . import layout
+        start_dir = self._last_zc_path or (os.path.dirname(self._last_deck_path) if self._last_deck_path else "") \
+            or (os.path.join(self.project_root, layout.FOLDERS["rl_pypeec"]) if self.project_root else "")
         zc_path, _ = QFileDialog.getOpenFileName(
             self, "Select the R/L result: Zc.mat (from the PyPEEC extraction, or from FastHenry)",
             start_dir, filter="Impedance matrix (Zc.mat);;All files (*)")
@@ -838,7 +1005,8 @@ class MainWindow(QMainWindow):
 
         case_dir = QFileDialog.getExistingDirectory(
             self, "Select Elmer case directory (containing cmatrix.txt)",
-            self._last_elmer_case_dir or "")
+            self._last_elmer_case_dir
+            or (os.path.join(self.project_root, layout.FOLDERS["c_elmer"]) if self.project_root else ""))
         if not case_dir:
             return
         cmatrix_path = os.path.join(case_dir, "cmatrix.txt")
@@ -864,8 +1032,15 @@ class MainWindow(QMainWindow):
                                   f"run ElmerGrid (part of Run Elmer) first.")
             return
 
+        root = self._require_project()
+        if not root:
+            return
+        spice_dir = layout.kind_dir(root, "spice")
+        rl_run = os.path.basename(os.path.dirname(zc_path))
         out_path, _ = QFileDialog.getSaveFileName(
-            self, "Save SPICE subcircuit", filter="SPICE subcircuit (*.sub *.cir);;All files (*)")
+            self, "Save SPICE subcircuit (in the project's SPICE folder)",
+            os.path.join(spice_dir, layout.unique_name(spice_dir, rl_run) + ".sub"),
+            filter="SPICE subcircuit (*.sub *.cir);;All files (*)")
         if not out_path:
             return
 
@@ -1118,11 +1293,12 @@ class MainWindow(QMainWindow):
             return
         self._last_op_csv = dlg.csv.text().strip()
         self._last_op_gen = dlg.generator_spec()
-        out_dir = QFileDialog.getExistingDirectory(self, "Folder for the operating-point case and its results",
-                                                   os.path.dirname(self._last_op_csv))
+        case = dlg.case()
+        nets = "_".join(case.net_domains)[:40] if getattr(case, "net_domains", None) else "OP"
+        out_dir = self._run_folder("losses", f"{nets}_{float(getattr(case, 'copper_temp_c', 20.0)):g}C",
+                                   "Operating point (losses)")
         if not out_dir:
             return
-        case = dlg.case()
         meta = {"op_frames": dlg.frames_value(), "op_waveform": dlg.input_waveform()}
         if self._last_op_gen["active"]:              # keep the generated waveform with the results
             from .waveforms import write_csv
@@ -1145,7 +1321,8 @@ class MainWindow(QMainWindow):
                 QMessageBox.critical(self, "Operating-point solve did not finish",
                                      f"{res.get('status')}: {res.get('message', '')}")
             return
-        op_dir = os.path.join(out_dir, "op")
+        from .layout import op_results_dir
+        op_dir = op_results_dir(out_dir)
         try:
             with open(os.path.join(op_dir, "op_report.txt")) as fh:
                 text = fh.read()
@@ -1173,8 +1350,11 @@ class MainWindow(QMainWindow):
         """Redo the operating-point maps with another number of animation frames, from the solution kept
         by the run (python -m app.pypeec_run <folder> --post-only --frames N): no solving."""
         from PySide6.QtWidgets import QApplication, QInputDialog, QProgressDialog
-        folder = QFileDialog.getExistingDirectory(self, "Operating-point run folder (holds solution.pkl.gz)",
-                                                  getattr(self, "_last_op_dir", "") or "")
+        from .layout import FOLDERS, op_results_dir
+        folder = QFileDialog.getExistingDirectory(
+            self, "Operating-point run folder (Losses\\<run>, holds solution.pkl.gz)",
+            getattr(self, "_last_op_dir", "")
+            or (os.path.join(self.project_root, FOLDERS["losses"]) if self.project_root else ""))
         if not folder:
             return
         if not os.path.isfile(os.path.join(folder, "solution.pkl.gz")):
@@ -1206,16 +1386,16 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Remake failed", log[-2000:] or "no output")
             return
         self._last_op_dir = folder
-        msg = f"{n} frames written to {os.path.join(folder, 'op')}.\n\nOpen the animation in ParaView?"
+        msg = f"{n} frames written to {op_results_dir(folder)}.\n\nOpen the animation in ParaView?"
         if QMessageBox.question(self, "Animation ready", msg) == QMessageBox.Yes:
-            self._open_paraview(os.path.join(folder, "op"), "open_animation.py")
+            self._open_paraview(op_results_dir(folder), "open_animation.py")
 
     def _make_op_report(self):
         """PDF report of an operating-point result folder: sections chosen in the dialog, written by
         python -m app.op_report_pdf (in a separate process, so the window stays responsive)."""
         from PySide6.QtWidgets import QApplication, QProgressDialog
         from .report_dialog import ReportDialog
-        dlg = ReportDialog(getattr(self, "_last_op_dir", "") or "", self)
+        dlg = ReportDialog(self._default_op_run(), self)
         if dlg.exec() != QDialog.Accepted:
             return
         proc = QProcess(self)
@@ -1245,12 +1425,30 @@ class MainWindow(QMainWindow):
         (mesh, Elmer HeatSolver, maps) in a separate process; its log is shown while it runs."""
         from PySide6.QtWidgets import QApplication, QProgressDialog
         from .thermal_dialog import ThermalDialog
-        dlg = ThermalDialog(getattr(self, "_last_op_dir", "") or "", self.model.source_dir or "", self)
+        from . import layout
+        dlg = ThermalDialog(self._default_op_run(), self.model.source_dir or "", self)
         if dlg.exec() != QDialog.Accepted:
             return
         cfg = dlg.config()
-        out_dir = os.path.join(cfg["op_dir"], f"thermal_{cfg['name']}")
-        os.makedirs(out_dir, exist_ok=True)
+        if not layout.find_project(cfg["op_dir"]):
+            if QMessageBox.question(self, "Not in a project",
+                                    "This operating-point run is not in a project folder, so the thermal case goes "
+                                    "inside it (thermal_<case>), as before. Continue?") != QMessageBox.Yes:
+                return
+        out_dir, lay = layout.thermal_case_dir(cfg["op_dir"], cfg["name"])
+        while os.path.exists(out_dir):                  # never overwrite an earlier case
+            k = 2
+            while os.path.exists(layout.thermal_case_dir(cfg["op_dir"], f"{cfg['name']}_{k}")[0]):
+                k += 1
+            name, ok = QInputDialog.getText(self, "Case exists", f"{out_dir} exists already (cases are never "
+                                                                 f"overwritten).\nName of this case:",
+                                            text=f"{cfg['name']}_{k}")
+            if not ok or not name.strip():
+                return
+            cfg["name"] = layout.safe_name(name, "case")
+            out_dir, lay = layout.thermal_case_dir(cfg["op_dir"], cfg["name"])
+        os.makedirs(out_dir)
+        cfg.update(out_dir=out_dir, layout=lay)
         cfg_path = os.path.join(out_dir, "config.json")
         with open(cfg_path, "w") as fh:
             json.dump(cfg, fh, indent=1)
@@ -1289,32 +1487,38 @@ class MainWindow(QMainWindow):
         self._show_thermal_result(out_dir, fallback=text[-2000:])
 
     def _open_thermal_result(self):
-        """Pick a thermal_<case> folder (or the operating-point folder holding them) and show its result."""
-        start = getattr(self, "_last_thermal_dir", "") or getattr(self, "_last_op_dir", "") or ""
-        folder = QFileDialog.getExistingDirectory(
-            self, "Board-temperature result (a thermal_<case> folder, or the operating-point folder)", start)
-        if not folder:
-            return
-        if not os.path.isfile(os.path.join(folder, "thermal_report.txt")):
-            cases = sorted(d for d in os.listdir(folder)
-                           if os.path.isfile(os.path.join(folder, d, "thermal_report.txt")))
-            if not cases:
-                QMessageBox.warning(self, "No board-temperature result",
-                                    f"{folder} has no thermal_report.txt, and no thermal_<case> folder with one.\n"
-                                    f"Results are written by Extract > Board Temperature from the Losses (Elmer).")
+        """Show a thermal case: picked from the project's Thermal folder, or from a folder chosen by hand
+        (a case, a project, or an operating-point run holding thermal_<case> folders from before projects)."""
+        from . import layout
+        folder = self.project_root
+        cases = layout.find_thermal_cases(folder) if folder else []
+        if not cases:
+            start = getattr(self, "_last_thermal_dir", "") or getattr(self, "_last_op_dir", "") or ""
+            folder = QFileDialog.getExistingDirectory(
+                self, "Board-temperature result (a Thermal case, a project, or an operating-point run)", start)
+            if not folder:
                 return
-            if len(cases) == 1:
-                folder = os.path.join(folder, cases[0])
-            else:
-                pick, ok = QInputDialog.getItem(self, "Board temperature", "Case:", cases, 0, False)
-                if not ok:
-                    return
-                folder = os.path.join(folder, pick)
-        self._show_thermal_result(folder)
+            cases = layout.find_thermal_cases(folder)
+        if not cases:
+            QMessageBox.warning(self, "No board-temperature result",
+                                f"No thermal case with a thermal_report.txt in {folder}.\n"
+                                f"Cases are written by Extract > Board Temperature from the Losses (Elmer).")
+            return
+        if len(cases) == 1:
+            case_dir = cases[0][1]
+        else:
+            labels = [c[0] for c in cases]
+            pick, ok = QInputDialog.getItem(self, "Board temperature", "Case:", labels, len(labels) - 1, False)
+            if not ok:
+                return
+            case_dir = cases[labels.index(pick)][1]
+        self._show_thermal_result(case_dir)
 
-    def _show_thermal_result(self, out_dir: str, fallback: str = ""):
+    def _show_thermal_result(self, case_dir: str, fallback: str = ""):
         """The report of a thermal case, with buttons for the PNG maps and the prepared ParaView view."""
-        self._last_thermal_dir = os.path.dirname(out_dir)
+        from .layout import thermal_results_dir
+        self._last_thermal_dir = os.path.dirname(case_dir)
+        out_dir = thermal_results_dir(case_dir)
         rep = os.path.join(out_dir, "thermal_report.txt")
         body = open(rep, encoding="utf-8").read() if os.path.exists(rep) else fallback
         box = QMessageBox(self)

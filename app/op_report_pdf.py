@@ -3,10 +3,12 @@
     python -m app.op_report_pdf <result folder> [--sections a,b,...] [--compare <folder> ...]
                                 [--title "..."] [--notes "..."] [--out report.pdf]
 
-The result folder is the one an operating-point run wrote (case.json, op\\op_summary.json, op\\*.csv/png). Every
+The result folder is the one an operating-point run wrote (case.json, Results\\op_summary.json and
+Results\\*.csv/png; op\\ instead of Results\\ in runs made before projects). Every
 number is read from those files. The report is HTML with the figures embedded, printed to PDF by Microsoft
 Edge or Google Chrome in headless mode; if neither is found, the HTML is kept and its path is reported.
-The HTML and the extra figures go to <result folder>\\report_build.
+In a project the report goes to <project>\\Reports\\<run>.pdf, its HTML and figures to Reports\\<run>_files;
+otherwise report.pdf and report_build\\ in the result folder.
 
 Sections (SECTIONS, in this order; the dialog shows them as check boxes):
 """
@@ -25,6 +27,8 @@ import sys
 import time
 
 import numpy as np
+
+from .layout import op_results_dir, report_paths
 
 SECTIONS = [
     ("summary", "Summary (key numbers)"),
@@ -61,7 +65,7 @@ class ReportError(Exception):
 
 # ------------------------------------------------------------------ data
 def load_result(folder: str) -> dict:
-    op = os.path.join(folder, "op")
+    op = op_results_dir(folder)
     sp = os.path.join(op, "op_summary.json")
     if not os.path.exists(sp):
         raise ReportError(f"{folder}: no op\\op_summary.json (not an operating-point result, or not finished)")
@@ -141,16 +145,17 @@ def load_result(folder: str) -> dict:
 
 
 def load_thermal(folder: str) -> list:
-    """Thermal cases (app.thermal): <folder>/thermal_*/thermal_summary.json; still air first, then by age."""
-    import glob
+    """Thermal cases (app.thermal) computed from this run: in the project's Thermal folder, or thermal_*
+    inside the run (earlier layout); still air first, then by age."""
+    from .layout import thermal_cases_for
     out = []
-    for p in glob.glob(os.path.join(folder, "thermal_*", "thermal_summary.json")):
+    for case, res in thermal_cases_for(folder):
         try:
-            t = json.load(open(p))
+            t = json.load(open(os.path.join(res, "thermal_summary.json")))
         except (OSError, ValueError):
             continue
-        t["dir"] = os.path.dirname(p)
-        t["case"] = os.path.basename(t["dir"])[len("thermal_"):]
+        t["dir"] = res
+        t["case"] = case
         out.append(t)
     return sorted(out, key=lambda x: (bool(x["settings"].get("heatsink")), os.path.getmtime(x["dir"])))
 
@@ -321,7 +326,7 @@ h2, h3 { break-after: avoid; page-break-after: avoid; }
 
 def build_html(d: dict, sections: list, compare: list, title: str, notes: str, build: str) -> str:
     on = set(sections)
-    op = os.path.join(d["folder"], "op")
+    op = op_results_dir(d["folder"])
     out = []
     nets = ", ".join(d["nets"])
     title = title or f"{nets}: copper loss at the operating point"
@@ -579,13 +584,15 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
                    "solves its split.</li></ul>")
     # ---- files
     if "files" in on:
-        files = [("op\\op_report.txt", "the solver report"), ("op\\loss_by_layer.csv", "loss per layer"),
-                 ("op\\loss_map_layers.png / .csv", "loss map per layer"),
-                 ("op\\loss_profile.png / .csv", "loss along the path, with the cumulative loss"),
-                 ("op\\combined.vtu", "ParaView: loss_W_per_mm3, J_rms_A_per_mm2, J_rms_real_A_per_mm2, Vdrop_rms_mV"),
-                 ("op\\components.csv", "component currents and losses")]
-        files += [(f"thermal_{x['case']}\\thermal_report.txt", "board temperature: report, maps, "
-                   "thermal_grid.vtr for ParaView") for x in d.get("thermal", [])]
+        rd = os.path.basename(op_results_dir(d["folder"]))
+        files = [(f"{rd}\\op_report.txt", "the solver report"), (f"{rd}\\loss_by_layer.csv", "loss per layer"),
+                 (f"{rd}\\loss_map_layers.png / .csv", "loss map per layer"),
+                 (f"{rd}\\loss_profile.png / .csv", "loss along the path, with the cumulative loss"),
+                 (f"{rd}\\combined.vtu", "ParaView: loss_W_per_mm3, J_rms_A_per_mm2, J_rms_real_A_per_mm2, Vdrop_rms_mV"),
+                 (f"{rd}\\components.csv", "component currents and losses")]
+        files += [(os.path.relpath(os.path.join(x["dir"], "thermal_report.txt"), d["folder"]),
+                   f"board temperature, case {x['case']}: report, maps, thermal_grid.vtr for ParaView")
+                  for x in d.get("thermal", [])]
         out.append(f"<div class='keep'><h2>Files</h2><p>Folder <code>{_e(d['folder'])}</code>:</p><table><tr><th>File</th><th>Content</th></tr>"
                    + "".join(f"<tr><td><code>{_e(f)}</code></td><td>{_e(t)}</td></tr>" for f, t in files
                              if os.path.exists(os.path.join(d["folder"], f.split(" ")[0])))
@@ -612,13 +619,13 @@ def make_report(folder: str, sections=None, compare_folders=(), title: str = "",
     d = load_result(folder)
     comp = [load_result(os.path.abspath(f)) for f in compare_folders if os.path.abspath(f) != folder]
     sections = list(sections) if sections else [k for k, _ in SECTIONS]
-    build = os.path.join(folder, "report_build")
+    default_pdf, build = report_paths(folder)
     os.makedirs(build, exist_ok=True)
     page = build_html(d, sections, comp, title, notes, build)
     hp = os.path.join(build, "report.html")
     with open(hp, "w", encoding="utf-8") as fh:
         fh.write(page)
-    out_pdf = os.path.abspath(out_pdf or os.path.join(folder, "report.pdf"))
+    out_pdf = os.path.abspath(out_pdf or default_pdf)
     br = find_browser()
     if not br:
         return hp

@@ -8,7 +8,7 @@ writes next to it
     result.json   status, timing, peak memory, grid, notes
     fields/       (when case.json has "export_fields": true) current density and voltage per port and
                   frequency for ParaView: <port>.pvd + .vtu files + open_in_paraview.py (app.peec_fields)
-An operating-point case (case.mode == "op") writes op/ instead of Zc.mat: combined losses and maps,
+An operating-point case (case.mode == "op") writes Results/ (op/ in runs made before projects) instead of Zc.mat: combined losses and maps,
 per-harmonic maps, optional one-period animation ("op_frames": N in case.json), op_report.txt
 (app.peec_op).
 PyPEEC's own log goes to stdout (lines 'sweep / fNNN_eK : exit' mark progress); the application shows
@@ -22,6 +22,8 @@ import os
 import sys
 import threading
 import time
+
+from .layout import op_results_dir
 
 
 def main() -> int:
@@ -99,7 +101,7 @@ def main() -> int:
                 _keep(a.case_dir, case, vox, sol)
             print("PEEC-RUN : combining the harmonics (losses, maps)", flush=True)
             t1 = time.time()
-            summ = op_results(case, vox["domain_def"], sol, os.path.join(a.case_dir, "op"),
+            summ = op_results(case, vox["domain_def"], sol, op_results_dir(a.case_dir),
                               frames=int(meta.get("op_frames", 0)), waveform=meta.get("op_waveform"))
             bad = [r["f"] for r in summ["harmonics"] if not r["ok"]]
             iters = [int(sw["solver_status"]["n_sys_eval"]) for sw in sol["data_sweep"].values()]
@@ -107,7 +109,7 @@ def main() -> int:
                           peak_gb=round(peak[0], 2), n_sweeps=len(iters), max_iterations=max(iters),
                           finished=time.strftime("%Y-%m-%d %H:%M:%S"), not_converged_hz=bad,
                           copper_loss_W=summ["copper_loss_W"], component_loss_W=summ["component_loss_W"],
-                          input_power_W=summ["input_power_W"], op_dir="op")
+                          input_power_W=summ["input_power_W"], op_dir=os.path.basename(op_results_dir(a.case_dir)))
             save()
             print("PEEC-RUN : finished", flush=True)
             return 0
@@ -175,7 +177,7 @@ def post_only(case_dir: str, frames: int = None) -> int:
                 json.dump(meta, fh)
     # frames are overwritten; period.pvd / waveform_dot.pvd list only the current ones (extra old frame
     # files from a larger count stay unused)
-    out = os.path.join(case_dir, "op")
+    out = op_results_dir(case_dir)
     summ = op_results(PeecCase.from_json(k["case"]), k["domain_def"], k["solution"], out,
                       frames=int(meta.get("op_frames", 0)), waveform=meta.get("op_waveform"))
     print(f"PEEC-RUN : post-processing redone: copper {summ['copper_loss_W'] * 1e3:.3f} mW", flush=True)
