@@ -37,6 +37,7 @@ SECTIONS = [
     ("current_density", "Current density hot spots"),
     ("voltage", "Terminal voltages and resistive drop"),
     ("components", "Components (currents, losses)"),
+    ("thermal", "Board temperature (thermal cases found in the folder)"),
     ("comparison", "Comparison with other result folders"),
     ("checks", "Accuracy checks and solver notes"),
     ("limitations", "Limitations of the model"),
@@ -134,8 +135,24 @@ def load_result(folder: str) -> dict:
         dz=case["grid"]["dz_mm"], cells=case["grid"]["cells"], stack=case["grid"]["layers"],
         cu_thick={f"L{i + 1}": L[2] for i, L in enumerate(cu_layers)}, n_cu=len(cu_layers),
         nets=list(case["net_domains"]), notes=s.get("notes", []),
+        thermal=load_thermal(folder),
         bal_max=max((abs(r["bal"]) for r in rows if not r["dc"]), default=0.0),
         f0=s.get("f0") or min((r["f"] for r in rows if not r["dc"]), default=0.0))
+
+
+def load_thermal(folder: str) -> list:
+    """Thermal cases (app.thermal): <folder>/thermal_*/thermal_summary.json; still air first, then by age."""
+    import glob
+    out = []
+    for p in glob.glob(os.path.join(folder, "thermal_*", "thermal_summary.json")):
+        try:
+            t = json.load(open(p))
+        except (OSError, ValueError):
+            continue
+        t["dir"] = os.path.dirname(p)
+        t["case"] = os.path.basename(t["dir"])[len("thermal_"):]
+        out.append(t)
+    return sorted(out, key=lambda x: (bool(x["settings"].get("heatsink")), os.path.getmtime(x["dir"])))
 
 
 # ------------------------------------------------------------------ figures
@@ -502,6 +519,39 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
                          lambda x: ", ".join(f"{v * 1e3:.0f}" for v in x["cu_thick"].values()), "{}")
                    + "</table><p class='small'>The runs are compared as they are: check that the currents, terminals and "
                    "nets are the same before reading a difference as the effect of one change.</p>")
+    # ---- thermal
+    if "thermal" in on and d.get("thermal"):
+        def cooling(t):
+            st = t["settings"]
+            sides = [n for n, k in (("top", "cool_top"), ("bottom", "cool_bottom"), ("edges", "cool_edges")) if st.get(k)]
+            c = f"still air ({', '.join(sides) or 'none'}), {st['orientation']}, &epsilon; {st['emissivity']:g}"
+            if st.get("heatsink"):
+                reg = st.get("hs_region_mm") or []
+                c += (f"; heatsink on the {st['hs_side']}"
+                      + (f" under {reg[2] - reg[0]:.0f} &times; {reg[3] - reg[1]:.0f} mm" if len(reg) == 4 else " (whole side)")
+                      + f", {st['hs_r_value']:g} {'K/W' if st['hs_r_mode'] == 'total' else 'K&middot;cm&sup2;/W'}"
+                      + f" to {st['hs_temp_c'] if st['hs_temp_c'] is not None else st['t_amb_c']:g} &deg;C")
+            return c
+        th = d["thermal"]
+        out.append("<div class='keep'><h2>Board temperature</h2><p>Steady state, from this operating point's loss alone "
+                   "(Elmer HeatSolver over the whole board: copper of all nets, plated holes, natural convection and "
+                   "radiation on the surfaces). Other heat sources on the board are not included.</p>"
+                   "<table><tr><th>Case</th><th>Cooling</th><th>Ambient</th><th>Hottest</th><th>Net copper mean</th>"
+                   "<th>Board mean</th><th>Heat out: air / heatsink</th><th>Balance</th></tr>"
+                   + "".join(
+                       f"<tr><td><code>{_e(t['case'])}</code></td><td>{cooling(t)}</td><td>{t['t_amb_c']:g} &deg;C</td>"
+                       f"<td><b>{t['t_max_c']:.1f} &deg;C</b>" + (f" (L{t['t_max_layer']})" if t.get("t_max_layer") else "")
+                       + f"</td><td>{t['t_net_mean_c']:.1f} &deg;C</td><td>{t['t_board_mean_c']:.1f} &deg;C</td>"
+                       f"<td>{(t['q_out_W'] - t['q_out_by']['heatsink']) * 1e3:.0f} / {t['q_out_by']['heatsink'] * 1e3:.0f} mW</td>"
+                       f"<td>{100 * (t['q_out_W'] / t['q_gen_W'] - 1):+.1f} %</td></tr>" for t in th)
+                   + "</table></div>")
+        for t in th:
+            if abs(t["t_net_mean_c"] - t["t_op_c"]) > 10:
+                out.append(f"<p class='small'><b>{_e(t['case'])}:</b> the copper runs at about {t['t_net_mean_c']:.0f} &deg;C, "
+                           f"the losses were solved at {t['t_op_c']:g} &deg;C. Solve the operating point again at about "
+                           f"{t['t_net_mean_c']:.0f} &deg;C for a consistent loss.</p>")
+            out.append(fig(os.path.join(t["dir"], "temperature_layers.png"),
+                           f"Temperature of every copper layer around the net, case <code>{_e(t['case'])}</code>."))
     # ---- checks
     if "checks" in on:
         bad = [r for r in rows if not r["ok"]]
@@ -519,8 +569,10 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
         out.append("<h2>Limitations</h2><ul>"
                    f"<li>Only the nets {_e(nets)} are meshed. Eddy currents in other copper and the field of a return "
                    "conductor that is not meshed are not included.</li>"
-                   f"<li>All copper is at one temperature ({d['temp']:g} &deg;C); the loss is not coupled to a thermal solution.</li>"
-                   "<li>Inductance is partial inductance: voltages depend on the return path.</li>"
+                   f"<li>The losses are solved with all copper at one temperature ({d['temp']:g} &deg;C)"
+                   + ("; the thermal cases scale them with the local copper temperature.</li>" if d.get("thermal")
+                      else "; the loss is not coupled to a thermal solution.</li>")
+                   + "<li>Inductance is partial inductance: voltages depend on the return path.</li>"
                    "<li>Current crowding at copper edges is resolved only up to the frequency given in the solver notes; "
                    "above it the loss is underestimated.</li>"
                    "<li>A driven terminal on several pads imposes its split between the pads; only the 0 V reference "
@@ -532,6 +584,8 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
                  ("op\\loss_profile.png / .csv", "loss along the path, with the cumulative loss"),
                  ("op\\combined.vtu", "ParaView: loss_W_per_mm3, J_rms_A_per_mm2, J_rms_real_A_per_mm2, Vdrop_rms_mV"),
                  ("op\\components.csv", "component currents and losses")]
+        files += [(f"thermal_{x['case']}\\thermal_report.txt", "board temperature: report, maps, "
+                   "thermal_grid.vtr for ParaView") for x in d.get("thermal", [])]
         out.append(f"<div class='keep'><h2>Files</h2><p>Folder <code>{_e(d['folder'])}</code>:</p><table><tr><th>File</th><th>Content</th></tr>"
                    + "".join(f"<tr><td><code>{_e(f)}</code></td><td>{_e(t)}</td></tr>" for f, t in files
                              if os.path.exists(os.path.join(d["folder"], f.split(" ")[0])))

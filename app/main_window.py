@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QHeaderView, QRadioButton, QButtonGroup, QTextEdit, QAbstractItemView, QCheckBox, QApplication,
 )
 
+from .msgbox import MessageBox as QMessageBox                  # scrolls when the text is too long
 from .model import BoardModel, StackupLayer, Port, Component, DriveTerminal
 from .canvas import BoardCanvas, MODE_SELECT, MODE_PORT_POINT, MODE_PORT_EDGE, MODE_COMPONENT, MODE_DRIVE
 from .op_dialog import ComponentDialog, DriveTerminalDialog, OperatingPointDialog
@@ -184,6 +185,8 @@ class MainWindow(QMainWindow):
         act_anim.triggered.connect(self._remake_op_animation)
         act_report = extract_menu.addAction("Operating-Point Report (PDF)...")
         act_report.triggered.connect(self._make_op_report)
+        act_thermal = extract_menu.addAction("Board Temperature from the Losses (Elmer)...")
+        act_thermal.triggered.connect(self._run_thermal)
         fh_menu = extract_menu.addMenu("FastHenry (manual cross-check)")
         act_fasthenry = fh_menu.addAction("Generate FastHenry Deck (R, L)...")
         act_fasthenry.triggered.connect(self._generate_fasthenry_deck)
@@ -601,6 +604,17 @@ class MainWindow(QMainWindow):
         ok = QProcess.startDetached(exe, [f"--script={script}"], folder)
         ok = ok[0] if isinstance(ok, tuple) else ok
         self.statusBar().showMessage(f"ParaView started with {script}" if ok else f"Could not start {exe}")
+
+    def _open_paraview_file(self, path: str):
+        exe = self._paraview_exe()
+        if not exe:
+            QMessageBox.information(self, "ParaView not found",
+                                    "ParaView was not found under C:\\Program Files. Install it (paraview.org, free) "
+                                    "or use Extract > Set ParaView Executable Path...")
+            return
+        ok = QProcess.startDetached(exe, [path], os.path.dirname(path))
+        ok = ok[0] if isinstance(ok, tuple) else ok
+        self.statusBar().showMessage(f"ParaView started with {path}" if ok else f"Could not start {exe}")
 
     def _set_fasthenry_path(self):
         current = self._settings.value("fasthenry_exe_path", "")
@@ -1224,6 +1238,69 @@ class MainWindow(QMainWindow):
         if QMessageBox.question(self, "Report written", f"{path}{note}\n\nOpen it?") == QMessageBox.Yes:
             os.startfile(path)
 
+    def _run_thermal(self):
+        """Steady-state board temperature from the losses of an operating-point run: python -m app.thermal
+        (mesh, Elmer HeatSolver, maps) in a separate process; its log is shown while it runs."""
+        from PySide6.QtWidgets import QApplication, QProgressDialog
+        from .thermal_dialog import ThermalDialog
+        dlg = ThermalDialog(getattr(self, "_last_op_dir", "") or "", self.model.source_dir or "", self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        cfg = dlg.config()
+        out_dir = os.path.join(cfg["op_dir"], f"thermal_{cfg['name']}")
+        os.makedirs(out_dir, exist_ok=True)
+        cfg_path = os.path.join(out_dir, "config.json")
+        with open(cfg_path, "w") as fh:
+            json.dump(cfg, fh, indent=1)
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.MergedChannels)
+        proc.setWorkingDirectory(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        wait = QProgressDialog("Building the thermal model ...", "Stop", 0, 0, self)
+        wait.setWindowTitle("Board temperature")
+        wait.setMinimumDuration(0)
+        wait.setMinimumWidth(520)
+        wait.show()
+        log = []
+        proc.start(sys.executable, ["-W", "ignore", "-m", "app.thermal", cfg_path])
+        while not proc.waitForFinished(200):
+            QApplication.processEvents()
+            chunk = bytes(proc.readAll()).decode("utf-8", "replace")
+            if chunk:
+                log.append(chunk)
+                last = "".join(log).strip().splitlines()[-1:]
+                if last:
+                    wait.setLabelText(last[0][:120] + ("\n(Elmer is solving: a few minutes)"
+                                                       if "boundary faces" in last[0] else ""))
+            if wait.wasCanceled():
+                proc.kill()
+                proc.waitForFinished(3000)
+                self.statusBar().showMessage("Thermal run stopped")
+                return
+        log.append(bytes(proc.readAll()).decode("utf-8", "replace"))
+        wait.close()
+        text = "".join(log)
+        with open(os.path.join(out_dir, "run.log"), "w", encoding="utf-8") as fh:
+            fh.write(text)
+        if proc.exitCode() != 0 or "THERMAL DONE" not in text:
+            QMessageBox.critical(self, "Thermal run failed", text[-2500:] or "no output")
+            return
+        rep = os.path.join(out_dir, "thermal_report.txt")
+        body = open(rep, encoding="utf-8").read() if os.path.exists(rep) else text[-2000:]
+        box = QMessageBox(self)
+        box.setWindowTitle("Board temperature")
+        box.setText(f"Results in {out_dir}")
+        box.setDetailedText(body)
+        parts = body.split("\n\n")
+        box.setInformativeText(parts[1] if len(parts) > 1 else body[:600])
+        open_btn = box.addButton("Open the temperature maps", QMessageBox.ActionRole)
+        pv_btn = box.addButton("Open in ParaView", QMessageBox.ActionRole)
+        box.addButton(QMessageBox.Close)
+        box.exec()
+        if box.clickedButton() is open_btn:
+            os.startfile(os.path.join(out_dir, "temperature_layers.png"))
+        elif box.clickedButton() is pv_btn:
+            self._open_paraview_file(os.path.join(out_dir, "thermal_grid.vtr"))
+
     def _on_layer_item_changed(self, item: QListWidgetItem):
         self.canvas.set_layer_visible(item.text(), item.checkState() == Qt.Checked)
 
@@ -1302,12 +1379,24 @@ class MainWindow(QMainWindow):
         self.model.import_report = [r for r in self.model.import_report if r[0] != "(connectivity nets)"] + [
             ("(connectivity nets)", "info", "", msg)]
         if st["conflicts"]:
-            lines = [" + ".join(c) for c in st["conflicts"][:20]]
-            QMessageBox.warning(
-                self, "Copper joins named nets",
-                f"{len(st['conflicts'])} group(s) of copper connect two or more nets that already had names "
-                f"(netlist or Gerber X2): a short in the data, or a hole/feature the netlist does not know. "
-                f"Their unnamed copper was left without a net:\n\n" + "\n".join(lines))
+            def short(c, n=6):
+                c = list(c)
+                return " + ".join(c[:n]) + (f" ... and {len(c) - n} more" if len(c) > n else "")
+            groups = sorted(st["conflicts"], key=len, reverse=True)
+            lines = [f"{len(c)} nets: {short(c)}" for c in groups[:12]]
+            if len(groups) > 12:
+                lines.append(f"... and {len(groups) - 12} more group(s)")
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle("Copper joins named nets")
+            box.setText(f"{len(groups)} group(s) of copper connect two or more nets that already had names "
+                        f"(netlist or Gerber X2): a short in the data, or a hole/feature the netlist does not know. "
+                        f"Their unnamed copper was left without a net.")
+            box.setInformativeText("Largest groups:\n" + "\n".join(lines)
+                                   + "\n\nShow Details lists every group with all its nets (selectable, to copy).")
+            box.setDetailedText("\n\n".join(f"Group {i + 1} ({len(c)} nets):\n" + ", ".join(c)
+                                             for i, c in enumerate(groups)))
+            box.exec()
         elif report:
             QMessageBox.information(self, "Nets from connectivity",
                                     msg + ".\n\nClick the copper you want to analyse, check the highlighted net "

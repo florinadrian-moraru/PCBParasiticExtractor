@@ -24,6 +24,7 @@ This guide assumes you have never used a field solver. Read section 1–3 once, 
    - 6.5a Current density and voltage drop in ParaView
    - 6.5b PyPEEC or FastHenry? When to use which
    - 6.5d Operating point: losses, current density and voltage drop from current waveforms
+   - 6.5e Board temperature from the losses (Elmer)
    - 6.5c Extract R and L with FastHenry (manual cross-check): every setting
    - 6.6 Run FastHenry
    - 6.7 Extract C (Elmer)
@@ -594,6 +595,70 @@ approximated, with a note). Checked on C-par against the earlier PCB-FEM model w
 mean (PCB-FEM 99.7–100.1 %); the copper resistance part came out 17 % lower (2.89 vs 3.49 mΩ, different
 terminal modelling at the connector and grid).
 
+### 6.5e Board temperature from the losses (Elmer)
+
+*Extract > Board Temperature from the Losses (Elmer)...* takes a finished operating-point run (§6.5d) and
+computes the steady-state temperature of the board caused by that loss, first for a board in still air
+and, if you tick *Heatsink*, with a thermal resistance from part of the board surface to a heatsink.
+Elmer's HeatSolver does the solve (one run at a time; it needs a few GB of memory and a few minutes to
+tens of minutes).
+
+**What is modelled.**
+- **The whole board** inside its outline (the rout path in the drill files, or an outline Gerber), not
+  only the net. The grid is fine (*Fine cell*) around the net that carries the loss and grows towards the
+  board edge (up to *Largest cell*). Every copper layer is one cell thick.
+- **The copper of all nets** on every layer, because planes spread heat. Each cell gets its copper
+  fraction from the fab files and the conductivity f·k_Cu + (1 − f)·k_dielectric.
+- **Plated holes** of all nets: the barrel copper raises the through-thickness conductivity.
+- **The heat** is the operating point's loss per voxel (all harmonics), summed into the thermal cells, so
+  the total is exact. With *Scale the loss with the local copper temperature* each cell's loss follows
+  ρ(T): q·(1 + 0.00393 (T − 20)) / (1 + 0.00393 (T_op − 20)), where T_op is the copper temperature of the
+  operating point.
+- **The surfaces** lose heat by natural convection and radiation to ambient. Convection uses the
+  board-level correlations for a horizontal plate (top 0.54 Ra^¼ / 0.15 Ra^⅓, bottom 0.52 Ra^0.2) or a
+  vertical plate (Churchill–Chu), evaluated at the local surface temperature. Radiation uses the emissivity
+  you set (solder mask ≈ 0.9).
+- **The heatsink**, if enabled, is a contact on the top or bottom: a region x0, y0, x1, y1 in mm (empty =
+  the whole side). Give its resistance either per area (K·cm²/W; for example a 1 mm gap pad of 3 W/m·K is
+  3.3 K·cm²/W) or as a total in K/W for the whole region. The heatsink stays at a fixed temperature.
+
+**What is not modelled:** other heat sources (parts, other nets), components and their own cooling, an
+enclosure, forced air. The result is the temperature rise from **this operating point's loss alone**.
+
+| Setting | Meaning |
+|---|---|
+| Operating-point result | folder of the §6.5d run (`case.json`, `op\combined.vtu`) |
+| Fab-output folder | the board's Gerbers and drill files (copper of every net, holes, outline) |
+| Case name | results go to `<result folder>\thermal_<name>` |
+| Ambient temperature | air and radiation surroundings |
+| Board orientation | horizontal or vertical (vertical: the board's y axis points up) |
+| Emissivity | 0.9 for solder mask, ~0.05 for bare copper |
+| Cooled by air | top / bottom / edges; untick a side that is covered |
+| Heatsink: side, region, resistance, temperature | see above |
+| Copper k, dielectric k in-plane / through | 390 W/m·K (copper at ~100 °C); FR-4 about 0.8 / 0.3 W/m·K |
+| Via plating | barrel wall thickness (µm) |
+| Fine cell, Largest cell | grid near the net and towards the edges |
+
+**Results** (in `thermal_<name>\`):
+
+| File | Content |
+|---|---|
+| `thermal_report.txt`, `thermal_summary.json` | hottest point (°C, position, layer); hottest and loss-weighted mean temperature of the net's copper, also per layer; board mean; heat generated against heat leaving through top, bottom, edges and heatsink (the balance should be within a few %) |
+| `temperature_layers.png` | temperature of every copper layer around the net; the copper edge is drawn as a contour |
+| `temperature_board.png` | the whole board, hottest layer |
+| `thermal_grid.vtr` | ParaView: cell temperature `T_C`, heat `heat_W_per_mm3`, conductivities `k_xy`, `k_z` |
+| `elmer\` | mesh, `case.sif`, `elmer.log` |
+| `config.json`, `thermal_settings.json`, `run.log` | the settings and the log of the run |
+
+**Electro-thermal consistency.** The losses were solved at one copper temperature (§6.5d, *Copper
+temperature*). If the loss-weighted copper temperature found here is more than 10 K away from it, the
+report says so: solve the operating point again at that temperature and repeat the thermal step (one
+repetition is usually enough).
+
+**Command line:** `python -m app.thermal <config.json>`, with
+`{"op_dir": ..., "fab_dir": ..., "name": ..., "settings": {...}}` (the settings keys are the fields of
+`ThermalSettings` in `app/thermal.py`).
+
 ### 6.5b PyPEEC or FastHenry? When to use which
 
 Both write the same `Zc.mat`; the SPICE step accepts either. Measured on the demonstration board (§7.1):
@@ -917,6 +982,7 @@ resistance rise from skin effect (×4 here); the uniform RC line (`U`) has no in
 | `Zc.mat` | PyPEEC or FastHenry | impedance matrix per frequency (PyPEEC: in the folder you chose; FastHenry: next to the `.inp`) |
 | `case.json`, `result.json` | PyPEEC extraction | the problem as solved; status, timing, grid and notes of the run |
 | `op/`, `solution.pkl.gz` | Operating point | report, maps (`combined.vtu`, `harmonics.pvd`, `period.pvd`), component table; the kept solution (§6.5d) |
+| `thermal_<name>/` | Board Temperature from the Losses | `thermal_report.txt`, `thermal_summary.json`, temperature maps, `thermal_grid.vtr`, the Elmer case in `elmer\` (§6.5e) |
 | `fields/` | PyPEEC extraction with maps | `<port>.pvd` (open in ParaView; time = frequency), `<port>_fNNN.vtu` (one per frequency), `open_in_paraview.py` (prepared view: `paraview --script=open_in_paraview.py`), `summary.csv`, `nets.txt`. An earlier `fields` folder in the same place is renamed `fields.previousN`, never deleted |
 | `board.msh`, `case.sif` | Generate Elmer Case | mesh and solver input |
 | `cmatrix.txt` | Elmer | raw capacitance matrix (farads) |
