@@ -10,6 +10,10 @@ Impedance models (`spec` dicts, JSON-friendly):
   {"type": "rlc", "R": ohm, "L": henry, "C": farad}   series R-L-C; C = 0 means no capacitor (R-L only)
   {"type": "spice", "path": ".../part.lib"}           R/L/C-only subcircuit, impedance between its first two
                                                        pins (Murata, TDK, KEMET, ... capacitor libraries)
+  {"type": "short"}                                    an ideal link: SHORT_R_OHM, no inductance (the block's own
+                                                       partial inductance is always subtracted). Closes a current
+                                                       loop where a part is not modelled, e.g. across the two pins
+                                                       of a transformer winding to give the current its return path.
 The block itself has a geometric partial inductance that PEEC adds to Z; `block_inductance` estimates it
 so it can be subtracted (the data-sheet ESL already contains the part's own current path).
 """
@@ -22,6 +26,9 @@ from typing import Optional
 import numpy as np
 
 MU0 = 4e-7 * math.pi
+
+
+SHORT_R_OHM = 1e-6        # an ideal link still needs a resistance: 1 uOhm, ~1/1000 of a typical power trace
 
 
 class ComponentError(Exception):
@@ -111,10 +118,14 @@ def impedance(spec: dict, f: float) -> complex:
     if kind == "spice":
         elems, p1, p2 = load_spice(spec["path"])
         return _spice_impedance(elems, p1, p2, f)
+    if kind == "short":
+        return complex(float(spec.get("R", SHORT_R_OHM)), 0.0)
     raise ComponentError(f"unknown component model type '{kind}'")
 
 
 def describe(spec: dict) -> str:
+    if spec.get("type") == "short":
+        return "short (ideal link)"
     if spec.get("type", "rlc") == "spice":
         return os.path.basename(spec.get("path", "?"))
     parts = []

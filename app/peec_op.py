@@ -334,7 +334,7 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
     # Via columns are solid with a scaled resistivity (the DC resistance of the real plated barrel): their
     # current is right, but spread over the whole column. In the real barrel the same current flows in the
     # plating only: J_barrel = J_column x (column area / barrel area) = J_column x the rho scale factor.
-    to_real = np.where(part == 1, g0["rho"] / RHO_CU, 1.0)
+    to_real = np.where(part == 1, g0["rho"] / float(getattr(case, "rho_cu", RHO_CU)), 1.0)
     g = base.copy()
     g.cell_data["J_rms_A_per_mm2"] = (np.sqrt(j2) * 1e-6).astype(np.float32)
     g.cell_data["J_rms_real_A_per_mm2"] = (np.sqrt(j2) * to_real * 1e-6).astype(np.float32)
@@ -432,6 +432,7 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
         Vdrop_peak_max_mV=float(vd_peak[cu].max() * 1e3) if v_peak is not None else None,
         Vdrop_anchor={g0["nets"][k - 1]: labels[ti] for k, ti in anchor.items() if k},
         components=comp_rows_out, terminals=terms, notes=list(case.notes),
+        copper_temp_c=float(getattr(case, "copper_temp_c", 20.0)), rho_cu=float(getattr(case, "rho_cu", RHO_CU)),
         pin_check=dict(sum_vs_terminal=pin_mismatch, line_end_residual=face_resid) if pad_I else None)
     with open(os.path.join(out_dir, "op_summary.json"), "w") as fh:
         json.dump(summary, fh, indent=1)
@@ -472,6 +473,8 @@ def report_text(s: dict) -> str:
     L = []
     f0txt = f", fundamental {s['f0']:g} Hz" if s["f0"] else ""
     L.append("Operating point" + f0txt)
+    if s.get("rho_cu"):
+        L.append(f"Copper at {s.get('copper_temp_c', 20.0):g} degC (resistivity {s['rho_cu']:.4g} ohm*m)")
     L.append(f"Copper loss       {s['copper_loss_W'] * 1e3:10.3f} mW")
     L.append(f"Component loss    {s['component_loss_W'] * 1e3:10.3f} mW")
     L.append(f"Power fed in      {s['input_power_W'] * 1e3:10.3f} mW   (check: = copper + components)")

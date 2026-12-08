@@ -1,0 +1,601 @@
+"""PDF report of an operating-point result folder.
+
+    python -m app.op_report_pdf <result folder> [--sections a,b,...] [--compare <folder> ...]
+                                [--title "..."] [--notes "..."] [--out report.pdf]
+
+The result folder is the one an operating-point run wrote (case.json, op\\op_summary.json, op\\*.csv/png). Every
+number is read from those files. The report is HTML with the figures embedded, printed to PDF by Microsoft
+Edge or Google Chrome in headless mode; if neither is found, the HTML is kept and its path is reported.
+The HTML and the extra figures go to <result folder>\\report_build.
+
+Sections (SECTIONS, in this order; the dialog shows them as check boxes):
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import csv
+import html
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+import numpy as np
+
+SECTIONS = [
+    ("summary", "Summary (key numbers)"),
+    ("setup", "Setup: nets, terminals, grid, copper temperature, stackup"),
+    ("excitation", "Excitation current: waveform and spectrum"),
+    ("harmonics", "Loss per harmonic (R, L, power balance)"),
+    ("layers", "Loss by layer (table)"),
+    ("loss_map", "Loss map on every layer (figure)"),
+    ("profile", "Loss along the current path (figure)"),
+    ("current_density", "Current density hot spots"),
+    ("voltage", "Terminal voltages and resistive drop"),
+    ("components", "Components (currents, losses)"),
+    ("comparison", "Comparison with other result folders"),
+    ("checks", "Accuracy checks and solver notes"),
+    ("limitations", "Limitations of the model"),
+    ("files", "Files of the result folder"),
+]
+__doc__ += "\n".join(f"  {k:16s} {t}" for k, t in SECTIONS) + "\n"
+
+INK, INK2, GRID, SURFACE = "#191919", "#666666", "#e7e7e7", "#ffffff"
+SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+MUTED = "#b8b8b8"
+BROWSERS = [r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"]
+RHO20 = 1.0 / 58e6
+
+
+class ReportError(Exception):
+    pass
+
+
+# ------------------------------------------------------------------ data
+def load_result(folder: str) -> dict:
+    op = os.path.join(folder, "op")
+    sp = os.path.join(op, "op_summary.json")
+    if not os.path.exists(sp):
+        raise ReportError(f"{folder}: no op\\op_summary.json (not an operating-point result, or not finished)")
+    s = json.load(open(sp))
+    c = json.load(open(os.path.join(folder, "case.json")))
+    case = c["case"]
+    terms = {t["name"]: t for t in case["terminals"]}
+    label = {t["name"]: t.get("label", t["name"]) for t in case["terminals"]}
+    driven = [t for t in case["terminals"] if not t.get("reference")]
+    refs = [t for t in case["terminals"] if t.get("reference")]
+    by_f = {round(h["f"]): h for h in case["harmonics"]}
+    rows = []
+    for h in s["harmonics"]:
+        cur = by_f[round(h["f"])]["I"]
+        ipk = {k: abs(complex(*v)) for k, v in cur.items()}
+        rows.append(dict(f=h["f"], k=h["k"], dc=h["dc"], ipk=ipk, cu=h["copper_W"] * 1e3,
+                         comp=h.get("components_W", 0.0) * 1e3, fed=h["input_W"] * 1e3,
+                         bal=100 * h["balance"], ok=h.get("ok", True), cond_warn=h.get("cond_warn", False)))
+    single = len(driven) == 1
+    i_rms = None
+    if single:
+        dn = driven[0]["label"] if driven[0]["label"] in rows[0]["ipk"] else driven[0]["name"]
+        i_rms = math.sqrt(sum(r["ipk"].get(dn, 0) ** 2 * (1 if r["dc"] else 0.5) for r in rows))
+        st = next((t for t in s["terminals"] if t["name"] in (dn, driven[0]["name"])), None)
+        drop2 = 0.0
+        for r in rows:
+            ip = r["ipk"].get(dn, 0.0)
+            if ip <= 0:
+                r["R"] = r["L"] = None
+                continue
+            r["R"] = (r["cu"] + r["comp"]) * 1e-3 * (1 if r["dc"] else 2) / ip ** 2 * 1e3
+            r["L"] = None
+            if st and not r["dc"]:
+                ph = next((p for p in st["per_harmonic"] if abs(p[0] - r["f"]) < 1e-6 * r["f"] + 1e-9), None)
+                if ph and complex(ph[3], ph[4]) != 0:
+                    z = complex(ph[1], ph[2]) / complex(ph[3], ph[4])
+                    r["L"] = z.imag / (2 * math.pi * r["f"]) * 1e9
+            drop2 += (r["R"] * 1e-3 * ip) ** 2 * (1 if r["dc"] else 0.5)
+        ir_drop = math.sqrt(drop2) * 1e3
+    else:
+        ir_drop = None
+    layers = {}
+    lp = os.path.join(op, "loss_by_layer.csv")
+    if os.path.exists(lp):
+        for row in csv.DictReader(open(lp)):
+            if row["layer"]:
+                layers[row["name"]] = float(row["loss_mW"])
+    prof = None
+    pp = os.path.join(op, "loss_profile.csv")
+    if os.path.exists(pp):
+        pr = list(csv.DictReader(open(pp)))
+        if pr:
+            sv = np.array([float(p["s_mm"]) for p in pr])
+            tv = np.array([float(p["total_mW_per_mm"]) for p in pr])
+            cv = np.array([float(p["cumulative_mW"]) for p in pr])
+            prof = dict(peak=float(tv.max()), peak_s=float(sv[tv.argmax()]),
+                        half_s=float(sv[min(len(sv) - 1, np.searchsorted(cv, cv[-1] / 2))]))
+    comps = []
+    cp = os.path.join(op, "components.csv")
+    if os.path.exists(cp):
+        comps = [dict(r) for r in csv.DictReader(open(cp))]
+    cu_layers = [L for L in case["grid"]["layers"] if L[0].startswith("cu")]
+    total = s["copper_loss_W"] * 1e3
+    return dict(
+        folder=folder, name=os.path.basename(os.path.normpath(folder)), s=s, case=case, meta=c, rows=rows,
+        total=total, comp_total=s.get("component_loss_W", 0.0) * 1e3, fed=s["input_power_W"] * 1e3,
+        driven=driven, refs=refs, label=label, terms=terms, single=single, i_rms=i_rms, ir_drop=ir_drop,
+        R_eff=(total / i_rms ** 2) if (single and i_rms) else None, layers=layers, prof=prof, comps=comps,
+        temp=float(s.get("copper_temp_c", case.get("copper_temp_c", 20.0))),
+        rho=float(s.get("rho_cu", case.get("rho_cu", RHO20))), cell=case["grid"]["dx_mm"],
+        dz=case["grid"]["dz_mm"], cells=case["grid"]["cells"], stack=case["grid"]["layers"],
+        cu_thick={f"L{i + 1}": L[2] for i, L in enumerate(cu_layers)}, n_cu=len(cu_layers),
+        nets=list(case["net_domains"]), notes=s.get("notes", []),
+        bal_max=max((abs(r["bal"]) for r in rows if not r["dc"]), default=0.0),
+        f0=s.get("f0") or min((r["f"] for r in rows if not r["dc"]), default=0.0))
+
+
+# ------------------------------------------------------------------ figures
+def _style(plt):
+    plt.rcParams.update({"font.size": 9, "text.color": INK, "axes.labelcolor": INK2,
+                         "xtick.color": INK2, "ytick.color": INK2, "axes.edgecolor": "#c2c2c2"})
+
+
+def _clean(ax):
+    ax.grid(True, color=GRID, lw=0.6)
+    ax.set_axisbelow(True)
+    for sp in ("top", "right"):
+        ax.spines[sp].set_visible(False)
+
+
+def excitation_figures(d: dict, out_dir: str) -> dict:
+    """excitation_waveform.png (one period: input and the solved harmonics) and excitation_spectrum.png."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    _style(plt)
+    harm = d["case"]["harmonics"]
+    f0 = d["f0"]
+    if not f0:
+        return {}
+    wav = d["meta"].get("op_waveform") or {}
+    names = [t["label"] for t in d["driven"]]
+    keyname = {t["label"]: (t["label"] if t["label"] in harm[0]["I"] else t["name"]) for t in d["driven"]}
+    T = 1.0 / f0
+    t_us = np.asarray(wav.get("t_us") or np.linspace(0, T * 1e6, 601))
+    tt = t_us * 1e-6
+    info = {}
+    fig, ax = plt.subplots(figsize=(9, 3.4), facecolor=SURFACE)
+    for i, nm in enumerate(names[:len(SERIES)]):
+        col = SERIES[i]
+        rec = np.zeros_like(tt)
+        solved, dc = {}, 0.0
+        for h in harm:
+            z = complex(*h["I"].get(keyname[nm], (0.0, 0.0)))
+            if h.get("dc"):
+                rec += z.real
+                dc = z.real
+            else:
+                k = int(round(h["f"] / f0))
+                rec += (z * np.exp(1j * 2 * math.pi * h["f"] * tt)).real
+                solved[k] = abs(z)
+        inp = (wav.get("terminals") or {}).get(nm)
+        if inp is not None:
+            ax.plot(t_us, inp, lw=2, color=MUTED, label=f"{nm}: input waveform" if len(names) > 1 else
+                    "input waveform (one period, as imported)")
+        ax.plot(t_us, rec, lw=2, color=col, label=f"{nm}: solved harmonics" if len(names) > 1 else
+                "solved harmonics")
+        x = np.asarray(inp[:-1]) if inp is not None else rec[:-1]
+        X = np.fft.rfft(x) / len(x)
+        amp = np.abs(X) * 2
+        info[nm] = dict(solved=solved, dc=dc, amp=amp, rms_in=float(np.sqrt(np.mean(x ** 2))),
+                        peak_in=float(np.abs(x).max()), peak_solved=float(np.abs(rec).max()),
+                        rms_solved=math.sqrt(dc ** 2 + 0.5 * sum(v ** 2 for v in solved.values())),
+                        has_input=inp is not None)
+    ax.axhline(0, color="#c2c2c2", lw=0.8)
+    ax.set_xlim(0, T * 1e6)
+    ax.set_xlabel("time (\u00b5s)")
+    ax.set_ylabel("current into the board (A)")
+    ax.set_title(f"Excitation current, one period at {f0 / 1e3:.4g} kHz", loc="left", fontsize=10, color=INK)
+    _clean(ax)
+    ax.legend(frameon=False, fontsize=8, loc="lower left")
+    fig.tight_layout()
+    fig.savefig(os.path.join(out_dir, "excitation_waveform.png"), dpi=150, facecolor=SURFACE)
+    plt.close(fig)
+
+    kmax = 25
+    ks = np.arange(1, kmax + 1)
+    fig, ax = plt.subplots(figsize=(9, 3.4), facecolor=SURFACE)
+    nn = min(len(names), 4)
+    w = 0.7 / nn
+    for i, nm in enumerate(names[:nn]):
+        e = info[nm]
+        off = (i - (nn - 1) / 2) * w
+        amp = np.array([e["solved"].get(k, e["amp"][k] if k < len(e["amp"]) else 0.0) for k in ks])
+        sol = np.array([k in e["solved"] for k in ks])
+        ax.bar(ks[~sol] + off, amp[~sol], width=w * 0.9, color=MUTED, label="not solved" if i == 0 else None)
+        ax.bar(ks[sol] + off, amp[sol], width=w * 0.9, color=SERIES[i],
+               label=f"{nm}: solved" if nn > 1 else "solved (amplitude used in the field solve)")
+        if nn == 1:
+            for k in ks[sol]:
+                ax.annotate(f"{e['solved'][k]:.3g} A", (k, e["solved"][k]), textcoords="offset points",
+                            xytext=(0, 3), ha="center", fontsize=8, color=INK)
+    top = max((max(e["solved"].values(), default=1.0) for e in info.values()), default=1.0)
+    ax.set_yscale("log")
+    ax.set_ylim(top * 3e-4, top * 2.5)
+    ax.set_xlim(0.3, kmax + 0.7)
+    ax.set_xticks(ks)
+    ax.set_xticklabels([str(k) if k % 2 else "" for k in ks])
+    ax.set_xlabel(f"harmonic number (\u00d7 {f0 / 1e3:.4g} kHz)")
+    ax.set_ylabel("amplitude (A peak)")
+    ax.set_title("Spectrum of the excitation current (log scale)", loc="left", fontsize=10, color=INK)
+    _clean(ax)
+    ax.grid(False, axis="x")
+    ax.legend(frameon=False, fontsize=8, loc="upper right")
+    fig.tight_layout()
+    fig.savefig(os.path.join(out_dir, "excitation_spectrum.png"), dpi=150, facecolor=SURFACE)
+    plt.close(fig)
+    return info
+
+
+# ------------------------------------------------------------------ html
+def _img(path):
+    with open(path, "rb") as fh:
+        return "data:image/png;base64," + base64.b64encode(fh.read()).decode()
+
+
+def _e(t) -> str:
+    return html.escape(str(t))
+
+
+def _ord(k):
+    return f"{k}{'st' if k == 1 else 'nd' if k == 2 else 'rd' if k == 3 else 'th'}"
+
+
+def _hname(r):
+    return "DC" if r["dc"] else f"{_ord(r['k'])}, {r['f'] / 1e3:.4g} kHz"
+
+
+def _fname(r):
+    return "DC" if r["dc"] else f"{r['f'] / 1e3:.4g} kHz"
+
+
+def _lname(n):
+    return "via barrels between layers" if n == "via columns" else n
+
+
+def _pct(a, b):
+    return f"{100 * (a / b - 1):+.1f} %" if b else ""
+
+
+CSS = """
+@page { size: A4; margin: 16mm 15mm 16mm 15mm; }
+body { font-family: 'Segoe UI', Arial, sans-serif; font-size: 9.6pt; color: #191919; line-height: 1.38; }
+h1 { font-size: 18pt; margin: 0 0 2pt 0; font-weight: 600; }
+.sub { color: #555; font-size: 10pt; margin-bottom: 12pt; }
+h2 { font-size: 12.5pt; margin: 16pt 0 5pt 0; padding-bottom: 2pt; border-bottom: 1px solid #c8c8c8; font-weight: 600; }
+h3 { font-size: 10.5pt; margin: 10pt 0 3pt 0; font-weight: 600; }
+p { margin: 4pt 0; }
+ul { margin: 3pt 0 3pt 16pt; padding: 0; } li { margin: 2pt 0; }
+table { border-collapse: collapse; margin: 5pt 0 6pt 0; font-size: 9pt; page-break-inside: avoid; }
+th, td { padding: 2.5pt 8pt; text-align: left; border-bottom: 1px solid #e3e3e3; vertical-align: top; }
+th { border-bottom: 1.5px solid #9a9a9a; font-weight: 600; }
+td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+tr.tot td { border-top: 1.5px solid #9a9a9a; font-weight: 600; }
+.kpis { display: flex; gap: 8pt; margin: 8pt 0 6pt 0; }
+.kpi { flex: 1; border: 1px solid #d6d6d6; border-radius: 4px; padding: 6pt 8pt; }
+.kpi .v { font-size: 16pt; font-weight: 600; }
+.kpi .l { color: #555; font-size: 8.5pt; }
+.box { border-left: 3px solid #257de0; background: #f4f8fd; padding: 5pt 9pt; margin: 6pt 0; }
+.warn { border-left: 3px solid #f2a600; background: #fdf8ec; padding: 5pt 9pt; margin: 6pt 0; }
+figure { margin: 6pt 0 4pt 0; text-align: center; page-break-inside: avoid; }
+figure img { max-width: 100%; }
+figcaption { font-size: 8.6pt; color: #444; text-align: left; margin-top: 3pt; }
+.small { font-size: 8.6pt; color: #444; }
+code { font-family: Consolas, monospace; font-size: 8.6pt; }
+section.big { page-break-before: always; }
+h2, h3 { break-after: avoid; page-break-after: avoid; }
+.keep { break-inside: avoid; page-break-inside: avoid; }
+"""
+
+
+def build_html(d: dict, sections: list, compare: list, title: str, notes: str, build: str) -> str:
+    on = set(sections)
+    op = os.path.join(d["folder"], "op")
+    out = []
+    nets = ", ".join(d["nets"])
+    title = title or f"{nets}: copper loss at the operating point"
+    out.append(f"<h1>{_e(title)}</h1><div class='sub'>PCB Parasitic Extractor, PyPEEC operating-point mode &middot; "
+               f"result folder <code>{_e(d['name'])}</code> &middot; copper at {d['temp']:g} &deg;C &middot; "
+               f"report {time.strftime('%Y-%m-%d %H:%M')}</div>")
+    if notes.strip():
+        out.append("<div class='box'>" + "<br>".join(_e(x) for x in notes.strip().splitlines()) + "</div>")
+    rows = d["rows"]
+    sx = sum(r["cu"] for r in rows) or 1.0
+    lay = d["layers"]
+    order = [n for n in lay if n != "via columns"] + (["via columns"] if "via columns" in lay else [])
+    fig_no = [0]
+
+    def fig(path, caption):
+        if not os.path.exists(path):
+            return ""
+        fig_no[0] += 1
+        return (f"<figure><img src='{_img(path)}'><figcaption><b>Figure {fig_no[0]}.</b> {caption}"
+                f"</figcaption></figure>")
+
+    s = d["s"]
+    # ---- summary
+    if "summary" in on:
+        kp = [(f"{d['total'] / 1e3:.3g} W", f"copper loss, {d['cell']:g} mm grid")]
+        if d["comp_total"] > 1e-6:
+            kp.append((f"{d['comp_total'] / 1e3:.3g} W", "loss in the components"))
+        if lay:
+            top2 = sorted((n for n in lay if n != "via columns"), key=lambda n: -lay[n])[:2]
+            kp.append((f"{100 * sum(lay[n] for n in top2) / d['total']:.0f} %", f"of the loss in {' + '.join(top2)}"))
+        kp.append((f"{d['bal_max']:.2f} %", "worst power balance (fed in vs losses)"))
+        out.append("<h2>Summary</h2><div class='kpis'>" + "".join(
+            f"<div class='kpi'><div class='v'>{v}</div><div class='l'>{_e(l)}</div></div>" for v, l in kp) + "</div><ul>")
+        if d["single"]:
+            out.append(f"<li>Current {d['i_rms']:.4g} A rms into <code>{_e(d['driven'][0]['label'])}</code>, fundamental "
+                       f"{d['f0'] / 1e3:.4g} kHz, {sum(1 for r in rows if not r['dc'])} harmonic(s) solved"
+                       f"{' plus DC' if any(r['dc'] for r in rows) else ''}.</li>")
+        out.append(f"<li>Copper loss <b>{d['total']:.1f} mW</b>"
+                   + (f"; effective resistance {d['R_eff']:.4g} m&Omega;" if d["R_eff"] else "") + ".</li>")
+        if any(not r["dc"] for r in rows):
+            out.append("<li>Share of the loss: " + ", ".join(
+                f"{_hname(r)} {100 * r['cu'] / sx:.0f} %" for r in rows if not r["dc"] and r["cu"] / sx > 0.005) + ".</li>")
+        out.append(f"<li>Highest current density in the board copper {s['J_rms_max_A_per_mm2']:.0f} A/mm&sup2; rms at "
+                   f"({s['J_rms_max_at_mm'][0]:.1f}, {s['J_rms_max_at_mm'][1]:.1f}) mm.</li>")
+        if d["ir_drop"] is not None:
+            out.append(f"<li>Resistive voltage drop {d['ir_drop']:.3g} mV rms.</li>")
+        out.append("</ul>")
+    # ---- setup
+    if "setup" in on:
+        case = d["case"]
+        t_rows = "".join(
+            f"<tr><td><code>{_e(t.get('label', t['name']))}</code></td><td>{'0 V reference' if t.get('reference') else 'driven'}</td>"
+            f"<td>{_e(t['net'])}</td><td>{', '.join(f'({p[0]:.3f}, {p[1]:.3f})' for p in t.get('points', [[t['x'], t['y']]]))}</td>"
+            f"<td>{'pin through the hole (all layers)' if t.get('through') else _e(t.get('layer') or '')}</td></tr>"
+            for t in case["terminals"])
+        out.append("<h2>Setup</h2><table><tr><th>Item</th><th>Value</th></tr>"
+                   f"<tr><td>Nets meshed</td><td>{_e(nets)}</td></tr>"
+                   f"<tr><td>Solver</td><td>PyPEEC magneto-quasi-static PEEC (resistance and partial inductance), one solve "
+                   f"per frequency, losses summed over the harmonics</td></tr>"
+                   f"<tr><td>Grid</td><td>{d['cell']:g} &times; {d['cell']:g} mm in the board plane, {d['dz'] * 1e3:.3g} &micro;m "
+                   f"through the thickness ({d['cells'] / 1e6:.2f} million cells)</td></tr>"
+                   f"<tr><td>Copper</td><td>{d['temp']:g} &deg;C: &rho; = {d['rho'] * 1e8:.4g}&times;10<sup>&minus;8</sup> &Omega;m "
+                   f"({d['rho'] / RHO20:.3f} &times; the 20 &deg;C value)</td></tr>"
+                   f"<tr><td>Frequencies</td><td>{', '.join(_fname(r) for r in rows)}</td></tr>"
+                   "</table>"
+                   "<h3>Terminals</h3><table><tr><th>Name</th><th>Role</th><th>Net</th><th>Points (mm)</th><th>Pad</th></tr>"
+                   f"{t_rows}</table>")
+        st = d["stack"]
+        out.append("<h3>Stackup (as meshed)</h3><table><tr><th></th>"
+                   + "".join(f"<th>{_e(L[0].replace('cu', 'Cu').replace('di', 'D'))}</th>" for L in st) + "</tr><tr><td>&micro;m</td>"
+                   + "".join(f"<td>{L[3] * 1e3:.0f}</td>" for L in st) + "</tr></table>"
+                   "<p class='small'>Cu0 is the top copper (L1). Dielectric layers are meshed in whole cells; the meshed "
+                   "thickness can differ slightly from the value shown.</p>")
+        if case.get("components"):
+            from .components import describe
+            out.append("<h3>Components</h3><table><tr><th>Name</th><th>Model</th><th>Nets</th><th>Side</th></tr>"
+                       + "".join(f"<tr><td>{_e(c['name'])}</td><td>{_e(describe(c['model']))}</td>"
+                                 f"<td>{_e(' / '.join(c.get('nets', [])))}</td><td>{_e(c.get('side', ''))}</td></tr>"
+                                 for c in case["components"]) + "</table>")
+    # ---- excitation
+    if "excitation" in on and d["f0"]:
+        info = excitation_figures(d, build)
+        if info:
+            out.append("<section class='big'></section><h2>Excitation current</h2>")
+            cap = ("One period of the imported current (grey, the first period of the window the app analysed) and the "
+                   "current the field solve uses: the sum of the solved harmonics.")
+            for nm, e in info.items():
+                if e["has_input"]:
+                    cap += (f" {_e(nm)}: input {e['rms_in']:.4g} A rms, {e['peak_in']:.4g} A peak; solved "
+                            f"{e['rms_solved']:.4g} A rms, {e['peak_solved']:.4g} A peak.")
+            out.append(fig(os.path.join(build, "excitation_waveform.png"), cap))
+            out.append(fig(os.path.join(build, "excitation_spectrum.png"),
+                           "Harmonic amplitudes, log scale. Coloured: the harmonics solved, at the amplitudes used. Grey: "
+                           "the FFT of the period shown above (harmonics not solved). DC is not shown."))
+    # ---- harmonics
+    if "harmonics" in on:
+        single = d["single"]
+        hdr = ("<tr><th>Frequency</th>" + (f"<th class='n'>I {_e(d['driven'][0]['label'])} (A pk)</th>" if single else "")
+               + "<th class='n'>Copper (mW)</th><th class='n'>Components (mW)</th><th class='n'>Share</th>"
+               + ("<th class='n'>R (m&Omega;)</th><th class='n'>L (nH)</th>" if single else "")
+               + "<th class='n'>Power balance</th><th>Solver</th></tr>")
+        body = ""
+        for r in rows:
+            ip = r["ipk"].get(d["driven"][0]["label"], r["ipk"].get(d["driven"][0]["name"], 0.0)) if single else 0
+            body += (f"<tr><td>{_hname(r)}</td>" + (f"<td class='n'>{ip:.4g}</td>" if single else "")
+                     + f"<td class='n'>{r['cu']:.4g}</td><td class='n'>{r['comp']:.4g}</td>"
+                     f"<td class='n'>{100 * r['cu'] / sx:.1f} %</td>"
+                     + ((f"<td class='n'>{r['R']:.4g}</td>" if r.get("R") is not None else "<td></td>")
+                        + (f"<td class='n'>{r['L']:.4g}</td>" if r.get("L") is not None else "<td></td>") if single else "")
+                     + f"<td class='n'>{r['bal']:.3f} %</td><td>{'ill-conditioned' if r['cond_warn'] else ('ok' if r['ok'] else 'NOT CONVERGED')}</td></tr>")
+        body += (f"<tr class='tot'><td>Total</td>" + (f"<td class='n'>{d['i_rms']:.4g} rms</td>" if single else "")
+                 + f"<td class='n'>{d['total']:.4g}</td><td class='n'>{d['comp_total']:.4g}</td><td class='n'>100 %</td>"
+                 + (f"<td class='n'>{d['R_eff']:.4g} eff.</td><td></td>" if single else "")
+                 + f"<td class='n'>{100 * (d['fed'] / (d['total'] + d['comp_total']) - 1):.3f} %</td><td></td></tr>")
+        out.append("<h2>Loss per harmonic</h2><table>" + hdr + body + "</table>"
+                   "<p class='small'>Power balance = (power fed in &minus; losses) / losses; it should be about 0 %. "
+                   + ("R = 2P / I<sub>pk</sub><sup>2</sup> (copper + components); L = the partial inductance seen between "
+                      "the terminals, which depends on the return path." if single else "") + "</p>")
+    # ---- layers
+    if "layers" in on and lay:
+        def thick(n):
+            key = n.split()[0]
+            return f"{d['cu_thick'][key] * 1e3:.0f} &micro;m" if key in d["cu_thick"] else ""
+        out.append("<h2>Loss by layer</h2><table><tr><th>Layer</th><th class='n'>Copper</th><th class='n'>Loss (mW)</th>"
+                   "<th class='n'>Share</th></tr>" + "".join(
+                       f"<tr><td>{_lname(n)}</td><td class='n'>{thick(n)}</td><td class='n'>{lay[n]:.1f}</td>"
+                       f"<td class='n'>{100 * lay[n] / d['total']:.1f} %</td></tr>" for n in order)
+                   + f"<tr class='tot'><td>Total</td><td></td><td class='n'>{d['total']:.1f}</td>"
+                   "<td class='n'>100 %</td></tr></table>")
+    if "loss_map" in on:
+        out.append(fig(os.path.join(op, "loss_map_layers.png"),
+                       "Loss per board area on each copper layer (mW/mm&sup2;, summed over the layer thickness), one shared "
+                       "colour scale clipped at the 99.5th percentile; near-white copper carries little loss."))
+    if "profile" in on:
+        extra = (f" Half of the loss lies beyond s = {d['prof']['half_s']:.0f} mm; the peak is {d['prof']['peak']:.3g} mW/mm "
+                 f"at s &asymp; {d['prof']['peak_s']:.0f} mm.") if d["prof"] else ""
+        out.append(fig(os.path.join(op, "loss_profile.png"),
+                       "Loss per mm along the straight line from the driven terminal (s = 0) to the reference terminal, in "
+                       "0.5 mm bins, per layer and in total. For a bent path read s as the distance along the main "
+                       "direction, not as the arc length." + extra))
+    # ---- current density
+    if "current_density" in on:
+        out.append("<h2>Current density</h2><table><tr><th>Where</th><th class='n'>rms</th><th class='n'>peak</th><th>At (mm)</th></tr>"
+                   f"<tr><td>Board copper (not in via barrels or terminal pads)</td><td class='n'>{s['J_rms_max_A_per_mm2']:.0f} A/mm&sup2;</td>"
+                   f"<td class='n'>{(s.get('J_peak_max_A_per_mm2') or float('nan')):.0f} A/mm&sup2;</td>"
+                   f"<td>({s['J_rms_max_at_mm'][0]:.2f}, {s['J_rms_max_at_mm'][1]:.2f})</td></tr>"
+                   + (f"<tr><td>Via barrel plating</td><td class='n'>{s['J_rms_max_barrel_A_per_mm2']:.0f} A/mm&sup2;</td><td></td>"
+                      f"<td>({s['J_rms_max_barrel_at_mm'][0]:.2f}, {s['J_rms_max_barrel_at_mm'][1]:.2f})</td></tr>"
+                      if s.get("J_rms_max_barrel_A_per_mm2") is not None else "")
+                   + "</table><p class='small'>At a sharp inner corner the current density has no converged value: it rises "
+                   "as the grid is refined. Read the maximum as where the hottest spot is.</p>")
+    # ---- voltage
+    if "voltage" in on:
+        out.append("<h2>Voltages</h2><table><tr><th>Terminal</th><th class='n'>V rms (mV)</th><th class='n'>I rms (A)</th>"
+                   "<th class='n'>I peak (A)</th></tr>" + "".join(
+                       f"<tr><td>{_e(d['label'].get(t['name'], t['name']))}</td><td class='n'>{t['V_rms'] * 1e3:.4g}</td>"
+                       f"<td class='n'>{t['I_rms']:.4g}</td><td class='n'>{t['I_peak']:.4g}</td></tr>" for t in s["terminals"])
+                   + "</table><p class='small'>Voltages are relative to the 0 V reference and include the partial "
+                   "inductance of the copper, which depends on the return path"
+                   + (f". The resistive part is {d['ir_drop']:.3g} mV rms" if d["ir_drop"] is not None else "") + ".</p>")
+    # ---- components
+    if "components" in on and d["comps"]:
+        keys = list(d["comps"][0].keys())
+        out.append("<h2>Components</h2><table><tr>" + "".join(f"<th>{_e(k.replace('_', ' '))}</th>" for k in keys) + "</tr>"
+                   + "".join("<tr>" + "".join(f"<td>{_e(r[k])}</td>" for k in keys) + "</tr>" for r in d["comps"])
+                   + "</table>")
+    # ---- comparison
+    if "comparison" in on and compare:
+        runs = [d] + compare
+        def lab(x):
+            return f"{_e(x['name'])}<br><span class='small'>{x['cell']:g} mm, {x['temp']:g} &deg;C</span>"
+        def row(name, f, fmt="{:.1f}", cls=""):
+            vals = []
+            for x in runs:
+                try:
+                    v = f(x)
+                    vals.append("" if v is None else fmt.format(v))
+                except (KeyError, StopIteration, TypeError, IndexError):
+                    vals.append("")
+            return f"<tr{cls}><td>{name}</td>" + "".join(f"<td class='n'>{v}</td>" for v in vals) + "</tr>"
+        names = list(dict.fromkeys(n for x in runs for n in x["layers"]))
+        names = [n for n in names if n != "via columns"] + (["via columns"] if "via columns" in names else [])
+        ks = sorted({r["k"] for x in runs for r in x["rows"] if not r["dc"]})
+        out.append("<section class='big'></section><h2>Comparison</h2><table><tr><th></th>"
+                   + "".join(f"<th class='n'>{lab(x)}</th>" for x in runs) + "</tr>"
+                   + row("Copper loss (mW)", lambda x: x["total"], cls=" class='tot'")
+                   + row("Change vs this run", lambda x: None if x is d else 100 * (x["total"] / d["total"] - 1), "{:+.1f} %")
+                   + "".join(row(f"{_ord(k)} harmonic (mW)", lambda x, k=k: next(r["cu"] for r in x["rows"] if r["k"] == k and not r["dc"]))
+                             for k in ks)
+                   + "".join(row(f"{_lname(n)} (mW)", lambda x, n=n: x["layers"].get(n)) for n in names)
+                   + row("Effective R (m&Omega;)", lambda x: x["R_eff"], "{:.4g}")
+                   + row("Max J board copper (A/mm&sup2; rms)", lambda x: x["s"]["J_rms_max_A_per_mm2"], "{:.0f}")
+                   + row("Resistive drop (mV rms)", lambda x: x["ir_drop"], "{:.3g}")
+                   + row("Copper thickness (&micro;m): " + ", ".join(f"L{i + 1}" for i in range(d["n_cu"])),
+                         lambda x: ", ".join(f"{v * 1e3:.0f}" for v in x["cu_thick"].values()), "{}")
+                   + "</table><p class='small'>The runs are compared as they are: check that the currents, terminals and "
+                   "nets are the same before reading a difference as the effect of one change.</p>")
+    # ---- checks
+    if "checks" in on:
+        bad = [r for r in rows if not r["ok"]]
+        cw = [r for r in rows if r["cond_warn"]]
+        out.append("<h2>Accuracy checks</h2><ul>"
+                   f"<li>Power balance: worst {d['bal_max']:.3f} % over the AC harmonics"
+                   + (" &mdash; fine." if d["bal_max"] < 0.5 else " &mdash; <b>more than 0.5 %: check the terminals.</b>") + "</li>"
+                   + (f"<li><b>Not converged:</b> {', '.join(_hname(r) for r in bad)}.</li>" if bad else "")
+                   + (f"<li>Ill-conditioned matrix (converged; trust it if the balance is about 0 %): "
+                      f"{', '.join(_hname(r) for r in cw)}.</li>" if cw else "")
+                   + "".join(f"<li>{_e(n)}</li>" for n in d["notes"])
+                   + "<li>A finer grid (smaller cell) is the check on the grid: run it and compare (Comparison section).</li></ul>")
+    # ---- limitations
+    if "limitations" in on:
+        out.append("<h2>Limitations</h2><ul>"
+                   f"<li>Only the nets {_e(nets)} are meshed. Eddy currents in other copper and the field of a return "
+                   "conductor that is not meshed are not included.</li>"
+                   f"<li>All copper is at one temperature ({d['temp']:g} &deg;C); the loss is not coupled to a thermal solution.</li>"
+                   "<li>Inductance is partial inductance: voltages depend on the return path.</li>"
+                   "<li>Current crowding at copper edges is resolved only up to the frequency given in the solver notes; "
+                   "above it the loss is underestimated.</li>"
+                   "<li>A driven terminal on several pads imposes its split between the pads; only the 0 V reference "
+                   "solves its split.</li></ul>")
+    # ---- files
+    if "files" in on:
+        files = [("op\\op_report.txt", "the solver report"), ("op\\loss_by_layer.csv", "loss per layer"),
+                 ("op\\loss_map_layers.png / .csv", "loss map per layer"),
+                 ("op\\loss_profile.png / .csv", "loss along the path, with the cumulative loss"),
+                 ("op\\combined.vtu", "ParaView: loss_W_per_mm3, J_rms_A_per_mm2, J_rms_real_A_per_mm2, Vdrop_rms_mV"),
+                 ("op\\components.csv", "component currents and losses")]
+        out.append(f"<div class='keep'><h2>Files</h2><p>Folder <code>{_e(d['folder'])}</code>:</p><table><tr><th>File</th><th>Content</th></tr>"
+                   + "".join(f"<tr><td><code>{_e(f)}</code></td><td>{_e(t)}</td></tr>" for f, t in files
+                             if os.path.exists(os.path.join(d["folder"], f.split(" ")[0])))
+                   + "</table></div>")
+    return ("<!DOCTYPE html><html><head><meta charset='utf-8'><title>" + _e(title) + "</title><style>" + CSS
+            + "</style></head><body>" + "\n".join(out) + "</body></html>")
+
+
+def find_browser() -> str | None:
+    for p in BROWSERS:
+        if os.path.exists(p):
+            return p
+    for n in ("msedge", "chrome", "google-chrome", "chromium"):
+        p = shutil.which(n)
+        if p:
+            return p
+    return None
+
+
+def make_report(folder: str, sections=None, compare_folders=(), title: str = "", notes: str = "",
+                out_pdf: str = None) -> str:
+    """Write the report; returns the PDF path (or the HTML path when no browser can print it)."""
+    folder = os.path.abspath(folder)
+    d = load_result(folder)
+    comp = [load_result(os.path.abspath(f)) for f in compare_folders if os.path.abspath(f) != folder]
+    sections = list(sections) if sections else [k for k, _ in SECTIONS]
+    build = os.path.join(folder, "report_build")
+    os.makedirs(build, exist_ok=True)
+    page = build_html(d, sections, comp, title, notes, build)
+    hp = os.path.join(build, "report.html")
+    with open(hp, "w", encoding="utf-8") as fh:
+        fh.write(page)
+    out_pdf = os.path.abspath(out_pdf or os.path.join(folder, "report.pdf"))
+    br = find_browser()
+    if not br:
+        return hp
+    if os.path.exists(out_pdf):
+        os.remove(out_pdf)
+    subprocess.run([br, "--headless", "--disable-gpu", "--no-pdf-header-footer", "--print-to-pdf-no-header",
+                    f"--print-to-pdf={out_pdf}", "file:///" + hp.replace("\\", "/")],
+                   capture_output=True, text=True, timeout=300)
+    if not os.path.exists(out_pdf):
+        raise ReportError(f"the browser did not write the PDF; the HTML is {hp}")
+    return out_pdf
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="PDF report of an operating-point result folder")
+    ap.add_argument("folder")
+    ap.add_argument("--sections", default="", help="comma-separated: " + ",".join(k for k, _ in SECTIONS))
+    ap.add_argument("--compare", nargs="*", default=[])
+    ap.add_argument("--title", default="")
+    ap.add_argument("--notes", default="")
+    ap.add_argument("--out", default=None)
+    a = ap.parse_args(argv)
+    secs = [x.strip() for x in a.sections.split(",") if x.strip()] or None
+    try:
+        p = make_report(a.folder, secs, a.compare, a.title, a.notes, a.out)
+    except ReportError as exc:
+        print(f"REPORT ERROR: {exc}", flush=True)
+        return 2
+    print(f"REPORT: {p}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

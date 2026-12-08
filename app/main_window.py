@@ -182,6 +182,8 @@ class MainWindow(QMainWindow):
         act_op.triggered.connect(self._run_operating_point)
         act_anim = extract_menu.addAction("Remake Operating-Point Animation (other number of frames)...")
         act_anim.triggered.connect(self._remake_op_animation)
+        act_report = extract_menu.addAction("Operating-Point Report (PDF)...")
+        act_report.triggered.connect(self._make_op_report)
         fh_menu = extract_menu.addMenu("FastHenry (manual cross-check)")
         act_fasthenry = fh_menu.addAction("Generate FastHenry Deck (R, L)...")
         act_fasthenry.triggered.connect(self._generate_fasthenry_deck)
@@ -1191,6 +1193,36 @@ class MainWindow(QMainWindow):
         msg = f"{n} frames written to {os.path.join(folder, 'op')}.\n\nOpen the animation in ParaView?"
         if QMessageBox.question(self, "Animation ready", msg) == QMessageBox.Yes:
             self._open_paraview(os.path.join(folder, "op"), "open_animation.py")
+
+    def _make_op_report(self):
+        """PDF report of an operating-point result folder: sections chosen in the dialog, written by
+        python -m app.op_report_pdf (in a separate process, so the window stays responsive)."""
+        from PySide6.QtWidgets import QApplication, QProgressDialog
+        from .report_dialog import ReportDialog
+        dlg = ReportDialog(getattr(self, "_last_op_dir", "") or "", self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.MergedChannels)
+        proc.setWorkingDirectory(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        wait = QProgressDialog("Writing the report ...", None, 0, 0, self)
+        wait.setWindowTitle("Report")
+        wait.setMinimumDuration(0)
+        wait.show()
+        proc.start(sys.executable, ["-m", "app.op_report_pdf"] + dlg.args())
+        while not proc.waitForFinished(100):
+            QApplication.processEvents()
+        wait.close()
+        log = bytes(proc.readAll()).decode("utf-8", "replace")
+        path = next((ln.split("REPORT:", 1)[1].strip() for ln in log.splitlines() if ln.startswith("REPORT:")), None)
+        if proc.exitCode() != 0 or not path:
+            QMessageBox.critical(self, "Report failed", log[-2000:] or "no output")
+            return
+        self._last_op_dir = dlg.folder.text().strip()
+        note = "" if path.lower().endswith(".pdf") else ("\n\nNo Edge or Chrome found to print it: this is the HTML; "
+                                                         "open it in a browser and print to PDF.")
+        if QMessageBox.question(self, "Report written", f"{path}{note}\n\nOpen it?") == QMessageBox.Yes:
+            os.startfile(path)
 
     def _on_layer_item_changed(self, item: QListWidgetItem):
         self.canvas.set_layer_visible(item.text(), item.checkState() == Qt.Checked)

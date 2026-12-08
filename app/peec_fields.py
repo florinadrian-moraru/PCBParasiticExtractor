@@ -129,7 +129,8 @@ def base_grid(case: PeecCase, domain_def: dict, solution: dict, out_dir: str) ->
     net_id = np.zeros(len(idx_vc), dtype=np.int32)
     part = np.zeros(len(idx_vc), dtype=np.int32)
     spot = np.zeros(len(idx_vc), dtype=bool)          # the source voxels themselves (current injected there)
-    rho = np.full(len(idx_vc), RHO_CU)
+    rho_cu = float(getattr(case, "rho_cu", RHO_CU))   # copper at the case's temperature
+    rho = np.full(len(idx_vc), rho_cu)
     via_factor = case.grid.get("via_rho_factor", {})
     term_names = {t["name"] for t in case.terminals}
     for k, (net, doms) in enumerate(case.net_domains.items(), 1):
@@ -142,10 +143,10 @@ def base_grid(case: PeecCase, domain_def: dict, solution: dict, out_dir: str) ->
                 if dom in term_names:
                     spot[sel] = True
                 if getattr(case, "mode", "ports") == "op":
-                    rho[sel] = RHO_CU * TERMINAL_RHO_FACTOR
+                    rho[sel] = rho_cu * TERMINAL_RHO_FACTOR
             elif dom in via_factor:
                 part[sel] = 1
-                rho[sel] = RHO_CU * via_factor[dom]
+                rho[sel] = rho_cu * via_factor[dom]
     comp_rows = {}
     for comp in getattr(case, "components", []) or []:
         rows = np.array([pos_in_vc[int(v)] for v in np.asarray(domain_def.get(comp["dom"], []), dtype=np.int64)

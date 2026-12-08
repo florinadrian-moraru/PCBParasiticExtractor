@@ -75,6 +75,10 @@ class PeecSettingsDialog(QDialog):
         form.addRow("Cell in the board plane (mm)", self._with_hint(self.cell, f"suggested: {s.cell_mm:g}"))
         form.addRow("Voxels through the copper", self._with_hint(self.nz, f"suggested: {s.nz_copper}"))
         form.addRow("Via barrel plating (um)", self.plating)
+        self.temp = self._dspin(-55, 250, 0, 5, s.copper_temp_c,
+                                "Copper temperature. Sets the resistivity of the copper and vias: +0.393 % per K "
+                                "from 20 degC (100 degC = 1.31 x).")
+        form.addRow("Copper temperature (°C)", self.temp)
         self.jobs = QSpinBox()
         self.jobs.setRange(0, 128)
         self.jobs.setSpecialValueText("automatic")
@@ -156,7 +160,7 @@ class PeecSettingsDialog(QDialog):
     def settings(self) -> PeecSettings:
         return PeecSettings(fmin=self.fmin.value() * _MHZ, fmax=self.fmax.value() * _MHZ, ndec=self.ndec.value(),
                             cell_mm=self.cell.value(), nz_copper=self.nz.value(),
-                            via_plating_um=self.plating.value())
+                            via_plating_um=self.plating.value(), copper_temp_c=self.temp.value())
 
     def export_fields(self) -> bool:
         return self.fields.isChecked()

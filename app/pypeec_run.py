@@ -60,6 +60,13 @@ def main() -> int:
                                       f"fewer nz_copper, or fewer ports.")
                 save()
                 print(f"PEEC-RUN : memory limit {a.max_gb:g} GB passed, stopping", flush=True)
+                # the parallel sweeps run in worker processes: end them too, or they keep their memory after
+                # this process has gone (os._exit skips every cleanup)
+                try:
+                    for c in me.children(recursive=True):
+                        c.kill()
+                except Exception:                                         # noqa: BLE001
+                    pass
                 os._exit(3)
             time.sleep(0.5)
 

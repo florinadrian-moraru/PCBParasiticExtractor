@@ -357,6 +357,7 @@ not depend on which terminal is the reference (checked to 4e-5 on a three-port p
 | Cell in the board plane (mm) | suggested | voxel size in x and y | **5 voxels across the narrowest trace** that carries current: with 2–3 voxels a 0.25 mm trace came out 27 % too resistive, with 5 voxels within 0.5 %. Never larger than the smallest clearance between two nets of the model (the program stops with an error if two nets touch on the grid) |
 | Voxels through the copper | 1 | voxels across the copper thickness; dielectric layers become a whole number of the same size | **1 for inductance and for resistance up to ~1 MHz.** More resolves the skin effect through the thickness: on the test board the drive-loop resistance at 100 MHz went from 83 mΩ (1 voxel) to 153 mΩ (3 voxels) and 179 mΩ (5 voxels, 0.1 mm cell); FastHenry 215 mΩ. Each step multiplies the grid height, the run time and the memory (0.05 mm with 3 voxels: 2.2 million cells, 13 GB) |
 | Via barrel plating (µm) | 25 | copper on the hole wall (not in the fab files) | ask the fab house |
+| Copper temperature (°C) | 20 | resistivity of copper and vias, +0.393 %/K from 20 °C | the operating temperature for losses; 20 °C for comparison with a room-temperature measurement |
 | Stop above this memory (GB) | 12 | the run is stopped if it needs more | about half your RAM |
 | Sweeps solved in parallel | automatic | how many (frequency × terminal) solves run at once; automatic = half the cores, fewer if memory would pass the limit | leave automatic. One solve uses about one core, so this is the speed-up (12 parallel: 5.6× faster) |
 
@@ -461,6 +462,14 @@ for the name, the side (top / bottom) and the impedance:
 - **Series C - ESR - ESL** (C = 0 gives a resistor or an R-L), or
 - **SPICE model**: an R/L/C-only subcircuit, such as the Murata, TDK or KEMET capacitor models
   (`.lib`). The dialog shows |Z| at 100 kHz, 1 MHz and 10 MHz as a check.
+- **Short circuit**: an ideal link between the two pads (1 µΩ, no inductance: the block's own
+  inductance is always subtracted). Use it to **close a current loop where a part is not modelled**, e.g.
+  across the two pins of a transformer winding: the current then returns through the board (the return
+  net), and the loss and the inductance include the return path. Put the driven terminal at the start
+  of the forward net and the 0 V reference at the end of the return net; both nets are then meshed.
+  The link's own loss (1 µΩ × I²) is listed with the components, not with the copper. Its
+  current flows in a block just above (or below) the board between the two pads, so its magnetic field
+  is in the model like a short strap's.
 
 The dialog remembers the last model, so a row of identical capacitors is two clicks and Enter each.
 Placed parts appear on the board in orange (dashed = bottom side) and in the *Operating point* tab
@@ -530,7 +539,18 @@ Two setups for a capacitor bank:
 | Cover this share / at most N harmonics | harmonics are added strongest first, weighted by √f above the skin-effect onset (as their copper loss), until this share is covered. A triangular inductor ripple needs 2–3; a pulsed current needs more |
 | Cell, voxels through the copper | as in §6.5 (the suggestion considers the component pads too) |
 | Subtract the blocks' own inductance | on by default: the part's ESL already contains its own current path (see below) |
+| Copper temperature (°C) | sets the resistivity of the copper, the vias and the terminal leads: +0.393 % per K from 20 °C (100 °C = 1.314 ×). The report states it. The temperature is the same everywhere; the loss rises less than the resistivity where the current distribution is set by resistance (it spreads out more): on XR800 TC_to_TR, 20 → 100 °C gave +21.8 % loss for +31.4 % resistivity. Also in the R, L extraction settings (§6.5) |
 | Animation frames | time steps of one period written for ParaView (0 = none). Each frame is one map of the board on disk (C-par: ~15 MB). Change it later without solving: *Extract > Remake Operating-Point Animation…* (or `python -m app.pypeec_run <folder> --post-only --frames N`) |
+
+**Report (PDF).** *Extract > Operating-Point Report (PDF)…* writes a report of a finished result folder:
+tick the sections to include (summary, setup with terminals and stackup, excitation waveform and
+spectrum, loss per harmonic, loss by layer, loss map, loss along the path, current density, voltages,
+components, comparison, accuracy checks, limitations, files), add a title and notes, and optionally
+other result folders to compare with (a table of total, per harmonic and per layer loss, effective R,
+highest J and resistive drop, one column per run: e.g. two copper temperatures or two grids). Every
+number is read from the result files. Edge or Chrome prints the HTML to PDF (headless); without either
+the HTML is kept. The same from the command line:
+`python -m app.op_report_pdf <folder> [--sections summary,layers,...] [--compare <folder> ...] [--out report.pdf]`.
 
 The review lists the solved harmonics, rms of every terminal current (total and solved), the DC
 balance, the grid and the cost. **One solve per harmonic, all currents at once.** On C-par (1.97 million

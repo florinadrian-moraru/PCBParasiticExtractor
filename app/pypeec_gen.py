@@ -57,7 +57,13 @@ from .fasthenry_gen import (
 from .model import BoardModel
 
 MM = 1e-3
-RHO_CU = 1.0 / (COPPER_SIGMA_S_PER_MM * 1000.0)          # ohm*m
+RHO_CU = 1.0 / (COPPER_SIGMA_S_PER_MM * 1000.0)          # ohm*m, at 20 degC
+CU_ALPHA_PER_K = 0.00393                                 # copper resistivity temperature coefficient at 20 degC
+
+
+def rho_copper(temp_c: float = 20.0) -> float:
+    """Copper resistivity (ohm*m) at temp_c, linear in temperature from 20 degC."""
+    return RHO_CU * (1.0 + CU_ALPHA_PER_K * (float(temp_c) - 20.0))
 Z_SOURCE = 1e-6                 # internal impedance of the terminal voltage sources, ohm (pad = equipotential)
 # Terminal voxels conduct 100x better than copper: the terminal is the soldered lead / pin over the pad, one
 # potential. PyPEEC attaches a lumped source to EVERY voxel of its terminal (a current source as I/n per voxel,
@@ -84,6 +90,7 @@ class PeecSettings:
     via_plating_um: float = VIA_PLATING_DEFAULT_UM
     n_jobs: int = 0                 # parallel sweeps (0 = one after another; each one is multi-threaded)
     subtract_block_inductance: bool = True   # components: remove the voxel block's own partial inductance
+    copper_temp_c: float = 20.0     # copper temperature: sets the resistivity of copper, vias and terminal leads
     note: str = ""                  # set by suggest_settings when the suggestion had to trade accuracy for size
 
     def frequencies(self) -> list[float]:
@@ -112,6 +119,8 @@ class PeecCase:
     mode: str = "ports"              # "ports" (impedance extraction) | "op" (operating point)
     components: list = field(default_factory=list)   # [{name, dom, axis, model, nets, side, ...}]
     harmonics: list = field(default_factory=list)    # op: [{"f": Hz, "I": {terminal name: [re, im]}}] (peak)
+    copper_temp_c: float = 20.0
+    rho_cu: float = RHO_CU           # copper resistivity used for this case (ohm*m), at copper_temp_c
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -166,10 +175,10 @@ def _feature_geom(f):
     return None if got is None else got[0]
 
 
-def skin_resolved_up_to_hz(voxel_mm: float) -> float:
+def skin_resolved_up_to_hz(voxel_mm: float, rho: float = RHO_CU) -> float:
     """Frequency at which the skin depth equals SKIN_TARGET_FRAC voxels."""
     d = voxel_mm / SKIN_TARGET_FRAC * MM
-    return RHO_CU / (math.pi * 4e-7 * math.pi * d * d)
+    return rho / (math.pi * 4e-7 * math.pi * d * d)
 
 
 def _pad_shape(model: BoardModel, x: float, y: float, layer_key: str):
@@ -491,7 +500,8 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
         geometry_shape[dom] = _shape_entries(Polygon([(box[0], box[1]), (box[2], box[1]), (box[2], box[3]),
                                                       (box[0], box[3])]), [tag2])
         components.append(dict(name=c.name, dom=dom, axis=axis, model=dict(c.model), side=c.side, nets=[na, nb],
-                                pads=[list(p) for p in c.pads], subtract_l=bool(s.subtract_block_inductance)))
+                                pads=[list(p) for p in c.pads],
+                                subtract_l=bool(s.subtract_block_inductance) or c.model.get("type") == "short"))
 
     term_names = [t["name"] for t in terminals]
     net_names = [f"net{i}" for i in range(len(nets))]
@@ -542,14 +552,15 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
     source_def = {t["name"]: {"domain_list": [t["name"]],
                               "source_type": "voltage" if (mode == "ports" or t["reference"]) else "current",
                               "var_type": "lumped"} for t in terminals}
-    material_val = {"copper": {"rho_re": RHO_CU, "rho_im": 0.0},
-                    "terminal": {"rho_re": RHO_CU * (TERMINAL_RHO_FACTOR if mode == "op" else 1.0), "rho_im": 0.0}}
+    rho_cu = rho_copper(s.copper_temp_c)
+    material_val = {"copper": {"rho_re": rho_cu, "rho_im": 0.0},
+                    "terminal": {"rho_re": rho_cu * (TERMINAL_RHO_FACTOR if mode == "op" else 1.0), "rho_im": 0.0}}
     if lead_names:
-        material_val["lead"] = {"rho_re": RHO_CU * TERMINAL_RHO_FACTOR, "rho_im": 0.0}
+        material_val["lead"] = {"rho_re": rho_cu * TERMINAL_RHO_FACTOR, "rho_im": 0.0}
     for dom in via_domains:                               # final value set after meshing (needs voxel counts)
-        material_val[f"mat_{dom}"] = {"rho_re": RHO_CU, "rho_im": 0.0}
+        material_val[f"mat_{dom}"] = {"rho_re": rho_cu, "rho_im": 0.0}
     for c in components:                                  # final value set after meshing (needs voxel counts)
-        material_val[f"mat_{c['dom']}"] = {"rho_re": [RHO_CU] * 3, "rho_im": [0.0] * 3}
+        material_val[f"mat_{c['dom']}"] = {"rho_re": [rho_cu] * 3, "rho_im": [0.0] * 3}
     freqs = s.frequencies() if mode == "ports" else [float(h["f"]) for h in op["harmonics"]]
     sweeps = {}
     if mode == "op":
@@ -591,21 +602,25 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
     cells = nx * ny * nz
     grid = dict(dx_mm=s.cell_mm, dy_mm=s.cell_mm, dz_mm=dz, nx=nx, ny=ny, nz=nz, cells=cells,
                 layers=[list(e) for e in stack], n_sweeps=len(sweeps))
-    f_z, f_xy = skin_resolved_up_to_hz(dz), skin_resolved_up_to_hz(s.cell_mm)
+    f_z, f_xy = skin_resolved_up_to_hz(dz, rho_cu), skin_resolved_up_to_hz(s.cell_mm, rho_cu)
     if f_z < max(freqs):
         notes.append(f"Copper thickness: {max(1, s.nz_copper)} voxel(s) of {dz * 1000:.3g} um resolve the skin depth "
-                     f"up to ~{f_z / 1e6:.3g} MHz (skin depth at fmax = {skin_depth_mm(max(freqs)) * 1000:.1f} um). "
+                     f"up to ~{f_z / 1e6:.3g} MHz (skin depth at fmax = {skin_depth_mm(max(freqs)) * math.sqrt(rho_cu / RHO_CU) * 1000:.1f} um). "
                      f"Above that the resistance is underestimated; raise nz_copper to push it up.")
     notes.append(f"In the board plane a {s.cell_mm:g} mm cell resolves current crowding at conductor edges up to "
                  f"~{f_xy / 1e6:.3g} MHz only; at higher frequency the edge share of the resistance rise is missed "
                  f"(inductance is far less affected).")
+    if abs(s.copper_temp_c - 20.0) > 1e-9:
+        notes.append(f"Copper at {s.copper_temp_c:g} degC: resistivity {rho_cu:.4g} ohm*m "
+                     f"({rho_cu / RHO_CU:.3f} x the 20 degC value), in the copper, vias and terminal leads.")
     if cells > VOXEL_BUDGET:
         notes.append(f"{nx} x {ny} x {nz} = {cells / 1e6:.1f} million grid cells: expect a long run and several GB of "
                      f"memory. A larger cell, fewer nz_copper or fewer nets (ports) reduce it.")
     return PeecCase(geometry=geometry, problem=problem, freqs=freqs, port_names=[p.name for p in edge_ports],
                     ports=ports, terminals=terminals, excitations=excitations, net_domains=net_domains,
                     via_domains=via_domains, via_barrel_area_m2=via_area, via_count=via_count, grid=grid, notes=notes,
-                    mode=mode, components=components, harmonics=list(op["harmonics"]) if op else [])
+                    mode=mode, components=components, harmonics=list(op["harmonics"]) if op else [],
+                    copper_temp_c=float(s.copper_temp_c), rho_cu=rho_cu)
 
 
 def json_copy(d):
@@ -824,7 +839,8 @@ def mesh_case(case: PeecCase):
         a_col = float(np.median(per_level[per_level > 0])) * dx * dy      # column area per z-level, all vias
         factor = a_col / case.via_barrel_area_m2[vd]
         for sw in case.problem["sweep_solver"].values():
-            sw["param"]["material_val"][f"mat_{vd}"] = {"rho_re": RHO_CU * factor, "rho_im": 0.0}
+            sw["param"]["material_val"][f"mat_{vd}"] = {"rho_re": getattr(case, "rho_cu", RHO_CU) * factor,
+                                                         "rho_im": 0.0}
         case.grid.setdefault("via_rho_factor", {})[vd] = factor
     # component blocks: geometry factor A / l along the axis, the block's own inductance, rho(f) per sweep
     from .components import block_inductance, block_rho, impedance

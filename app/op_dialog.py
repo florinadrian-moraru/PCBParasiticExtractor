@@ -63,12 +63,17 @@ class ComponentDialog(QDialog):
         row.addWidget(self.path, 1)
         row.addWidget(browse)
         bl.addLayout(row)
+        self.rb_short = QRadioButton("Short circuit: an ideal link between the two pads (no resistance, no inductance)")
+        self.rb_short.setToolTip("Closes the current loop where a part is not modelled, e.g. across the two pins of a "
+                                 "transformer winding, so the current has its return path through the board. Its "
+                                 "loss (1 uOhm) is reported with the components, not with the copper.")
+        bl.addWidget(self.rb_short)
         self.check = QLabel("")
         self.check.setWordWrap(True)
         bl.addWidget(self.check)
         lay.addWidget(box)
-        (self.rb_spice if m.get("type") == "spice" else self.rb_rlc).setChecked(True)
-        for w in (self.rb_rlc, self.rb_spice):
+        {"spice": self.rb_spice, "short": self.rb_short}.get(m.get("type"), self.rb_rlc).setChecked(True)
+        for w in (self.rb_rlc, self.rb_spice, self.rb_short):
             w.toggled.connect(self._update)
         self.path.textChanged.connect(self._update)
         for w in (self.c_nf, self.r_mohm, self.l_nh):
@@ -94,6 +99,8 @@ class ComponentDialog(QDialog):
             self.path.setText(p)
 
     def model(self) -> dict:
+        if self.rb_short.isChecked():
+            return {"type": "short"}
         if self.rb_spice.isChecked():
             return {"type": "spice", "path": self.path.text().strip()}
         return {"type": "rlc", "C": self.c_nf.value() * 1e-9, "R": self.r_mohm.value() * 1e-3,
@@ -444,6 +451,14 @@ class OperatingPointDialog(QDialog):
         self.nz = QSpinBox()
         self.nz.setRange(1, 12)
         gl.addRow("Voxels through the copper", self.nz)
+        self.temp = QDoubleSpinBox()
+        self.temp.setRange(-55, 250)
+        self.temp.setDecimals(0)
+        self.temp.setSingleStep(5)
+        self.temp.setValue(20)
+        self.temp.setToolTip("Copper temperature. Sets the resistivity of the copper, vias and terminal leads: "
+                             "+0.393 % per K from 20 degC (100 degC = 1.31 x).")
+        gl.addRow("Copper temperature (°C)", self.temp)
         self.sub_l = QCheckBox("Subtract the component blocks' own inductance (the part's ESL already has it)")
         self.sub_l.setChecked(True)
         gl.addRow("", self.sub_l)
@@ -681,7 +696,7 @@ class OperatingPointDialog(QDialog):
     # ---- review
     def settings(self) -> PeecSettings:
         return PeecSettings(cell_mm=self.cell.value(), nz_copper=self.nz.value(),
-                            subtract_block_inductance=self.sub_l.isChecked())
+                            subtract_block_inductance=self.sub_l.isChecked(), copper_temp_c=self.temp.value())
 
     def case(self):
         return self._case
