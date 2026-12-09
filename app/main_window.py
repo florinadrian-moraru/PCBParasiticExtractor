@@ -1373,11 +1373,11 @@ class MainWindow(QMainWindow):
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.MergedChannels)
         proc.setWorkingDirectory(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        wait = QProgressDialog(f"Writing {n} frames ...", None, 0, 0, self)
-        wait.setWindowTitle("Remaking the animation")
-        wait.setMinimumDuration(0)
+        from .busy import BusyDialog
+        wait = BusyDialog(f"Writing {n} frames ...", None, self, "Remaking the animation")
         wait.show()
         proc.start(sys.executable, ["-m", "app.pypeec_run", folder, "--post-only", "--frames", str(n)])
+        wait.attach(proc.processId())
         while not proc.waitForFinished(100):
             QApplication.processEvents()
         wait.close()
@@ -1401,11 +1401,11 @@ class MainWindow(QMainWindow):
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.MergedChannels)
         proc.setWorkingDirectory(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        wait = QProgressDialog("Writing the report ...", None, 0, 0, self)
-        wait.setWindowTitle("Report")
-        wait.setMinimumDuration(0)
+        from .busy import BusyDialog
+        wait = BusyDialog("Writing the report ...", None, self, "Report")
         wait.show()
         proc.start(sys.executable, ["-m", "app.op_report_pdf"] + dlg.args())
+        wait.attach(proc.processId())
         while not proc.waitForFinished(100):
             QApplication.processEvents()
         wait.close()
@@ -1455,17 +1455,17 @@ class MainWindow(QMainWindow):
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.MergedChannels)
         proc.setWorkingDirectory(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        wait = QProgressDialog("Building the thermal model ...", "Stop", 0, 0, self)
-        wait.setWindowTitle("Board temperature")
-        wait.setMinimumDuration(0)
-        wait.setMinimumWidth(520)
+        from .busy import BusyDialog
+        wait = BusyDialog("Building the thermal model ...", "Stop", self, "Board temperature")
         wait.show()
         log = []
         proc.start(sys.executable, ["-W", "ignore", "-m", "app.thermal", cfg_path])
+        wait.attach(proc.processId())
         while not proc.waitForFinished(200):
             QApplication.processEvents()
             chunk = bytes(proc.readAll()).decode("utf-8", "replace")
             if chunk:
+                wait.output_seen()
                 log.append(chunk)
                 last = "".join(log).strip().splitlines()[-1:]
                 if last:

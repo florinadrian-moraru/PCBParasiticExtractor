@@ -273,7 +273,14 @@ class PeecRunDialog(QDialog):
         root = QVBoxLayout(self)
         self.status = QLabel("Starting ...")
         root.addWidget(self.status)
+        from .busy import ActivityStrip
+        self.activity = ActivityStrip(self, "Running")
+        self.activity.setToolTip("The gear turns while the solver runs. CPU and memory are those of the solver "
+                                 "process and its parallel workers, read every second: CPU above zero means it is "
+                                 "working, even when the log is quiet (one frequency can take minutes).")
+        root.addWidget(self.activity)
         self.bar = QProgressBar()
+        self.bar.setFormat(f"%v of {self._n_sweeps} frequencies solved")
         self.bar.setRange(0, self._n_sweeps)
         root.addWidget(self.bar)
         self.log = QPlainTextEdit()
@@ -290,6 +297,7 @@ class PeecRunDialog(QDialog):
         self.proc.readyReadStandardOutput.connect(self._read)
         self.proc.finished.connect(self._finished)
         self.proc.errorOccurred.connect(lambda _e: self._finished(-1, None))
+        self.proc.started.connect(lambda: self.activity.attach(self.proc.processId()))
         self.proc.start(sys.executable, ["-m", "app.pypeec_run", case_dir, "--max-gb", f"{max_gb:g}"])
 
     def _read(self):
@@ -299,11 +307,16 @@ class PeecRunDialog(QDialog):
             line = line.rstrip()
             if not line or ": debug " in line:
                 continue
+            self.activity.output_seen()
             self.log.appendPlainText(line)
             if "sweep /" in line and ": exit" in line:
                 self._done += 1
                 self.bar.setValue(min(self._done, self._n_sweeps))
-                self.status.setText(f"Solved {self._done} of {self._n_sweeps} sweeps")
+                self.status.setText(f"Solved {self._done} of {self._n_sweeps} frequencies"
+                                    + (" - the others are still solving" if self._done < self._n_sweeps else ""))
+            elif "sweep /" in line and ": enter" in line and self._done == 0:
+                self.status.setText(f"Solving {self._n_sweeps} frequencies (in parallel where memory allows): "
+                                    f"each can take minutes, with no output while it iterates")
             elif "PEEC-RUN" in line:
                 self.status.setText(line.split("PEEC-RUN :", 1)[-1].strip())
 
@@ -316,6 +329,7 @@ class PeecRunDialog(QDialog):
 
     def _finished(self, _code, _status):
         self._read()
+        self.activity.stop("Ran")
         path = os.path.join(self.case_dir, "result.json")
         try:
             with open(path) as fh:
