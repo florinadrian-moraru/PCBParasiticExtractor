@@ -187,6 +187,7 @@ class BusyDialog(QDialog):
         self.setWindowModality(Qt.WindowModal)
         self.setMinimumWidth(560)
         self._canceled = False
+        self._finished = False
         lay = QVBoxLayout(self)
         self.text = QLabel(text)
         self.text.setWordWrap(True)
@@ -202,8 +203,14 @@ class BusyDialog(QDialog):
     def _cancel(self):
         self._canceled = True
 
-    def reject(self):                                  # Esc / the window's X: same as the button
-        self._canceled = True
+    def reject(self):
+        # Esc / the window's X while the job runs: the same as the Stop button (the caller stops the job and
+        # closes this window). Once close() was called, really close: QDialog routes close() through reject(),
+        # and a reject() that only set the flag kept the finished window on screen, blocking the main window.
+        if self._finished:
+            super().reject()
+        else:
+            self._canceled = True
 
     def wasCanceled(self) -> bool:
         return self._canceled
@@ -218,6 +225,7 @@ class BusyDialog(QDialog):
         self.strip.output_seen()
 
     def close(self):
+        self._finished = True
         self.strip.stop()
-        super().close()
-        return True
+        super().reject()                               # hide + end the modal state
+        return super().close()

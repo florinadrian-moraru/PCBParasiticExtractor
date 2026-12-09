@@ -1474,6 +1474,7 @@ class MainWindow(QMainWindow):
             if wait.wasCanceled():
                 proc.kill()
                 proc.waitForFinished(3000)
+                wait.close()
                 self.statusBar().showMessage("Thermal run stopped")
                 return
         log.append(bytes(proc.readAll()).decode("utf-8", "replace"))
@@ -1536,6 +1537,12 @@ class MainWindow(QMainWindow):
                 if os.path.isfile(os.path.join(out_dir, f)):
                     os.startfile(os.path.join(out_dir, f))
         elif box.clickedButton() is pv_btn:
+            if os.path.isfile(os.path.join(out_dir, "thermal_grid.vtr")):
+                try:                                         # cases made before: bring the view up to date
+                    from .thermal import refresh_paraview_script
+                    refresh_paraview_script(out_dir)
+                except Exception as exc:                     # noqa: BLE001 -- the old script still works
+                    self.statusBar().showMessage(f"ParaView script not refreshed ({exc}); using the old one")
             if os.path.isfile(os.path.join(out_dir, "open_in_paraview.py")):
                 self._open_paraview(out_dir)                 # prepared view (board, layers, isotherms)
             else:                                            # results made before the script existed
