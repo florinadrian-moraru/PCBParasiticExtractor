@@ -208,6 +208,10 @@ ladder `R0 + L∞ + Σ(Rk‖Lk)` — passive and valid in any SPICE. It reports 
 * **Nets** — click a net to highlight it.
 * **Assign net to selection** — give the selected pour (or any feature) a net (§6.2).
 * **Ports tab** — every port with its net, kind and coordinates; *Remove selected port*.
+* **Status bar, bottom right** — the cursor position in board coordinates (mm, as in the Gerber files) and
+  what is under the cursor (pad / track with its width / zone / via with its drill, the layer, the net). The
+  number of decimals follows the zoom (one screen pixel). While placing a component or an edge port, after
+  the first click it also shows the distance from the first point (dX, dY, d).
 
 Menus: **File** (import, layer mapping, netlist, annotations), **Edit** (stackup), **Extract**
 (FastHenry, Elmer), **SPICE**.

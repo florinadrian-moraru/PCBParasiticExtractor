@@ -125,6 +125,15 @@ class MainWindow(QMainWindow):
         self.canvas.edgePortRequested.connect(self._on_edge_port_requested)
         self.canvas.componentRequested.connect(self._on_component_requested)
         self.canvas.driveRequested.connect(self._on_drive_requested)
+        # cursor position on the board (bottom right of the window), with what is under the cursor
+        from PySide6.QtGui import QFontDatabase
+        self._coord_label = QLabel("")
+        self._coord_label.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+        self._coord_label.setToolTip("Cursor position in board coordinates (mm, as in the Gerber files), and what is "
+                                     "under the cursor. While placing a component or an edge port: the distance "
+                                     "from the first point.")
+        self.statusBar().addPermanentWidget(self._coord_label)
+        self.canvas.cursorInfo.connect(self._coord_label.setText)
         self._last_comp_model = None
         self._last_op_csv = ""
         self._last_op_gen = None

@@ -3,6 +3,8 @@ features/vias to select a net, or drop point/edge ports for later FastHenry /
 Elmer port definition."""
 from __future__ import annotations
 
+import math
+
 from PySide6.QtCore import Qt, Signal, QRectF, QPointF
 from PySide6.QtGui import QPen, QBrush, QColor, QPainterPath, QTransform, QPainter
 from PySide6.QtWidgets import (
@@ -40,6 +42,7 @@ class BoardCanvas(QGraphicsView):
     edgePortRequested = Signal(float, float, float, float)  # x1,y1,x2,y2
     componentRequested = Signal(float, float, float, float)  # pad 1 x,y, pad 2 x,y
     driveRequested = Signal(float, float)                     # x, y
+    cursorInfo = Signal(str)                      # board coordinates (and what is under the cursor) for the status bar
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -62,6 +65,8 @@ class BoardCanvas(QGraphicsView):
         self._hover_item = None
         self._hover_outline = None
         self._markers: list = []
+        self._obj_index = (None, {})                 # uid -> feature / via, built on the first hover
+        self._hover_text = ""
         self.setMouseTracking(True)
 
     # ---------------------------------------------------------------- mode
@@ -268,17 +273,47 @@ class BoardCanvas(QGraphicsView):
 
     def mouseMoveEvent(self, event):
         self._update_hover(event.pos())
+        scene_pt = self.mapToScene(event.pos())
+        x, y = scene_pt.x(), -scene_pt.y()
         if self._mode in (MODE_PORT_EDGE, MODE_COMPONENT) and self._edge_first_point is not None:
-            scene_pt = self.mapToScene(event.pos())
             x0, y0 = self._edge_first_point
-            self._show_edge_preview(x0, y0, scene_pt.x(), -scene_pt.y())
+            self._show_edge_preview(x0, y0, x, y)
+        self._emit_cursor(x, y)
         super().mouseMoveEvent(event)
+
+    def _emit_cursor(self, x: float, y: float) -> None:
+        if self._model is None:
+            return
+        mm_per_px = 1.0 / max(abs(self.transform().m11()), 1e-12)   # decimals as fine as one screen pixel
+        nd = min(4, max(1, math.ceil(-math.log10(mm_per_px)) if mm_per_px < 1 else 1))
+        txt = f"X {x:9.{nd}f}   Y {y:9.{nd}f} mm"
+        if self._edge_first_point is not None:   # placing an edge port / a component: distance from the 1st point
+            x0, y0 = self._edge_first_point
+            txt += (f"   |   from 1st point: dX {x - x0:+.{nd}f}  dY {y - y0:+.{nd}f}  "
+                    f"d {math.hypot(x - x0, y - y0):.{nd}f} mm")
+        if self._hover_text:
+            txt += "   |   " + self._hover_text
+        self.cursorInfo.emit(txt)
+
+    def _describe(self, obj) -> str:
+        """Short text for the status bar: what the cursor is on."""
+        net = getattr(obj, "net_name", None) or "no net"
+        if hasattr(obj, "drill_dia"):
+            what = "slot" if getattr(obj, "slot_center", None) else ("via / hole" if obj.is_plated else "unplated hole")
+            return f"{what} drill {obj.drill_dia:.3f} mm, net {net}"
+        kind = "zone" if obj.is_zone else {"line": "track", "circle": "pad", "rect": "pad",
+                                            "arcpoly": "pad / region"}.get(obj.kind, obj.kind)
+        extra = f" width {obj.geom[4]:.3f} mm" if obj.kind == "line" and len(obj.geom) > 4 else ""
+        ref = f", {obj.ref_des}" if getattr(obj, "ref_des", None) else ""
+        return f"{kind}{extra} on {obj.layer}, net {net}{ref}"
 
     def leaveEvent(self, event):
         self._clear_hover()
+        self.cursorInfo.emit("")
         super().leaveEvent(event)
 
     def _clear_hover(self):
+        self._hover_text = ""
         self._hover_item = None
         if self._hover_outline is not None:
             self._scene.removeItem(self._hover_outline)
@@ -297,6 +332,8 @@ class BoardCanvas(QGraphicsView):
             return
 
         self._hover_item = item
+        obj = self._find_object(item.data(0))
+        self._hover_text = self._describe(obj) if obj is not None else ""
         if self._hover_outline is not None:
             self._scene.removeItem(self._hover_outline)
 
@@ -376,13 +413,15 @@ class BoardCanvas(QGraphicsView):
     def _find_object(self, uid):
         if self._model is None or uid is None:
             return None
-        for f in self._model.features:
-            if f.uid == uid:
-                return f
-        for v in self._model.vias:
-            if v.uid == uid:
-                return v
-        return None
+        key = (id(self._model), id(self._model.features), len(self._model.features), len(self._model.vias))
+        if self._obj_index[0] != key:                # hovering looks objects up all the time: index them once
+            idx = {}
+            for v in self._model.vias:
+                idx.setdefault(v.uid, v)
+            for f in self._model.features:           # a feature wins over a via with the same uid (as before)
+                idx[f.uid] = f
+            self._obj_index = (key, idx)
+        return self._obj_index[1].get(uid)
 
     def wheelEvent(self, event):
         factor = 1.25 if event.angleDelta().y() > 0 else 0.8
