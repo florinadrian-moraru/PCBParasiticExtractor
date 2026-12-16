@@ -82,15 +82,82 @@ def read_csv(path: str) -> Waveforms:
     return Waveforms(t=a[:, 0], columns={names[i]: a[:, i] for i in range(1, n)}, source=path)
 
 
-def estimate_fundamental(w: Waveforms, column: str = None) -> float:
-    """Fundamental frequency from the strongest non-DC line of the uniformly resampled record."""
-    col = column or max(w.columns, key=lambda c: np.ptp(w.columns[c]))
+def _period_by_correlation(w: Waveforms, cols: list, n: int = 1 << 16, min_overlap: float = 0.2):
+    """Period from the normalised autocorrelation of the record (all columns together): the first lag, after
+    the central lobe, where the waveform matches itself again. Works from ~1.25 periods on (the record must
+    overlap itself by min_overlap of its length). None if no repetition is found."""
+    tt = np.linspace(w.t[0], w.t[-1], n)
+    dt = tt[1] - tt[0]
+    lag = np.arange(n)
+    num = np.zeros(n)
+    e1 = np.zeros(n)
+    e2 = np.zeros(n)
+    for c in cols:
+        x = np.interp(tt, w.t, w.columns[c])
+        x = x - x.mean()
+        X = np.fft.rfft(x, 2 * n)
+        num += np.fft.irfft(np.abs(X) ** 2, 2 * n)[:n]           # sum_i x_i x_(i+lag)
+        cs = np.concatenate([[0.0], np.cumsum(x * x)])
+        e1 += cs[n - lag]                                         # energy of x_0 .. x_(n-lag-1)
+        e2 += cs[n] - cs[lag]                                     # energy of x_lag .. x_(n-1)
+    r = num / np.sqrt(np.maximum(e1 * e2, 1e-300))               # 1 = the shifted record matches exactly
+    m = int(n * (1 - min_overlap))
+    r = r[:m]
+    neg = np.flatnonzero(r < 0)                                   # end of the central lobe
+    if not len(neg):
+        return None
+    k0 = int(neg[0])
+    if k0 >= m - 2:
+        return None
+    seg = r[k0:m]
+    pk = np.flatnonzero((seg[1:-1] >= seg[:-2]) & (seg[1:-1] >= seg[2:])) + 1 + k0    # local maxima
+    if not len(pk):
+        return None
+    best = r[pk].max()
+    if best < 0.5:                                                # nothing repeats convincingly
+        return None
+    k = int(pk[np.flatnonzero(r[pk] >= 0.8 * best)[0]])           # the first lag that matches nearly as well
+    if 0 < k < m - 1:                                             # parabolic refinement
+        a, b, c = r[k - 1], r[k], r[k + 1]
+        den = a - 2 * b + c
+        k = k + (0.5 * (a - c) / den if den != 0 else 0.0)
+    return k * dt
+
+
+def estimate_fundamental(w: Waveforms, column: str = None, columns: list = None) -> float:
+    """Fundamental (switching) frequency of the record. The period comes from where the waveform repeats
+    itself (autocorrelation of all the given columns together), which works from about 1.25 periods on and
+    is not fooled by strong harmonics; with 8 or more periods in the record it is refined on the FFT line
+    nearest to it. Records that do not repeat within the record: the strongest FFT line (old method)."""
+    cols = [column] if column else (list(columns) if columns else list(w.columns))
+    span = float(w.t[-1] - w.t[0])
+    T = _period_by_correlation(w, cols) if span > 0 else None
+    if T:
+        f = 1.0 / T
+        if span * f < 8:
+            return f
+        n = 1 << 20                                               # refine on the spectrum: +-15 % around f
+        t = np.linspace(w.t[0], w.t[-1], n, endpoint=False)
+        df = 1.0 / (t[-1] + (t[1] - t[0]) - t[0])
+        p = np.zeros(n // 2 + 1)
+        win = np.hanning(n)
+        for c in cols:
+            x = np.interp(t, w.t, w.columns[c])
+            p += np.abs(np.fft.rfft((x - x.mean()) * win)) ** 2
+        lo, hi = int(0.85 * f / df), min(len(p) - 2, int(1.15 * f / df) + 1)
+        if hi > lo + 2:
+            k = lo + int(np.argmax(p[lo:hi + 1]))
+            a, b, c = np.log(p[k - 1] + 1e-300), np.log(p[k] + 1e-300), np.log(p[k + 1] + 1e-300)
+            den = a - 2 * b + c
+            return (k + (0.5 * (a - c) / den if den != 0 else 0.0)) * df
+        return f
+    col = max(cols, key=lambda c: np.ptp(w.columns[c]))
     n = 1 << 16
     t = np.linspace(w.t[0], w.t[-1], n, endpoint=False)
     x = np.interp(t, w.t, w.columns[col])
     x = (x - x.mean()) * np.hanning(n)
     spec = np.abs(np.fft.rfft(x))
-    spec[:3] = 0
+    spec[0] = 0                                          # DC only: a 1-period record has its fundamental in bin 1
     k = int(np.argmax(spec))
     if 0 < k < len(spec) - 1:                            # parabolic refinement
         a, b, c = np.log(spec[k - 1] + 1e-30), np.log(spec[k] + 1e-30), np.log(spec[k + 1] + 1e-30)
@@ -332,13 +399,68 @@ def synth_csv(path: str, f0: float = 125e3, i_dc: float = 20.0, i_pp: float = 30
             fh.write(f"{a:.9e}\t{i_dc + b:.6e}\t{-i_dc:.6e}\t{-(i_dc + b):.6e}\n")
 
 
-GEN_SHAPES = ("sine", "triangle", "trapezoid", "sawtooth")
+GEN_SHAPES = ("sine", "triangle", "trapezoid", "sawtooth", "pwl")
+PWL_DEFAULT = [(0.0, -20.0), (0.2e-6, 15.0), (4.0e-6, 20.0), (4.2e-6, -15.0), (8.0e-6, -20.0)]
+
+
+def parse_pwl(text: str, t_unit: float = 1e-6) -> list:
+    """Points of a piecewise-linear waveform from text: one 'time, current' pair per line (time in t_unit,
+    default us; current in A). Separators: comma, semicolon, tab or spaces (with ';' or tab, a decimal comma
+    is accepted). Empty lines and lines starting with # are skipped. Returns [(t_s, I_A), ...]."""
+    import re
+    pts = []
+    for n, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if ";" in line or "\t" in line:
+            cells = [c.replace(",", ".") for c in re.split(r"[;\t]+", line) if c.strip()]
+        else:
+            cells = [c for c in re.split(r"[,\s]+", line) if c]
+        if len(cells) < 2:
+            raise WaveformError(f"PWL line {n}: two numbers expected (time, current): '{line}'")
+        try:
+            pts.append((float(cells[0]) * t_unit, float(cells[1])))
+        except ValueError:
+            raise WaveformError(f"PWL line {n}: not a number: '{line}'") from None
+    return pts
+
+
+def format_pwl(points: list, t_unit: float = 1e-6) -> str:
+    return "\n".join(f"{t / t_unit:g}, {i:g}" for t, i in points)
+
+
+def _pwl_check(points, T: float) -> str:
+    if not points or len(points) < 2:
+        return "a PWL waveform needs at least two points (time, current)"
+    ts = [t for t, _ in points]
+    if any(b < a for a, b in zip(ts, ts[1:])):
+        return "PWL times must not decrease (equal times = a vertical step)"
+    if ts[0] < 0 or ts[-1] > T * (1 + 1e-9):
+        return (f"PWL times must lie within one period, 0 ... {T * 1e6:.4g} us (the last point is at "
+                f"{ts[-1] * 1e6:.4g} us: lower the frequency or use 'Period = last point')")
+    return ""
+
+
+def pwl_values(points, ph: np.ndarray, T: float) -> np.ndarray:
+    """The periodic piecewise-linear waveform at the times ph (within one period, 0 <= ph < T): linear between
+    the points, and from the last point back to the first one across the period boundary."""
+    t = [p[0] for p in points]
+    v = [p[1] for p in points]
+    if t[0] > 0:                                       # wrap: from the last point of the previous period
+        t, v = [t[-1] - T] + t, [v[-1]] + v
+    if t[-1] < T:                                      # ... to the first point of the next one
+        t, v = t + [points[0][0] + T], v + [points[0][1]]
+    return np.interp(ph, np.asarray(t, float), np.asarray(v, float))
 GEN_SAMPLES = 4096                    # per period; = spectrum()'s default, so the FFT sees the samples as made
 
 
-def gen_check(shape: str, f: float, rise_s: float = 0.0, fall_s: float = 0.0, on_s: float = 0.0) -> str:
+def gen_check(shape: str, f: float, rise_s: float = 0.0, fall_s: float = 0.0, on_s: float = 0.0,
+              pwl: list = None) -> str:
     """'' if the timing fits in one period, else what is wrong."""
     T = 1.0 / f
+    if shape == "pwl":
+        return _pwl_check(pwl, T)
     if shape == "triangle" and not (0.0 <= rise_s <= T):
         return f"rise time must be between 0 and the period ({T * 1e6:.4g} us)"
     if shape == "sawtooth" and not (0.0 <= fall_s < T):
@@ -353,7 +475,8 @@ def gen_check(shape: str, f: float, rise_s: float = 0.0, fall_s: float = 0.0, on
 
 def generate(shape: str, f: float, amplitude: float, offset: float = 0.0, rise_s: float = 0.0,
              fall_s: float = 0.0, on_s: float = 0.0, periods: int = 1, name: str = "I(gen)",
-             ac_only: bool = False, envelope_s: float = 0.0, samples: int = GEN_SAMPLES) -> Waveforms:
+             ac_only: bool = False, envelope_s: float = 0.0, samples: int = GEN_SAMPLES,
+             pwl: list = None) -> Waveforms:
     """A test waveform swinging between offset - amplitude and offset + amplitude, starting at t = 0:
       sine       offset + A sin(2 pi f t)
       triangle   rises from the low to the high level in rise_s, falls back in the rest of the period
@@ -361,11 +484,14 @@ def generate(shape: str, f: float, amplitude: float, offset: float = 0.0, rise_s
       sawtooth   rises over T - fall_s, falls back in fall_s (0 = ideal edge, one sample)
       trapezoid  rise_s, then high, fall_s, then low; on_s is the width at the 50 % level
                  (rise = fall = 0: rectangular)
+      pwl        piecewise linear through `pwl` = [(t_s, I_A), ...] within one period (0 ... 1/f), linear
+                 between the points and from the last point back to the first one; equal times = a step.
+                 The currents are used as given (amplitude ignored); offset adds to them.
     Edges shorter than one sample (T / 4096) are one sample long. ac_only: the mean is removed (offset
     ignored), e.g. for a current into a capacitor bank, which cannot carry DC.
     envelope_s > 0: a record of that length (rounded to whole periods) multiplied by the half-sine envelope
     |sin(pi t / envelope_s)| -- e.g. 10 ms: the envelope of a 50 Hz line, rectified; `periods` is ignored."""
-    err = gen_check(shape, f, rise_s, fall_s, on_s)
+    err = gen_check(shape, f, rise_s, fall_s, on_s, pwl)
     if err:
         raise WaveformError(err)
     T = 1.0 / f
@@ -387,9 +513,11 @@ def generate(shape: str, f: float, amplitude: float, offset: float = 0.0, rise_s
         t_top = on_s - 0.5 * (rise_s + fall_s)             # flat top
         a, b, c = tr, tr + max(t_top, 0.0), tr + max(t_top, 0.0) + tf
         u = np.select([ph < a, ph < b, ph < c], [-1.0 + 2.0 * ph / tr, 1.0, 1.0 - 2.0 * (ph - b) / tf], -1.0)
+    elif shape == "pwl":
+        u = pwl_values(pwl, ph, T)
     else:
         raise WaveformError(f"unknown shape {shape}")
-    x = amplitude * u
+    x = u if shape == "pwl" else amplitude * u
     x = x - x[:n].mean() if ac_only else x + offset
     if envelope_s > 0:
         x = x * np.abs(np.sin(np.pi * t / (periods * T)))
@@ -398,8 +526,13 @@ def generate(shape: str, f: float, amplitude: float, offset: float = 0.0, rise_s
 
 def gen_describe(spec: dict) -> str:
     s = spec["shape"]
-    txt = (f"{s}, {spec['f']:g} Hz, amplitude {spec['amplitude']:g} A, "
-           + ("AC only (mean removed)" if spec.get("ac_only") else f"offset {spec['offset']:g} A"))
+    if s == "pwl":
+        pts = spec.get("pwl") or []
+        txt = (f"piecewise linear, {len(pts)} points, {spec['f']:g} Hz (period {1e6 / spec['f']:.4g} us), "
+               + ("AC only (mean removed)" if spec.get("ac_only") else f"offset {spec['offset']:g} A"))
+    else:
+        txt = (f"{s}, {spec['f']:g} Hz, amplitude {spec['amplitude']:g} A, "
+               + ("AC only (mean removed)" if spec.get("ac_only") else f"offset {spec['offset']:g} A"))
     if s == "triangle":
         txt += f", rise {spec['rise_s'] * 1e6:g} us"
     elif s == "sawtooth":
@@ -408,7 +541,7 @@ def gen_describe(spec: dict) -> str:
         txt += (f", rise {spec['rise_s'] * 1e6:g} us, on {spec['on_s'] * 1e6:g} us (50 %), "
                 f"fall {spec['fall_s'] * 1e6:g} us")
     if spec.get("envelope_ms"):
-        txt += f"; half-sine envelope over {spec['envelope_ms']:g} ms (amplitude and offset are the crest values)"
+        txt += f"; half-sine envelope over {spec['envelope_ms']:g} ms (the waveform above is the crest period)"
     return txt
 
 

@@ -181,23 +181,98 @@ def skin_resolved_up_to_hz(voxel_mm: float, rho: float = RHO_CU) -> float:
     return rho / (math.pi * 4e-7 * math.pi * d * d)
 
 
+def _geom_cache(model: BoardModel) -> dict:
+    """Shapely shapes of the model's copper features, built once per imported board (the features are only
+    created by the import; the nets may change, the shapes do not). Building them is the slow part: a
+    board has ~10^5 primitives and the operating-point dialog builds the case on every change."""
+    key = (id(model.features), len(model.features))
+    c = getattr(model, "_peec_geom_cache", None)
+    if c is None or c["key"] != key:
+        c = {"key": key, "geoms": [None] * len(model.features), "done": [False] * len(model.features),
+             "pad_trees": {}, "by_layer": None}
+        try:
+            model._peec_geom_cache = c
+        except AttributeError:                           # a model that takes no attributes: no cache
+            pass
+    return c
+
+
+def _geom_of(model: BoardModel, i: int):
+    c = _geom_cache(model)
+    if not c["done"][i]:
+        c["geoms"][i] = _feature_geom(model.features[i])
+        c["done"][i] = True
+    return c["geoms"][i]
+
+
+def _layer_index(model: BoardModel) -> dict:
+    """{layer key: [feature index, ...]} (cached with the shapes)."""
+    c = _geom_cache(model)
+    if c["by_layer"] is None:
+        by = {}
+        for i, f in enumerate(model.features):
+            by.setdefault(f.layer, []).append(i)
+        c["by_layer"] = by
+    return c["by_layer"]
+
+
+def net_layer_shapes(model: BoardModel, net: str, layer_key: str) -> list:
+    """Non-empty copper shapes of one net on one layer (from the shape cache)."""
+    out = []
+    for i in _layer_index(model).get(layer_key, ()):
+        if model.features[i].net_name == net:
+            g = _geom_of(model, i)
+            if g is not None and not g.is_empty:
+                out.append(g)
+    return out
+
+
+def _pad_tree(model: BoardModel, layer_key: str):
+    """(STRtree, feature indices) of the pad primitives (non-zone, not strokes) of one layer."""
+    from shapely.strtree import STRtree
+    c = _geom_cache(model)
+    if layer_key not in c["pad_trees"]:
+        idx = [i for i in _layer_index(model).get(layer_key, ())
+               if not model.features[i].is_zone and model.features[i].kind != "line"
+               and _geom_of(model, i) is not None]
+        c["pad_trees"][layer_key] = (STRtree([c["geoms"][i] for i in idx]) if idx else None, idx)
+    return c["pad_trees"][layer_key]
+
+
 def _pad_shape(model: BoardModel, x: float, y: float, layer_key: str):
     """(geometry, net) of the pad at (x, y) on one layer: the non-zone copper primitives containing the
-    point, plus the primitives of the same net touching them (the strokes of a rounded pad)."""
-    hits, net = [], None
-    for f in model.features:
-        if f.layer != layer_key or f.is_zone or f.kind == "line":
-            continue
-        g = _feature_geom(f)
-        if g is not None and g.buffer(1e-6).contains(Point(x, y)):
+    point, plus the touching primitives of the SAME FLASH (the corner circles / strokes of a rounded pad,
+    which share the pad's origin). A via pad or another part's pad touching it has its own origin and is
+    not part of this pad: taking it in widened the component block across the gap to the next part (two
+    0.5 mm-spaced capacitors with stitching vias between them got overlapping blocks)."""
+    tree, idx = _pad_tree(model, layer_key)
+    if tree is None:
+        return None, None
+    geoms = _geom_cache(model)["geoms"]
+    pt = Point(x, y)
+    hits, hit_idx, net = [], set(), None
+    for j in sorted(int(j) for j in tree.query(pt.buffer(1e-5))):       # candidates by bounding box
+        i = idx[j]
+        g = geoms[i]
+        if g.buffer(1e-6).contains(pt):
             hits.append(g)
-            net = net or f.net_name
+            hit_idx.add(i)
+            net = net or model.features[i].net_name
     if not hits:
         return None, None
     core = unary_union(hits)
-    more = [g for g in (_feature_geom(f) for f in model.features
-                        if f.layer == layer_key and not f.is_zone and f.kind != "line" and f.net_name == net)
-            if g is not None and g.intersects(core)]
+    origins = {model.features[i].origin_xy for i in hit_idx} - {None}
+    cb = core.bounds
+
+    def same_flash(i):
+        o = model.features[i].origin_xy
+        if o is not None and origins:
+            return any(abs(o[0] - a) < 1e-4 and abs(o[1] - b) < 1e-4 for a, b in origins)
+        b = geoms[i].bounds                              # no flash origin known: only pieces within the pad
+        return b[0] >= cb[0] - 1e-3 and b[1] >= cb[1] - 1e-3 and b[2] <= cb[2] + 1e-3 and b[3] <= cb[3] + 1e-3
+    more = [geoms[idx[j]] for j in sorted(int(j) for j in tree.query(core))
+            if idx[j] not in hit_idx and model.features[idx[j]].net_name == net
+            and geoms[idx[j]].intersects(core) and same_flash(idx[j])]
     return unary_union([core] + more), net
 
 
@@ -319,8 +394,7 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
     for n in nets:
         entries = []
         for key in layer_keys:
-            shapes = [g for g in (_feature_geom(f) for f in model.features
-                                  if f.net_name == n and f.layer == key) if g is not None and not g.is_empty]
+            shapes = net_layer_shapes(model, n, key)
             if not shapes:
                 continue
             geom = unary_union(shapes)
@@ -475,6 +549,7 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
 
     # ---- components: solder over both pads (copper of the pad's net) + the block between them
     components = []
+    block_polys: dict = {}
     for ci_, (c, pads) in enumerate(zip(comps_in, comp_pads)):
         tag = "cmpT" if c.side == "top" else "cmpB"
         tag2 = tag + "2"                               # block layer, one voxel off the board
@@ -497,8 +572,13 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
             raise PeecBuildError(f"Component '{c.name}': its pads do not face each other (no gap between them "
                                  f"along {'x' if axis == 0 else 'y'}).")
         dom = f"cmp{ci_}"
-        geometry_shape[dom] = _shape_entries(Polygon([(box[0], box[1]), (box[2], box[1]), (box[2], box[3]),
-                                                      (box[0], box[3])]), [tag2])
+        poly = Polygon([(box[0], box[1]), (box[2], box[1]), (box[2], box[3]), (box[0], box[3])])
+        for other, (otag, opoly) in block_polys.items():
+            if otag == tag2 and poly.intersection(opoly).area > 1e-9:
+                notes.append(f"Component blocks of '{c.name}' and '{other}' overlap on the board: the shared "
+                             f"cells go to '{other}'. Check that the parts' pads were picked right.")
+        block_polys[c.name] = (tag2, poly)
+        geometry_shape[dom] = _shape_entries(poly, [tag2])
         components.append(dict(name=c.name, dom=dom, axis=axis, model=dict(c.model), side=c.side, nets=[na, nb],
                                 pads=[list(p) for p in c.pads],
                                 subtract_l=bool(s.subtract_block_inductance) or c.model.get("type") == "short"))
@@ -513,6 +593,10 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
         conflict_rules.append({"domain_resolve": via_domains, "domain_keep": net_names})
     if comp_doms:
         conflict_rules.append({"domain_resolve": comp_doms, "domain_keep": net_names + term_names + lead_names})
+        # two parts placed close together may share a voxel at the block edge (cell larger than the gap):
+        # the earlier block keeps it (else PyPEEC stops with 'domain indices should be unique')
+        for i in range(len(comp_doms) - 1):
+            conflict_rules.append({"domain_resolve": comp_doms[i + 1:], "domain_keep": [comp_doms[i]]})
 
     geometry = {
         "mesh_type": "shape",
@@ -646,8 +730,7 @@ def suggest_settings(model: BoardModel, fmin: float = DEFAULT_FMIN, fmax: float 
     for key in sorted({f.layer for f in model.features}):  # clearance between different nets, per layer
         per = {}
         for n in nets:
-            shapes = [g for g in (_feature_geom(f) for f in model.features
-                                  if f.net_name == n and f.layer == key) if g is not None and not g.is_empty]
+            shapes = net_layer_shapes(model, n, key)
             if shapes:
                 per[n] = unary_union(shapes)
         names = list(per)
@@ -710,6 +793,34 @@ GB_PER_JOB_BASE = 0.05
 
 # ------------------------------------------------------------------------------------------ mesh
 
+def _conflict_names(case: PeecCase) -> str:
+    """After 'domain indices should be unique': voxelize again and name the domains that still share cells
+    (nets by name, components by reference), for the error message."""
+    import itertools
+    import numpy as np
+    import pypeec
+    from pypeec.lib_mesher import voxel_conflict
+    found = []
+
+    def grab(domain_def):
+        for a, b in itertools.combinations(list(domain_def), 2):
+            n = len(np.intersect1d(domain_def[a], domain_def[b]))
+            if n:
+                found.append((a, b, n))
+    orig = voxel_conflict._get_resolution
+    voxel_conflict._get_resolution = grab
+    try:
+        pypeec.run_mesher_data(case.geometry)
+    except Exception:                                                     # noqa: BLE001
+        pass
+    finally:
+        voxel_conflict._get_resolution = orig
+    label = {c["dom"]: f"component {c['name']}" for c in case.components}
+    label.update({d: f"net {n}" for n, ds in case.net_domains.items() for d in ds})
+    label.update({f"term{k}": f"terminal {t.get('label', t.get('name'))}" for k, t in enumerate(case.terminals)})
+    return "; ".join(f"{label.get(a, a)} and {label.get(b, b)} ({n} cells)" for a, b, n in found[:8])
+
+
 def mesh_case(case: PeecCase):
     """Voxelize; drop copper not connected to any terminal; check that nets stayed separate and every
     net's terminals are connected; set the via resistivity from the voxel counts. Returns the PyPEEC
@@ -721,8 +832,11 @@ def mesh_case(case: PeecCase):
     try:
         vox = pypeec.run_mesher_data(case.geometry)
     except Exception as exc:                                              # noqa: BLE001
-        raise PeecBuildError(f"PyPEEC could not voxelize the board: {exc}\n(If it reports a domain conflict, two "
-                             f"different nets overlap at this cell size: use a smaller cell.)") from exc
+        who = _conflict_names(case) if "unique" in str(exc) else ""
+        raise PeecBuildError(f"PyPEEC could not voxelize the board: {exc}"
+                             + (f"\nThese share grid cells: {who}." if who else "")
+                             + "\n(Two different nets that overlap at this cell size: use a smaller cell. Two "
+                               "component blocks: check the parts' pads.)") from exc
     nx, ny, nz = (int(v) for v in vox["n"])
     dom = {k: np.asarray(v, dtype=np.int64) for k, v in vox["domain_def"].items()}
 

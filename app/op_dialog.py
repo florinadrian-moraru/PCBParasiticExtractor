@@ -6,18 +6,18 @@ import math
 import os
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSettings, Qt, QTimer
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QRadioButton,
-    QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QSizePolicy, QSpinBox, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .components import ComponentError, describe, impedance
 from .pypeec_gen import PeecBuildError, PeecSettings, build_case, estimate_cost, pick_n_jobs, suggest_settings
 from .waveforms import (
     GEN_SAMPLES, GEN_SHAPES, WaveformError, choose_harmonics, coverage_curve, estimate_fundamental, gen_check, gen_describe,
-    envelope_harmonics, envelope_spectrum, generate, harmonics_for_case, read_csv, spectrum, window_waveform,
+    PWL_DEFAULT, envelope_harmonics, envelope_spectrum, format_pwl, generate, parse_pwl, harmonics_for_case, read_csv, spectrum, window_waveform,
 )
 
 
@@ -335,9 +335,17 @@ class OperatingPointDialog(QDialog):
         self._sugg = None
         self._spec_win = None
         self._spec_args = None
+        self._wave_win = None
+        self._wave_args = None
         self._env_cache = (None, None)
         self._env = None
         root = QVBoxLayout(self)
+        # the sections sit in a vertical splitter: drag the bars between them to give the terminal table or
+        # the messages more room (the sizes are remembered)
+        self.split = QSplitter(Qt.Vertical)
+        self.split.setChildrenCollapsible(False)
+        self.split.setHandleWidth(7)
+        root.addWidget(self.split, 1)
 
         top = QGroupBox("Current waveforms")
         tl = QVBoxLayout(top)
@@ -354,6 +362,12 @@ class OperatingPointDialog(QDialog):
         self.spec_btn.setToolTip("Bar graph of the harmonics of the mapped currents: which ones are solved, and how much "
                                  "of the loss-weighted spectrum N harmonics cover. Follows the settings here live.")
         self.spec_btn.clicked.connect(self._show_spectrum)
+        self.wave_btn = QPushButton("Show waveform...")
+        self.wave_btn.setToolTip("The mapped currents in time (CSV or built-in): the whole record with the part that "
+                                 "is analysed shaded, and one period with the current the field solve uses. Follows "
+                                 "the settings here live.")
+        self.wave_btn.clicked.connect(self._show_wave)
+        srow.addWidget(self.wave_btn)
         srow.addWidget(self.spec_btn)
         tl.addLayout(srow)
         self.src_stack = QStackedWidget()
@@ -379,7 +393,7 @@ class OperatingPointDialog(QDialog):
         self.gen_form.setContentsMargins(0, 0, 0, 0)
         g = last_gen or {}
         self.g_shape = QComboBox()
-        self.g_shape.addItems(["sine", "triangle", "trapezoid / rectangular", "sawtooth"])
+        self.g_shape.addItems(["sine", "triangle", "trapezoid / rectangular", "sawtooth", "piecewise linear (PWL)"])
         self.g_shape.setCurrentIndex(GEN_SHAPES.index(g.get("shape", "triangle")))
         self.gen_form.addRow("Shape", self.g_shape)
 
@@ -413,6 +427,27 @@ class OperatingPointDialog(QDialog):
         self.gen_form.addRow("Rise time", self.g_rise)
         self.gen_form.addRow("On-time (at 50 %)", self.g_on)
         self.gen_form.addRow("Fall time", self.g_fall)
+        self.g_pwl_box = QWidget()
+        pl = QVBoxLayout(self.g_pwl_box)
+        pl.setContentsMargins(0, 0, 0, 0)
+        self.g_pwl = QPlainTextEdit(format_pwl(g.get("pwl") or PWL_DEFAULT))
+        self.g_pwl.setMaximumHeight(120)
+        self.g_pwl.setToolTip("One point per line: time in us, current in A (e.g. '4.2, -15'). Separators: comma, "
+                              "semicolon, tab or space; paste two columns from Excel. Times within one period "
+                              "(0 ... 1/frequency), not decreasing; the same time twice = a vertical step. The "
+                              "waveform is linear between the points and runs from the last point back to the "
+                              "first one across the period boundary. Offset adds to all points.")
+        self.g_pwl.textChanged.connect(self._regen)
+        pl.addWidget(self.g_pwl)
+        prow = QHBoxLayout()
+        b_per = QPushButton("Period = last point")
+        b_per.setToolTip("Set the frequency so that the period ends at the time of the last point.")
+        b_per.clicked.connect(self._pwl_period_from_points)
+        prow.addWidget(b_per)
+        self.g_pwl_hint = QLabel("")
+        prow.addWidget(self.g_pwl_hint, 1)
+        pl.addLayout(prow)
+        self.gen_form.addRow("Points (us, A)", self.g_pwl_box)
         erow = QHBoxLayout()
         self.g_env = QCheckBox("Half-sine envelope over")
         self.g_env.setChecked(bool(g.get("envelope_ms", 0.0)))
@@ -460,7 +495,12 @@ class OperatingPointDialog(QDialog):
         form.addRow("Analysis", self.mode)
         self.periods = QSpinBox()
         self.periods.setRange(1, 1000)
-        self.periods.setToolTip("Whole periods at the END of the record (the steady state) used for the FFT.")
+        self.periods.setValue(2)
+        self._csv_periods = 2                       # the user's choice for CSV records (the generator uses 1)
+        self.periods.valueChanged.connect(
+            lambda v: setattr(self, "_csv_periods", v) if not self.rb_gen.isChecked() else None)
+        self.periods.setToolTip("Whole periods at the END of the record (the steady state) used for the FFT. At most "
+                                "the whole periods the record holds at the fundamental above.")
         form.addRow("Periods analysed", self.periods)
         self.keep = QDoubleSpinBox()
         self.keep.setRange(50, 99.999)
@@ -475,15 +515,18 @@ class OperatingPointDialog(QDialog):
         self.maxh.setValue(30)
         form.addRow("At most this many harmonics", self.maxh)
         tl.addLayout(form)
-        root.addWidget(top)
+        tl.addStretch(1)
+        self.split.addWidget(top)
 
         mapbox = QGroupBox("Which column feeds which terminal (current INTO the board is positive)")
         ml = QVBoxLayout(mapbox)
         self.map = QTableWidget(0, 3)
         self.map.setHorizontalHeaderLabels(["Terminal", "Column (CSV or I(gen))", "Sign / scale"])
         self.map.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.map.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.map.setMinimumHeight(70)
         ml.addWidget(self.map)
-        root.addWidget(mapbox)
+        self.split.addWidget(mapbox)
 
         gb = QGroupBox("Grid")
         gl = QFormLayout(gb)
@@ -521,11 +564,21 @@ class OperatingPointDialog(QDialog):
         self.max_gb.setDecimals(0)
         self.max_gb.setValue(16)
         gl.addRow("Stop above this memory (GB)", self.max_gb)
-        root.addWidget(gb)
+        self.split.addWidget(gb)
 
         self.info = QPlainTextEdit()
         self.info.setReadOnly(True)
-        root.addWidget(self.info, 1)
+        self.info.setMinimumHeight(50)
+        self.split.addWidget(self.info)
+        for i, st in enumerate((0, 3, 0, 2)):            # extra height goes to the table and the messages
+            self.split.setStretchFactor(i, st)
+        self._qs = QSettings("PCBParasiticExtractor", "PCBParasiticExtractor")
+        geo, spl = self._qs.value("op_dialog/geometry"), self._qs.value("op_dialog/splitter")
+        if geo is not None:
+            self.restoreGeometry(geo)
+        if spl is not None:
+            self.split.restoreState(spl)
+        self.finished.connect(self._save_layout)
         self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         self.buttons.button(QDialogButtonBox.Ok).setText("Run")
         self.buttons.accepted.connect(self.accept)
@@ -542,7 +595,8 @@ class OperatingPointDialog(QDialog):
             w.valueChanged.connect(self._changed)
         self.mode.currentIndexChanged.connect(self._mode_changed)
         self.sub_l.toggled.connect(self._changed)
-        self.csv.editingFinished.connect(self._load)
+        self.csv.editingFinished.connect(lambda: self._load())
+        self.f0.valueChanged.connect(self._update_period_max)
         self._fill_map([])
         self._shape_rows()
         use_gen = bool(last_gen) and last_gen.get("active", False)
@@ -551,9 +605,19 @@ class OperatingPointDialog(QDialog):
         self._source_changed()
 
     # ---- waveform source
+    def _save_layout(self, *_):
+        self._qs.setValue("op_dialog/geometry", self.saveGeometry())
+        self._qs.setValue("op_dialog/splitter", self.split.saveState())
+
     def _source_changed(self, *_):
         gen = self.rb_gen.isChecked()
         self.src_stack.setCurrentIndex(1 if gen else 0)
+        # a stacked widget is as tall as its tallest page: let only the shown page count (the CSV page is
+        # short, the generator page with the PWL editor tall), so no empty band under the CSV line
+        for i in range(self.src_stack.count()):
+            self.src_stack.widget(i).setSizePolicy(
+                QSizePolicy.Preferred, QSizePolicy.Preferred if i == self.src_stack.currentIndex() else QSizePolicy.Ignored)
+        self.src_stack.adjustSize()
         self.f0.setEnabled(not gen)
         self.det.setEnabled(not gen)
         self.mode.setEnabled(not gen)
@@ -580,7 +644,7 @@ class OperatingPointDialog(QDialog):
     def _shape_rows(self):
         s = self._shape()
         vis = {self.g_rise: s in ("triangle", "trapezoid"), self.g_on: s == "trapezoid",
-               self.g_fall: s in ("trapezoid", "sawtooth")}
+               self.g_fall: s in ("trapezoid", "sawtooth"), self.g_amp: s != "pwl", self.g_pwl_box: s == "pwl"}
         for w, v in vis.items():
             self.gen_form.setRowVisible(w, v)
 
@@ -604,8 +668,22 @@ class OperatingPointDialog(QDialog):
             w.blockSignals(False)
         self._regen()
 
+    def _pwl_points(self, strict: bool = False) -> list:
+        try:
+            return parse_pwl(self.g_pwl.toPlainText())
+        except WaveformError:
+            if strict:
+                raise
+            return []
+
+    def _pwl_period_from_points(self):
+        pts = self._pwl_points()
+        if pts and pts[-1][0] > 0:
+            self.g_f.setValue(1.0 / pts[-1][0])
+
     def generator_spec(self) -> dict:
         return dict(active=self.rb_gen.isChecked(), shape=self._shape(), f=self.g_f.value(),
+                    pwl=[list(p) for p in self._pwl_points()],
                     amplitude=self.g_amp.value(), offset=self.g_off.value(), rise_s=self.g_rise.value() * 1e-6,
                     fall_s=self.g_fall.value() * 1e-6, on_s=self.g_on.value() * 1e-6, ac_only=self.g_ac.isChecked(),
                     envelope_ms=self.g_env_ms.value() if self.g_env.isChecked() else 0.0)
@@ -620,9 +698,13 @@ class OperatingPointDialog(QDialog):
                 raise WaveformError(f"{env_s * spec['f']:.0f} periods in the envelope: at most 20000.")
             if env_s and env_s * spec["f"] < 2:
                 raise WaveformError("The envelope must be at least two periods long.")
+            pwl = self._pwl_points(strict=True) if spec["shape"] == "pwl" else None
+            if pwl:
+                self.g_pwl_hint.setText(f"{len(pwl)} points, last at {pwl[-1][0] * 1e6:.4g} us; period "
+                                        f"{1e6 / spec['f']:.4g} us")
             self._w = generate(spec["shape"], spec["f"], spec["amplitude"], spec["offset"], spec["rise_s"],
                                spec["fall_s"], spec["on_s"], periods=1, ac_only=spec["ac_only"],
-                               envelope_s=env_s, samples=GEN_SAMPLES if not env_s else 512)
+                               envelope_s=env_s, samples=GEN_SAMPLES if not env_s else 512, pwl=pwl)
             self.g_off.setEnabled(not spec["ac_only"])
             self.g_env_ms.setEnabled(bool(env_s))
             self.mode.blockSignals(True)
@@ -644,6 +726,7 @@ class OperatingPointDialog(QDialog):
         self.periods.blockSignals(True)
         self.periods.setMaximum(1000)
         self.periods.setValue(1)
+        self.periods.setSuffix("")
         self.periods.blockSignals(False)
         if self._columns() != ["I(gen)"]:
             self._fill_map(["I(gen)"])
@@ -654,6 +737,53 @@ class OperatingPointDialog(QDialog):
             return []
         cb = self.map.cellWidget(0, 1)
         return [cb.itemText(i) for i in range(1, cb.count())] if cb else []
+
+    # ---- waveform window
+    def _show_wave(self):
+        if self._wave_win is None:
+            try:
+                from .waveform_window import WaveformWindow
+                self._wave_win = WaveformWindow(self)
+            except ImportError as exc:
+                self.info.appendPlainText(f"\nThe waveform window needs matplotlib ({exc}).")
+                return
+        self._wave_win.show()
+        self._wave_win.raise_()
+        self._push_wave()
+
+    def _push_wave(self):
+        if self._wave_win is None or not self._wave_win.isVisible():
+            return
+        if self._wave_args is None:
+            self._wave_win.clear("No waveform yet (choose a CSV or the built-in waveform).")
+        else:
+            self._wave_win.set_data(self._wave_args)
+
+    def _set_wave(self, sp=None, mp=None, harm=None):
+        """What the waveform window shows: the record, the mapped columns (all columns if none is mapped),
+        the analysed part of the record and, once known, the solved harmonics."""
+        if self._w is None:
+            self._wave_args = None
+            self._push_wave()
+            return
+        if mp:
+            series = [(f"{t} ({c} x {s:g})" if s != 1 else f"{t} ({c})", c, s, t) for t, (c, s) in mp.items()]
+        else:
+            series = [(c, c, 1.0, None) for c in self._w.columns]
+        window = crest = None
+        whole = sp is not None and sp.envelope is not None
+        if sp is not None:
+            if whole:
+                e = sp.envelope
+                window = (e["t_start"], e["t_start"] + e["n"] * e["T"])
+                crest = sp.t0
+            else:
+                window = (sp.t0, sp.t0 + sp.n_periods / sp.f0)
+        src = ("Built-in waveform: " + gen_describe(self.generator_spec()) if self.rb_gen.isChecked()
+               else os.path.basename(self.csv.text().strip()))
+        self._wave_args = dict(w=self._w, series=series, f0=sp.f0 if sp is not None else None, window=window,
+                               whole=whole, crest_t0=crest, harm=harm, source=src)
+        self._push_wave()
 
     # ---- spectrum window
     def _show_spectrum(self):
@@ -681,11 +811,27 @@ class OperatingPointDialog(QDialog):
                                            "CSV / text (*.csv *.txt *.dat);;All files (*)")
         if p:
             self.csv.setText(p)
-            self._load()
+            self._load(force=True)
 
-    def _load(self):
+    def _csv_key(self):
+        path = self.csv.text().strip()
+        try:
+            st = os.stat(path)
+            return (os.path.abspath(path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (path, None, None)
+
+    def _load(self, force: bool = False):
+        # The file box emits editingFinished whenever it loses focus (e.g. a click into 'Periods analysed'):
+        # read and detect again only if the file changed, or the user asked (Browse), or the record shown is
+        # not this file (e.g. coming back from the built-in waveform). Reading again reset the user's settings.
+        key = self._csv_key()
+        if (not force and self._w is not None and key == getattr(self, "_csv_loaded", None)
+                and self._w.source == self.csv.text().strip()):
+            return
         try:
             self._w = read_csv(self.csv.text().strip())
+            self._csv_loaded = key
         except (OSError, WaveformError, ValueError) as exc:
             self._w = None
             self.csv_info.setText(f"Cannot read: {exc}")
@@ -702,11 +848,24 @@ class OperatingPointDialog(QDialog):
     def _detect(self):
         if self._w is None or self.rb_gen.isChecked():
             return
-        f = float(f"{estimate_fundamental(self._w):.5g}")     # the estimate is good to ~1e-5
+        cols = sorted({c for c, _ in self._mapping().values()}) or None   # the mapped currents, else all
+        f = float(f"{estimate_fundamental(self._w, columns=cols):.5g}")
         self.f0.setValue(f)
+        self._update_period_max()
+
+    def _update_period_max(self, *_):
+        """'Periods analysed' cannot exceed the whole periods in the record (at the current fundamental):
+        the limit is shown in the box; the user's value is kept whenever it fits."""
+        if self._w is None or self.rb_gen.isChecked():
+            self.periods.setSuffix("")
+            return
         span = self._w.t[-1] - self._w.t[0]
-        self.periods.setMaximum(max(1, int(span * f * (1 - 1e-6))))
-        self.periods.setValue(max(1, min(self.periods.maximum(), 2)))
+        mx = max(1, int(span * self.f0.value() * (1 + 1e-6)))
+        self.periods.blockSignals(True)
+        self.periods.setMaximum(mx)
+        self.periods.setValue(max(1, min(self._csv_periods, mx)))
+        self.periods.setSuffix(f"   (the record holds {mx} whole period{'s' if mx != 1 else ''})")
+        self.periods.blockSignals(False)
 
     def _fill_map(self, cols):
         prev = {}                                           # keep what the user chose where it still applies
@@ -812,6 +971,7 @@ class OperatingPointDialog(QDialog):
             self.info.setPlainText("Fix the built-in waveform's timing (see above)." if self.rb_gen.isChecked()
                                    else "Choose the CSV with the terminal currents.")
             self._push_spectrum()
+            self._set_wave()
             return
         mp = self._mapping()
         cols = sorted({c for c, _ in mp.values()}) or list(self._w.columns)
@@ -822,6 +982,7 @@ class OperatingPointDialog(QDialog):
         except WaveformError as exc:
             self.info.setPlainText(str(exc))
             self._push_spectrum()
+            self._set_wave(None, mp)
             return
         keep, rep = choose_harmonics(sp, self.keep.value() / 100.0, self.maxh.value())
         if mp:                                              # what each terminal gets (column x scale)
@@ -845,6 +1006,7 @@ class OperatingPointDialog(QDialog):
                            env_series)
         self._push_spectrum()
         if not mp:
+            self._set_wave(sp, None)
             self.info.setPlainText("Map at least one column to a terminal.")
             return
         mapping = {t: (c, s) for t, (c, s) in mp.items()}
@@ -853,6 +1015,7 @@ class OperatingPointDialog(QDialog):
         else:
             self._harm, self._env = harmonics_for_case(sp, keep, rep["dc"], mapping), None
         self._sp, self._mp = sp, mapping
+        self._set_wave(sp, mapping, self._harm)
         if self.rb_gen.isChecked():
             lines.append("Built-in waveform I(gen): " + gen_describe(self.generator_spec()))
         if whole:
