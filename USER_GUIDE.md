@@ -633,7 +633,7 @@ cells, 20 capacitors) one solve took 2–4 minutes; components make the solver i
 
 | File | Content |
 |---|---|
-| `op_report.txt`, `op_summary.json` | total copper loss, component loss, power fed in (a check: equal to the two losses; more than ~1 % apart means something is wrong), loss by net and by copper layer, highest rms and peak current density and where, highest copper voltage drop, every component's rms / peak current, share of the mean and loss, every terminal's rms voltage, rms and peak current, and per pad for multi-pad terminals, a table per harmonic |
+| `op_report.txt`, `op_summary.json` | total copper loss, component loss (each part's ESR × its current), power fed in, and the power balance per harmonic: fed in against everything dissipated in the solve, the component blocks included (about 0 %; more than ~0.5 % means something is wrong). The component blocks' own dissipation is listed beside the ESR loss: at a few MHz current circulates across a wide block (eddy loops through the capacitive block), so the block dissipates more than ESR × I² (on a 24-capacitor run: +1.5 % in total, up to 2.3 × at 6.75 MHz, where the loss is small). Runs post-processed before this change compared with the ESR loss and could show tens of % at high harmonics with components; post-process them again, loss by net and by copper layer, highest rms and peak current density and where, highest copper voltage drop, every component's rms / peak current, share of the mean and loss, every terminal's rms voltage, rms and peak current, and per pad for multi-pad terminals, a table per harmonic |
 | `components.csv` | the component table |
 | `terminals.csv` | every terminal's rms / peak current and, for a terminal made of several pads (parallel connector pins), the current of **each pad** and its share. The per-pad currents come from PyPEEC's face currents, exact to the solver tolerance (the report states that the pads add up to the terminal current). **Only for the reference terminal is the split solved**: its pads are all held at 0 V (as the mating connector would), so the copper decides how they share. A **driven** terminal of several pads injects its current into the pads in proportion to the source spot area (about equal per pad): that split is imposed, not solved. To find how parallel pins share a current, make them the reference terminal and drive the other end of the path. Contact or cable resistance per pin is not in the model |
 | `loss_by_layer.csv` | copper loss of every layer (mW and % of the total) and of the via columns between layers |
@@ -679,6 +679,16 @@ the change between iterations falls towards 10⁻⁶, about 5 for a board in sti
 residual on its way to 10⁻¹⁰, the time so far and an estimate of the time left (it settles after the first
 iteration). *Stop* ends ElmerSolver too.
 
+**CPU cores (Elmer).** With more than 1 core, ElmerGrid splits the mesh into that many parts (about 30 s for
+3.7 million nodes; `Elmer\mesh\partitioning.<n>`), and `mpiexec` runs `ElmerSolver_mpi` on them. This needs
+Microsoft MPI (`mpiexec.exe`) and the `ElmerSolver_mpi.exe` that comes with Elmer. If either is missing, the
+run falls back to one core and says so in the log. The result is the same; on the test board it agreed with
+the serial solve to 2·10⁻⁷ K. The linear solver needs about 15 % more steps, because each part has its own
+ILU preconditioner, but every step is faster. The solve is limited by memory bandwidth, not by core count.
+On a laptop with two memory channels (i7-13700HX), 3.7 million nodes took 1347 s on 1 core, 599 s on 8 and
+593 s on 16, so about 8 cores is the limit there. A workstation with many memory channels gains up to more
+cores; try 32–64 for meshes of several million nodes. Memory hardly grows with the number of parts.
+
 **What is modelled.**
 - **The whole board** inside its outline (the rout path in the drill files, or an outline Gerber), not
   only the net. The grid is fine (*Fine cell*) around the net that carries the loss and grows towards the
@@ -690,6 +700,14 @@ iteration). *Stop* ends ElmerSolver too.
   the total is exact. With *Scale the loss with the local copper temperature* each cell's loss follows
   ρ(T): q·(1 + 0.00393 (T − 20)) / (1 + 0.00393 (T_op − 20)), where T_op is the copper temperature of the
   operating point.
+- **Parts' own loss.** Parts placed in the operating point (§6.5d component blocks, e.g. capacitors with
+  their ESR) sit in layers above and below the board, which are not part of the thermal model. Their loss
+  (block plus leads) is handled by *Parts' own loss*. **Into the board under their leads** (default): the loss
+  enters the outer copper where the part is soldered. An SMD part sends most of its heat through its pads,
+  so this is somewhat pessimistic, because the part's body also cools itself. This heat is not scaled with
+  the copper temperature. **Left out**: only the board copper's loss. The report gives both numbers. Thermal
+  cases computed before this setting existed put the parts' loss as point sources into FR-4 above and below
+  the board (far too hot): the report leaves them out and says so; run them again.
 - **The surfaces** lose heat by natural convection and radiation to ambient. Convection uses the
   board-level correlations for a horizontal plate (top 0.54 Ra^¼ / 0.15 Ra^⅓, bottom 0.52 Ra^0.2) or a
   vertical plate (Churchill–Chu), evaluated at the local surface temperature. Radiation uses the emissivity
@@ -698,7 +716,7 @@ iteration). *Stop* ends ElmerSolver too.
   the whole side). Give its resistance either per area (K·cm²/W; for example a 1 mm gap pad of 3 W/m·K is
   3.3 K·cm²/W) or as a total in K/W for the whole region. The heatsink stays at a fixed temperature.
 
-**What is not modelled:** other heat sources (parts, other nets), components and their own cooling, an
+**What is not modelled:** other heat sources (other parts, other nets), the parts' bodies and their own cooling, an
 enclosure, forced air. The result is the temperature rise from **this operating point's loss alone**.
 
 | Setting | Meaning |
@@ -714,6 +732,8 @@ enclosure, forced air. The result is the temperature rise from **this operating 
 | Copper k, dielectric k in-plane / through | 390 W/m·K (copper at ~100 °C); FR-4 about 0.8 / 0.3 W/m·K |
 | Via plating | barrel wall thickness (µm) |
 | Fine cell, Largest cell | grid near the net and towards the edges |
+| Parts' own loss | into the board under the parts' leads (default), or left out; no effect without parts |
+| CPU cores (Elmer) | 1 = serial ElmerSolver; more = the mesh split into parts, solved in parallel (MPI); default 8 |
 
 **Results** (in `Thermal\<loss run>__<name>\`: `Results\` holds the files below, `Elmer\` the solver's; for a run outside a project all in `thermal_<name>\`):
 

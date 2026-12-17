@@ -35,7 +35,10 @@ What is modelled
   * Elmer solves for every cell properties grouped into classes (bodies): the copper fraction in steps of
     0.1, the via fraction in steps of 1/4 decade, the heat source in steps of 1/24 decade (each class gets the
     volume-weighted mean, so the total heat is exact and local values are within +-5 %).
-What is NOT modelled: other heat sources on the board (parts, other nets' losses), components and their
+  * Parts of the operating point (component blocks above / below the board, e.g. capacitors with ESR): not in
+    the thermal grid; their loss (block + leads) goes into the outer copper under their leads (parts_heat =
+    "pads", not scaled with temperature) or is left out ("none").
+What is NOT modelled: other heat sources on the board (other parts, other nets' losses), the parts' bodies and their
 heatsinking, solder mask, an enclosure, forced air. The result is the temperature caused by this trace's
 loss alone, in the cooling conditions given.
 """
@@ -86,8 +89,12 @@ class ThermalSettings:
     dielectric_cell_mm: float = 0.4          # dielectric layers: cells at most this thick
     # electro-thermal
     scale_loss_with_t: bool = True
+    # parts of the operating point (component blocks above / below the board, e.g. capacitors with ESR): their
+    # loss (block + leads) goes "pads" = into the outer copper under the part's leads, or "none" = left out
+    parts_heat: str = "pads"
     # solver
     max_nonlinear: int = 60
+    n_cores: int = 1                         # >1: the mesh is split in n parts, ElmerSolver_mpi under mpiexec
 
 
 class ThermalError(Exception):
@@ -227,6 +234,8 @@ def build(op_dir: str, fab_dir: str, s: ThermalSettings, log=print) -> dict:
     case = json.load(open(os.path.join(op_dir, "case.json")))["case"]
     t_op = float(case.get("copper_temp_c", 20.0))
     layers = case["grid"]["layers"]                       # top -> bottom: [tag, n, real mm, wanted mm]
+    # component layers (cmpT2, cmpT above the board, cmpB, cmpB2 below): the parts' blocks and leads, not board
+    is_part = [L[0].startswith("cmp") for L in layers]
     n_cu = sum(1 for L in layers if L[0].startswith("cu"))
 
     # --- losses per voxel
@@ -278,6 +287,8 @@ def build(op_dir: str, fab_dir: str, s: ThermalSettings, log=print) -> dict:
     zcells = []                                           # top -> bottom: (stack index, kind, thickness mm)
     for j, L in enumerate(layers):
         t = float(L[3])
+        if is_part[j]:
+            continue
         if L[0].startswith("cu"):
             zcells.append((j, "cu", t))
         else:
@@ -344,20 +355,50 @@ def build(op_dir: str, fab_dir: str, s: ThermalSettings, log=print) -> dict:
     ixv = np.clip(np.searchsorted(xe, cen[:, 0]) - 1, 0, nx - 1)
     iyv = np.clip(np.searchsorted(ye, cen[:, 1]) - 1, 0, ny - 1)
     izv = np.zeros(len(cen), dtype=int)
-    for j in np.unique(lay_idx):
+    in_part = np.array([is_part[j] for j in lay_idx], bool)
+    for j in np.unique(lay_idx[~in_part]):
         cand = [iz for iz, c in enumerate(zcells) if c[0] == j]          # bottom -> top
         sel = lay_idx == j
         # fraction measured from the layer bottom; cand is bottom -> top
         pos = np.minimum((lay_frac[sel] * len(cand)).astype(int), len(cand) - 1)
         izv[sel] = np.array(cand)[pos]
-    P = np.zeros((nx, ny, nz))
-    np.add.at(P, (ixv, iyv, izv), p_w)
+    P_cu = np.zeros((nx, ny, nz))
+    P_parts = np.zeros((nx, ny, nz))
+    np.add.at(P_cu, (ixv[~in_part], iyv[~in_part], izv[~in_part]), p_w[~in_part])
+    p_parts = float(p_w[in_part].sum())
+    if p_parts > 0:
+        # the parts' loss (blocks between the pads and their leads): into the outer copper layer of their side,
+        # each voxel moved to the nearest part voxel that sits over copper (the leads on the pads), so the heat
+        # enters the board where the part is soldered; or left out
+        first_board = min(j for j in range(len(layers)) if not is_part[j])
+        cu_z = [iz for iz, c in enumerate(zcells) if c[1] == "cu"]
+        top_side = lay_idx < first_board
+        if s.parts_heat == "pads":
+            from scipy.spatial import cKDTree
+            for side, iz_out in ((True, max(cu_z)), (False, min(cu_z))):
+                sel = in_part & (top_side == side)
+                if not sel.any():
+                    continue
+                f_out = cu_frac[cu_of_stack[zcells[iz_out][0]]]
+                over = sel & (f_out[ixv, iyv] >= 0.5)
+                tx, ty = ixv[sel], iyv[sel]
+                if over.any():
+                    _d, nn_ = cKDTree(cen[over, :2]).query(cen[sel, :2])
+                    tx, ty = ixv[over][nn_], iyv[over][nn_]
+                np.add.at(P_parts, (tx, ty, np.full(len(tx), iz_out)), p_w[sel])
+            log(f"parts (component blocks and their leads, outside the board): {p_parts * 1e3:.1f} mW, put into the "
+                f"outer copper under their leads (not scaled with temperature)")
+        else:
+            log(f"parts (component blocks and their leads, outside the board): {p_parts * 1e3:.1f} mW, left out")
+    P = P_cu + P_parts
     vol = _areas(xe, ye)[:, :, None] * np.diff(ze)[None, None, :] * 1e-9   # m^3
     exists = np.repeat(inside[:, :, None], nz, axis=2)
     lost = P[~exists].sum()
     if lost > 1e-6 * p_total:
         log(f"warning: {lost * 1e3:.2f} mW of loss lies outside the board outline and is dropped")
-        P[~exists] = 0.0
+        P_cu[~exists] = 0.0
+        P_parts[~exists] = 0.0
+        P = P_cu + P_parts
     # check: the loss of the copper-layer voxels should sit in cells that the fab files call copper
     cu_iz = np.array([c[1] == "cu" for c in zcells])
     f_all = np.zeros((nx, ny, nz))
@@ -375,23 +416,28 @@ def build(op_dir: str, fab_dir: str, s: ThermalSettings, log=print) -> dict:
         qmax = q[pos].max()
         qbin[pos] = np.clip(np.floor(np.log10(q[pos] / qmax) * 24) + 121, 1, 121).astype(np.int32)
 
-    # --- bodies: unique (material class, source class)
-    key = matkey.astype(np.int64) * 1000 + qbin
+    # --- bodies: unique (material class, source class, share of the parts' heat in 1/4 steps)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        sbin = np.where(P > 0, np.round(4 * P_parts / np.where(P > 0, P, 1.0)), 0).astype(np.int64)
+    key = (matkey.astype(np.int64) * 1000 + qbin) * 8 + sbin
     key[~exists] = -1
     uk, inv = np.unique(key[exists], return_inverse=True)
     body = np.zeros((nx, ny, nz), dtype=np.int32)
     body[exists] = inv + 1
     bodies = []
     flat_kx, flat_kz = kx[exists], kz[exists]
-    flat_P, flat_V = P[exists], vol[exists]
+    flat_P, flat_V, flat_Pp = P[exists], vol[exists], P_parts[exists]
     for b, kk in enumerate(uk, start=1):
         sel = inv == b - 1
         Vb = flat_V[sel].sum()
+        has_q = bool((kk // 8) % 1000)
         bodies.append(dict(id=b, kx=float(np.average(flat_kx[sel], weights=flat_V[sel])),
                            kz=float(np.average(flat_kz[sel], weights=flat_V[sel])),
-                           q=float(flat_P[sel].sum() / Vb) if kk % 1000 else 0.0, n=int(sel.sum())))
+                           q=float(flat_P[sel].sum() / Vb) if has_q else 0.0,
+                           q_parts=float(flat_Pp[sel].sum() / Vb) if has_q else 0.0, n=int(sel.sum())))
     log(f"{len(bodies)} property classes (bodies); heat in the mesh {P.sum() * 1e3:.1f} mW")
     return dict(xe=xe, ye=ye, ze=ze, zcells=zcells, exists=exists, body=body, bodies=bodies, P=P, vol=vol,
+                P_cu=P_cu, P_parts=P_parts, p_parts_op=p_parts,
                 kx=kx, kz=kz, q=q, inside=inside, cu_frac=cu_frac, cu_of_stack=cu_of_stack, layers=layers,
                 n_cu=n_cu, p_total=p_total, t_op=t_op, outline=outline, fine=(fx0, fy0, fx1, fy1),
                 case=case, cen=cen, p_w=p_w)
@@ -507,6 +553,10 @@ def write_elmer(m: dict, s: ThermalSettings, case_dir: str, log=print) -> dict:
 
     def scale(tk):
         return (1 + a_ * (tk - K0 - 20)) / (1 + a_ * (m["t_op"] - 20)) if s.scale_loss_with_t else 1.0
+
+    def heat(b, tk):
+        qp = b.get("q_parts", 0.0)
+        return (b["q"] - qp) * scale(tk) + qp
     L = ["Header", '  Mesh DB "." "mesh"', "End", "",
          "Simulation", "  Max Output Level = 5", "  Coordinate System = Cartesian 3D",
          "  Simulation Type = Steady State", "  Steady State Max Iterations = 1", "  Output Intervals = 1",
@@ -532,7 +582,7 @@ def write_elmer(m: dict, s: ThermalSettings, case_dir: str, log=print) -> dict:
               f"  Heat Conductivity(3,3) = {b['kx']:.6g} 0 0 0 {b['kx']:.6g} 0 0 0 {b['kz']:.6g}", "End"]
         if b["q"] > 0:
             L += [f"Body Force {b['id']}", "  Heat Source = Variable Temperature",
-                  "    Real", f"      150.0 {b['q'] * scale(150.0):.8g}", f"      900.0 {b['q'] * scale(900.0):.8g}",
+                  "    Real", f"      150.0 {heat(b, 150.0):.8g}", f"      900.0 {heat(b, 900.0):.8g}",
                   "    End", "End"]
     L.append("")
 
@@ -570,6 +620,28 @@ def find_elmer() -> str:
     except Exception:                                             # noqa: BLE001
         pass
     raise ThermalError("ElmerSolver not found: set the Elmer bin folder (Extract > Set Elmer Bin Directory)")
+
+
+def find_mpi(solver: str):
+    """(mpiexec, ElmerGrid, ElmerSolver_mpi) for a parallel run, or a str saying what is missing.
+    ElmerSolver_mpi and ElmerGrid sit beside ElmerSolver; mpiexec is Microsoft MPI's (MSMPI_BIN, PATH, the
+    default install folder)."""
+    d = os.path.dirname(solver)
+    smpi, grid = os.path.join(d, "ElmerSolver_mpi.exe"), os.path.join(d, "ElmerGrid.exe")
+    mpx = None
+    for p in (os.path.join(os.environ.get("MSMPI_BIN", ""), "mpiexec.exe") if os.environ.get("MSMPI_BIN") else None,
+              shutil.which("mpiexec"), r"C:\Program Files\Microsoft MPI\Bin\mpiexec.exe"):
+        if p and os.path.exists(p):
+            mpx = p
+            break
+    missing = [n for n, p in (("ElmerSolver_mpi.exe (in the Elmer bin folder)", smpi if os.path.exists(smpi) else None),
+                              ("ElmerGrid.exe (in the Elmer bin folder)", grid if os.path.exists(grid) else None),
+                              ("mpiexec.exe (Microsoft MPI)", mpx)) if not p]
+    return ", ".join(missing) if missing else (mpx, grid, smpi)
+
+
+def max_cores() -> int:
+    return max(1, os.cpu_count() or 1)
 
 
 # ------------------------------------------------------------------ progress
@@ -657,15 +729,40 @@ class ElmerProgress:
         return self.frac, f"temperature iteration {self.k} of ~{self.n_est}: {self.phase}"
 
 
-def run_elmer(case_dir: str, log=print, nl_max: int = 60) -> None:
+def run_elmer(case_dir: str, log=print, nl_max: int = 60, n_cores: int = 1) -> None:
+    """ElmerSolver on case.sif. n_cores > 1: ElmerGrid splits the mesh into n_cores parts (METIS, by elements;
+    mesh\\partitioning.<n>) and mpiexec runs ElmerSolver_mpi on them; the result is then thermal_t0001.pvtu with
+    one .vtu per part. Same equations and tolerances: the temperatures agree with the serial solve (2e-7 K on
+    the test board); the per-part ILU0 preconditioner is weaker, so the linear solve needs a few more steps."""
     exe = find_elmer()
     t0 = time.time()
-    env = dict(os.environ, GFORTRAN_UNBUFFERED_PRECONNECTED="y")   # Elmer's output line by line, not in blocks
+    env = dict(os.environ, GFORTRAN_UNBUFFERED_PRECONNECTED="y",   # Elmer's output line by line, not in blocks
+               OMP_NUM_THREADS="1")                                 # one thread per MPI part
+    n = max(1, min(int(n_cores or 1), max_cores()))
+    cmd = [exe, "case.sif"]
+    if n > 1:
+        mpi = find_mpi(exe)
+        if isinstance(mpi, str):
+            log(f"Parallel run not possible (missing: {mpi}); ElmerSolver runs on one core")
+            n = 1
+        else:
+            mpx, grid, smpi = mpi
+            progress(P_ELMER, f"ElmerGrid: splitting the mesh into {n} parts")
+            r = subprocess.run([grid, "2", "2", "mesh", "-partdual", "-metiskway", str(n)], cwd=case_dir,
+                               capture_output=True, text=True, errors="replace")
+            with open(os.path.join(case_dir, "elmergrid.log"), "w") as fh:
+                fh.write(r.stdout + r.stderr)
+            if r.returncode != 0 or not os.path.isdir(os.path.join(case_dir, "mesh", f"partitioning.{n}")):
+                raise ThermalError(f"ElmerGrid could not split the mesh into {n} parts (exit {r.returncode}):\n"
+                                   + (r.stdout + r.stderr)[-1500:])
+            cmd = [mpx, "-n", str(n), smpi, "case.sif"]
+    log(f"ElmerSolver on {n} core{'s' if n > 1 else ''}" + (" (mesh split in parts, MPI)" if n > 1 else ""))
+    who = "ElmerSolver" if n == 1 else f"ElmerSolver on {n} cores"
     prog = ElmerProgress(nl_max=nl_max)
     progress(P_ELMER, "ElmerSolver: reading the mesh")
     last = 0.0
     with open(os.path.join(case_dir, "elmer.log"), "w") as fh:
-        p = subprocess.Popen([exe, "case.sif"], cwd=case_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        p = subprocess.Popen(cmd, cwd=case_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, errors="replace", bufsize=1, env=env)
         for line in p.stdout:                       # text mode: a '\r' of the assembly dots ends a line too
             fh.write(line)
@@ -680,7 +777,7 @@ def run_elmer(case_dir: str, log=print, nl_max: int = 60) -> None:
             f, txt = got
             el = now - t0
             eta = f", about {_fmt_s(el * (1 - f) / f)} left" if f > 0.05 else ""
-            progress(P_ELMER + (P_POST - P_ELMER) * f, f"ElmerSolver ({_fmt_s(el)}{eta}): {txt}")
+            progress(P_ELMER + (P_POST - P_ELMER) * f, f"{who} ({_fmt_s(el)}{eta}): {txt}")
         r_code = p.wait()
     txt = open(os.path.join(case_dir, "elmer.log"), errors="replace").read()
     if r_code != 0 or "ALL DONE" not in txt:
@@ -693,7 +790,12 @@ def run_elmer(case_dir: str, log=print, nl_max: int = 60) -> None:
 def post(m: dict, e: dict, s: ThermalSettings, case_dir: str, out_dir: str, log=print) -> dict:
     import glob
     import pyvista as pv
-    vtus = sorted(glob.glob(os.path.join(case_dir, "**", "thermal*.vtu"), recursive=True), key=os.path.getmtime)
+    import re
+    # the newest result: thermal_t0001.vtu (one core) or thermal_t0001.pvtu (parallel; its parts are
+    # thermal_<n>np<k>_t0001.vtu, read through the .pvtu)
+    vtus = [f for f in glob.glob(os.path.join(case_dir, "**", "thermal*.*vtu"), recursive=True)
+            if f.endswith(".pvtu") or (f.endswith(".vtu") and not re.search(r"_\d+np\d+_", os.path.basename(f)))]
+    vtus.sort(key=os.path.getmtime)
     if not vtus:
         raise ThermalError("Elmer wrote no result file")
     g = pv.read(vtus[-1])
@@ -701,13 +803,12 @@ def post(m: dict, e: dict, s: ThermalSettings, case_dir: str, out_dir: str, log=
     pts = np.asarray(g.points)
     if len(pts) == len(e["nodes"]) and np.abs(pts - e["nodes"]).max() < 1e-9:
         Tn = T
-    else:
+    else:                                   # other node order, or the parts of a parallel run (shared nodes twice)
         from scipy.spatial import cKDTree
         d, ix = cKDTree(pts).query(e["nodes"])
         if d.max() > 1e-8:
             raise ThermalError("cannot match Elmer's nodes to the mesh")
-        Tn = np.empty(len(e["nodes"]))
-        Tn[ix] = T
+        Tn = T[ix]
     Tn_c = Tn - K0
     # node temperature on the grid -> cell temperature (mean of its 8 nodes)
     xe, ye, ze = m["xe"], m["ye"], m["ze"]
@@ -726,7 +827,7 @@ def post(m: dict, e: dict, s: ThermalSettings, case_dir: str, out_dir: str, log=
 
     # heat balance: generated (with the temperature scaling) vs leaving through the surfaces
     sc = (1 + ALPHA_CU * (Tc - 20)) / (1 + ALPHA_CU * (m["t_op"] - 20)) if s.scale_loss_with_t else np.ones_like(Tc)
-    q_gen = float(np.nansum(m["P"] * sc))
+    q_gen = float(np.nansum(m["P_cu"] * sc) + m["P_parts"].sum())
     ta, ths = e["ta"], e["ths"]
     out = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0}
     for tag, nds, area in e["face_info"]:
@@ -748,8 +849,8 @@ def post(m: dict, e: dict, s: ThermalSettings, case_dir: str, out_dir: str, log=
     q_out = sum(out.values())
 
     # where the loss is: cells with a source
-    src = (m["P"] > 0) & ex
-    w = m["P"][src]
+    src = (m["P_cu"] > 0) & ex                             # the net's copper (its own loss)
+    w = m["P_cu"][src]
     i_max = np.nanargmax(np.where(ex, Tc, -np.inf))
     a, b, c = np.unravel_index(i_max, Tc.shape)
     xc = 0.5 * (xe[:-1] + xe[1:]); yc = 0.5 * (ye[:-1] + ye[1:]); zc = 0.5 * (ze[:-1] + ze[1:])
@@ -762,13 +863,14 @@ def post(m: dict, e: dict, s: ThermalSettings, case_dir: str, out_dir: str, log=
         sel = src[:, :, iz]
         if sel.any():
             t_l = Tc[:, :, iz][sel]
-            per_layer[f"L{Lno}"] = dict(max=float(t_l.max()), mean=float(np.average(t_l, weights=m["P"][:, :, iz][sel])))
+            per_layer[f"L{Lno}"] = dict(max=float(t_l.max()), mean=float(np.average(t_l, weights=m["P_cu"][:, :, iz][sel])))
     summary = dict(
         t_amb_c=s.t_amb_c, t_max_c=float(np.nanmax(Tc)), t_max_at_mm=[float(xc[a]), float(yc[b]), float(zc[c])],
         t_max_layer=zc_layer.get(c), t_net_max_c=float(Tc[src].max()), t_net_mean_c=float(np.average(Tc[src], weights=w)),
         t_board_mean_c=float(np.average(Tc[ex], weights=vol[ex])), per_layer=per_layer, q_gen_W=q_gen, q_out_W=q_out,
         q_out_by=dict(top=out[1], bottom=out[2], edges=out[3], heatsink=out[4]), loss_op_W=m["p_total"], op_dir=m.get("op_dir", ""),
-        t_op_c=m["t_op"], settings=asdict(s), areas_m2=dict(top=e["tags_area"][1], bottom=e["tags_area"][2],
+        t_op_c=m["t_op"], settings=asdict(s), parts_loss_W=float(m["p_parts_op"]),
+        parts_heat_W=float(m["P_parts"].sum()), board_loss_W=float(m["P_cu"].sum()), areas_m2=dict(top=e["tags_area"][1], bottom=e["tags_area"][2],
                                                             edges=e["tags_area"][3], heatsink=e["tags_area"][4]),
         h_heatsink=e["h_hs"], L_char_mm=dict(horizontal=e["L_h"] * 1e3, vertical=e["L_v"] * 1e3),
         grid=dict(nx=nx, ny=ny, nz=nz, cells=int(ex.sum()), nodes=e["n_nodes"], bodies=len(m["bodies"])))
@@ -955,6 +1057,10 @@ def report_text(s: dict) -> str:
          f"{s['q_out_by']['heatsink'] * 1e3:.1f}); balance {100 * (s['q_out_W'] / s['q_gen_W'] - 1):+.2f} %",
          f"Grid {s['grid']['nx']} x {s['grid']['ny']} x {s['grid']['nz']}, {s['grid']['cells']} cells on the board, "
          f"{s['grid']['bodies']} property classes"]
+    if s.get("parts_loss_W"):
+        L.insert(2, f"Parts (component blocks and their leads): {s['parts_loss_W'] * 1e3:.1f} mW of the operating "
+                    f"point's loss, " + ("put into the board under their leads" if s.get("parts_heat_W")
+                                         else "left out (board copper only)"))
     if abs(s["t_net_mean_c"] - s["t_op_c"]) > 10:
         L.append(f"NOTE: the copper is at about {s['t_net_mean_c']:.0f} degC, the operating point was solved at "
                  f"{s['t_op_c']:g} degC: solve the operating point again at about {s['t_net_mean_c']:.0f} degC for a "
@@ -994,8 +1100,8 @@ def figures(m, Tc, summary, out_dir):
         cu = m["cu_frac"][Lno - 1][i0:i1, j0:j1].T
         xc = 0.5 * (xe[i0:i1] + xe[i0 + 1:i1 + 1]); yc = 0.5 * (ye[j0:j1] + ye[j0 + 1:j1 + 1])
         ax.contour(xc, yc, cu, levels=[0.5], colors="#191919", linewidths=0.4)
-        src = m["P"][i0:i1, j0:j1, iz].T > 0
-        tl = Tc[i0:i1, j0:j1, iz][m["P"][i0:i1, j0:j1, iz] > 0]
+        src = m["P_cu"][i0:i1, j0:j1, iz].T > 0
+        tl = Tc[i0:i1, j0:j1, iz][m["P_cu"][i0:i1, j0:j1, iz] > 0]
         ax.set_title(f"L{Lno}" + (f"   net copper max {tl.max():.1f} \u00b0C" if len(tl) else ""), fontsize=9, loc="left")
         ax.set_aspect("equal")
     for k in range(n, nrow * ncol):
@@ -1056,7 +1162,7 @@ def run(cfg: dict, log=print, post_only: bool = False) -> dict:
     if post_only:
         log("post-processing only: using the Elmer result already in the case folder")
     else:
-        run_elmer(case_dir, log, nl_max=s.max_nonlinear)
+        run_elmer(case_dir, log, nl_max=s.max_nonlinear, n_cores=s.n_cores)
     progress(P_POST, "Results: temperature maps, ParaView files and report")
     out = post(m, e, s, case_dir, res_dir, log)
     progress(1.0, "Done")
