@@ -15,7 +15,8 @@ import time
 
 from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPalette
-from PySide6.QtWidgets import QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QProgressBar, QSizePolicy,
+                               QVBoxLayout, QWidget)
 
 try:
     import psutil
@@ -192,6 +193,15 @@ class BusyDialog(QDialog):
         self.text = QLabel(text)
         self.text.setWordWrap(True)
         lay.addWidget(self.text)
+        self.bar = QProgressBar(self)                  # shown once the job reports progress (set_progress)
+        self.bar.setRange(0, 1000)
+        self.bar.setFormat("%p %")
+        self.bar.hide()
+        lay.addWidget(self.bar)
+        self.detail = QLabel("")
+        self.detail.setWordWrap(True)
+        self.detail.hide()
+        lay.addWidget(self.detail)
         self.strip = ActivityStrip(self)
         lay.addWidget(self.strip)
         if cancel_text:
@@ -217,6 +227,14 @@ class BusyDialog(QDialog):
 
     def setLabelText(self, text: str):
         self.text.setText(text)
+
+    def set_progress(self, frac: float, detail: str = None):
+        """Overall progress 0..1 (never goes back) and an optional line of detail under the bar."""
+        self.bar.show()
+        self.bar.setValue(max(self.bar.value(), int(round(1000 * min(max(frac, 0.0), 1.0)))))
+        if detail is not None:
+            self.detail.setText(detail)
+            self.detail.show()
 
     def attach(self, pid: int):
         self.strip.attach(pid)

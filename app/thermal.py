@@ -572,14 +572,119 @@ def find_elmer() -> str:
     raise ThermalError("ElmerSolver not found: set the Elmer bin folder (Extract > Set Elmer Bin Directory)")
 
 
-def run_elmer(case_dir: str, log=print) -> None:
+# ------------------------------------------------------------------ progress
+# The thermal run prints 'PROGRESS <0..1> <text>' lines; the main window turns them into its progress bar
+# (and keeps them out of run.log). Shares of the whole run: model 0-4 %, Elmer files 4-6 %, ElmerSolver
+# 6-96 %, maps and report 96-100 %.
+P_BUILD, P_WRITE, P_ELMER, P_POST = 0.0, 0.04, 0.06, 0.96
+
+
+def progress(frac: float, text: str) -> None:
+    print(f"PROGRESS {min(max(frac, 0.0), 1.0):.4f} {text}", flush=True)
+
+
+def _fmt_s(t: float) -> str:
+    t = max(0.0, t)
+    return f"{t / 60:.0f} min" if t >= 90 else f"{t:.0f} s"
+
+
+class ElmerProgress:
+    """Progress of ElmerSolver's steady heat solve from its output lines. Every temperature (nonlinear)
+    iteration = assembly (~10 %) + the linear solve, whose residual falls (on a log scale) from its first
+    printed value to the linear tolerance. The number of iterations needed comes from how fast the relative
+    change falls towards the nonlinear tolerance (geometric extrapolation; 5 assumed at the start)."""
+    import re as _re
+    _it = _re.compile(r"TEMPERATURE ITERATION\s+(\d+)")
+    _asm = _re.compile(r"^:\s*\.*\s*(\d+)%")
+    _res = _re.compile(r"^\s*(\d+)\s+([0-9.]+E[+-]?\d+)\s*$")
+    _chg = _re.compile(r"ComputeChange: NS \(ITER=(\d+)\).*?\(\s*[0-9.E+-]+\s+([0-9.E+-]+)\s*\)")
+
+    def __init__(self, lin_tol: float = 1e-10, nl_tol: float = 1e-6, nl_max: int = 60, guess: int = 5):
+        self.lin_tol, self.nl_tol, self.nl_max = lin_tol, nl_tol, nl_max
+        self.k, self.n_est, self.within = 0, guess, 0.0
+        self.r_first, self.r = None, None
+        self.changes = {}
+        self.phase = "starting"
+        self.frac = 0.0
+
+    def feed(self, line: str):
+        """Returns (fraction of the Elmer solve 0..1, text) when the line moved it, else None."""
+        m = self._it.search(line)
+        if m:
+            self.k = int(m.group(1))
+            self.n_est = max(self.n_est, self.k)
+            self.within, self.r_first, self.r, self.phase = 0.0, None, None, "assembling the matrix"
+            return self._out()
+        if self.k == 0:
+            return None
+        m = self._asm.match(line)
+        if m:
+            self.within = max(self.within, 0.1 * int(m.group(1)) / 100.0)
+            self.phase = f"assembling the matrix ({m.group(1)} %)"
+            return self._out()
+        m = self._res.match(line)
+        if m:
+            r = float(m.group(2))
+            if r <= 0:
+                return None
+            if self.r_first is None:
+                self.r_first = max(r, self.lin_tol * 10)
+            self.r = r
+            span = math.log10(self.r_first) - math.log10(self.lin_tol)
+            done = (math.log10(self.r_first) - math.log10(max(r, self.lin_tol))) / span if span > 0 else 1.0
+            self.within = max(self.within, 0.1 + 0.88 * min(max(done, 0.0), 1.0))
+            self.phase = (f"linear solve, {m.group(1)} steps, residual {r:.1e} (target {self.lin_tol:.0e})")
+            return self._out()
+        m = self._chg.search(line)
+        if m:
+            k, c = int(m.group(1)), float(m.group(2))
+            self.changes[k] = c
+            self.within = 1.0
+            if c <= self.nl_tol:
+                self.n_est = k
+            elif k >= 2:
+                prev = self.changes.get(k - 1)
+                ratio = c / prev if (prev and k >= 3 and 0 < c < prev) else 0.05   # iteration 1 always says 2.0
+                rem = math.ceil(math.log(self.nl_tol / c) / math.log(ratio)) if ratio < 1 else self.nl_max
+                self.n_est = min(self.nl_max, max(k + 1, k + rem))
+            self.phase = f"iteration done, change {c:.1e} (converged below {self.nl_tol:.0e})"
+            return self._out()
+        return None
+
+    def _out(self):
+        f = (self.k - 1 + self.within) / max(self.n_est, 1)
+        self.frac = max(self.frac, min(f, 0.999))
+        return self.frac, f"temperature iteration {self.k} of ~{self.n_est}: {self.phase}"
+
+
+def run_elmer(case_dir: str, log=print, nl_max: int = 60) -> None:
     exe = find_elmer()
     t0 = time.time()
+    env = dict(os.environ, GFORTRAN_UNBUFFERED_PRECONNECTED="y")   # Elmer's output line by line, not in blocks
+    prog = ElmerProgress(nl_max=nl_max)
+    progress(P_ELMER, "ElmerSolver: reading the mesh")
+    last = 0.0
     with open(os.path.join(case_dir, "elmer.log"), "w") as fh:
-        r = subprocess.run([exe, "case.sif"], cwd=case_dir, stdout=fh, stderr=subprocess.STDOUT)
+        p = subprocess.Popen([exe, "case.sif"], cwd=case_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, errors="replace", bufsize=1, env=env)
+        for line in p.stdout:                       # text mode: a '\r' of the assembly dots ends a line too
+            fh.write(line)
+            fh.flush()
+            got = prog.feed(line)
+            if got is None:
+                continue
+            now = time.time()
+            if now - last < 0.5 and "ITERATION" not in line:
+                continue
+            last = now
+            f, txt = got
+            el = now - t0
+            eta = f", about {_fmt_s(el * (1 - f) / f)} left" if f > 0.05 else ""
+            progress(P_ELMER + (P_POST - P_ELMER) * f, f"ElmerSolver ({_fmt_s(el)}{eta}): {txt}")
+        r_code = p.wait()
     txt = open(os.path.join(case_dir, "elmer.log"), errors="replace").read()
-    if r.returncode != 0 or "ALL DONE" not in txt:
-        raise ThermalError(f"ElmerSolver failed (exit {r.returncode}); see {os.path.join(case_dir, 'elmer.log')}:\n"
+    if r_code != 0 or "ALL DONE" not in txt:
+        raise ThermalError(f"ElmerSolver failed (exit {r_code}); see {os.path.join(case_dir, 'elmer.log')}:\n"
                            + txt[-1500:])
     log(f"Elmer solved in {time.time() - t0:.0f} s")
 
@@ -692,6 +797,17 @@ def post(m: dict, e: dict, s: ThermalSettings, case_dir: str, out_dir: str, log=
     return summary
 
 
+def refresh_paraview_script(out_dir: str) -> str:
+    """Write open_in_paraview.py again for a finished case (e.g. one made with an older version of the
+    script), from thermal_summary.json and the layer numbers in thermal_grid.vtr. Returns its path."""
+    import pyvista as pv
+    with open(os.path.join(out_dir, "thermal_summary.json"), encoding="utf-8") as fh:
+        summary = json.load(fh)
+    g = pv.read(os.path.join(out_dir, "thermal_grid.vtr"))
+    layers = sorted(int(v) for v in np.unique(np.asarray(g.cell_data["layer"])) if v > 0)
+    return write_paraview_script(out_dir, summary, layers)
+
+
 def write_paraview_script(out_dir: str, summary: dict, layers: list) -> str:
     """open_in_paraview.py next to thermal_grid.vtr (paraview --script=open_in_paraview.py)."""
     st = summary["settings"]
@@ -717,11 +833,15 @@ def write_paraview_script(out_dir: str, summary: dict, layers: list) -> str:
 PV_TEMPLATE = """# Generated by PCBParasiticExtractor (board temperature). Open with:  paraview --script=open_in_paraview.py
 #
 # Pipeline browser (left), click the eye icons to choose what is shown:
-#   board (z x10)  the whole board, 3D, thickness exaggerated 10 x (shown)
-#   L1 (top) ...   one copper layer each (all nets' copper and the dielectric share of its cells), seen from
-#                  above: show one at a time for the temperature map of that layer (hidden)
-#   isotherms      surfaces of equal temperature through the board (hidden)
-# Colour: T_C (degC), cell values. Other arrays in the colour list: heat_W_per_mm3 (the loss), k_xy, k_z.
+#   board (z x10)        the whole board, 3D, thickness exaggerated 10 x, temperature interpolated between the
+#                        cell centres (smooth; shown)
+#   L1 (top) ...         one copper layer each (all nets' copper and the dielectric share of its cells), seen
+#                        from above, smooth: show one at a time for the temperature map of that layer (hidden)
+#   isotherms            surfaces of equal temperature through the board (hidden)
+#   raw cells: ...       the same, one flat colour per cell = exactly what was solved (hidden): the cells are
+#                        fine (the 'Fine cell' setting) around the net with the loss and grow towards the edge
+# Colour: T_C (degC). The smooth view averages neighbouring cells, so its brightest spot is a little below the
+# hottest cell in the title. Other arrays (raw cells): heat_W_per_mm3 (the loss), k_xy, k_z, layer.
 # Coordinates in mm, as in the Gerbers. Elmer's own result (node temperature in K) is elmer/mesh/thermal_t0001.vtu.
 import os
 from paraview.simple import *
@@ -740,14 +860,36 @@ board.Scalars = ["CELLS", "on_board"]
 board.LowerThreshold = 1
 board.UpperThreshold = 1
 board.ThresholdMethod = "Between"
-tr = Transform(registrationName="board (z x10)", Input=board)
-tr.Transform = "Transform"
-tr.Transform.Scale = [1.0, 1.0, 10.0]
+
+
+def smooth(name, inp):
+    # cell values -> node values (average of the cells around each node), only from the cells given: the board
+    # (no empty space beyond the edge), or one layer (no mixing with the layers above and below)
+    c2p = CellDatatoPointData(registrationName=name, Input=inp)
+    c2p.ProcessAllArrays = 0
+    c2p.CellDataArraytoprocess = ["T_C"]
+    c2p.PassCellData = 1
+    return c2p
+
+
+def z10(name, inp):
+    t = Transform(registrationName=name, Input=inp)
+    t.Transform = "Transform"
+    t.Transform.Scale = [1.0, 1.0, 10.0]
+    return t
+
+
+raw = z10("raw cells: board (z x10)", board)
+dr = Show(raw, view)
+ColorBy(dr, ("CELLS", "T_C"))
+Hide(raw, view)
+tr = z10("board (z x10)", smooth("board, smooth", board))
 d = Show(tr, view)
-ColorBy(d, ("CELLS", "T_C"))
+ColorBy(d, ("POINTS", "T_C"))
+d.InterpolateScalarsBeforeMapping = 1
 for k in LAYERS:
     tag = " (top)" if k == LAYERS[0] else (" (bottom)" if k == LAYERS[-1] else "")
-    th = Threshold(registrationName=f"L{k}{tag}", Input=board)
+    th = Threshold(registrationName=f"raw cells: L{k}{tag}", Input=board)
     th.Scalars = ["CELLS", "layer"]
     th.LowerThreshold = k
     th.UpperThreshold = k
@@ -755,16 +897,17 @@ for k in LAYERS:
     dl = Show(th, view)
     ColorBy(dl, ("CELLS", "T_C"))
     Hide(th, view)
-pts = CellDatatoPointData(registrationName="T at nodes", Input=tr)
-pts.ProcessAllArrays = 0
-pts.CellDataArraytoprocess = ["T_C"]
-iso = Contour(registrationName="isotherms", Input=pts)
+    sm = smooth(f"L{k}{tag}", th)
+    ds = Show(sm, view)
+    ColorBy(ds, ("POINTS", "T_C"))
+    ds.InterpolateScalarsBeforeMapping = 1
+    Hide(sm, view)
+iso = Contour(registrationName="isotherms", Input=tr)
 iso.ContourBy = ["POINTS", "T_C"]
 iso.Isosurfaces = [T_MIN + f * (T_MAX - T_MIN) for f in (0.25, 0.5, 0.75, 0.9)]
 di = Show(iso, view)
 ColorBy(di, ("POINTS", "T_C"))
 Hide(iso, view)
-Hide(pts, view)
 
 lut = GetColorTransferFunction("T_C")
 lut.ApplyPreset("Inferno (matplotlib)", True)
@@ -905,14 +1048,19 @@ def run(cfg: dict, log=print, post_only: bool = False) -> dict:
         os.makedirs(d, exist_ok=True)
     with open(os.path.join(out_dir, "thermal_settings.json"), "w") as fh:
         json.dump(dict(cfg, out_dir=out_dir, layout=lay, settings=asdict(s)), fh, indent=1)
+    progress(P_BUILD, "Building the thermal model (fab files, grid, losses)")
     m = build(op_dir, cfg["fab_dir"], s, log)
     m["op_dir"] = op_dir
+    progress(P_WRITE, "Writing the Elmer mesh and case")
     e = write_elmer(m, s, case_dir, log)
     if post_only:
         log("post-processing only: using the Elmer result already in the case folder")
     else:
-        run_elmer(case_dir, log)
-    return post(m, e, s, case_dir, res_dir, log)
+        run_elmer(case_dir, log, nl_max=s.max_nonlinear)
+    progress(P_POST, "Results: temperature maps, ParaView files and report")
+    out = post(m, e, s, case_dir, res_dir, log)
+    progress(1.0, "Done")
+    return out
 
 
 def main(argv=None):

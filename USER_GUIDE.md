@@ -673,7 +673,11 @@ terminal modelling at the connector and grid).
 computes the steady-state temperature of the board caused by that loss, first for a board in still air
 and, if you tick *Heatsink*, with a thermal resistance from part of the board surface to a heatsink.
 Elmer's HeatSolver does the solve (one run at a time; it needs a few GB of memory and a few minutes to
-tens of minutes).
+tens of minutes). While it runs, a progress bar shows the whole run (model 0–4 %, Elmer files 4–6 %, ElmerSolver
+6–96 %, maps and report 96–100 %). Under it: the temperature iteration (*n of ~N*; N is estimated from how fast
+the change between iterations falls towards 10⁻⁶, about 5 for a board in still air), the linear solver's
+residual on its way to 10⁻¹⁰, the time so far and an estimate of the time left (it settles after the first
+iteration). *Stop* ends ElmerSolver too.
 
 **What is modelled.**
 - **The whole board** inside its outline (the rout path in the drill files, or an outline Gerber), not

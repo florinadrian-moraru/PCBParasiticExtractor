@@ -103,6 +103,22 @@ class StackupDialog(QDialog):
         return out
 
 
+def _kill_tree(proc) -> None:
+    """Kill a QProcess and everything it started (e.g. ElmerSolver under python -m app.thermal)."""
+    try:
+        import psutil
+        root = psutil.Process(int(proc.processId()))
+        for ch in root.children(recursive=True):
+            try:
+                ch.kill()
+            except psutil.Error:
+                pass
+    except Exception:                                    # noqa: BLE001 -- psutil missing / already gone
+        pass
+    proc.kill()
+    proc.waitForFinished(3000)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1467,7 +1483,26 @@ class MainWindow(QMainWindow):
         from .busy import BusyDialog
         wait = BusyDialog("Building the thermal model ...", "Stop", self, "Board temperature")
         wait.show()
-        log = []
+        log, pending = [], ""
+
+        def take(chunk: str, final: bool = False):
+            """Split the output into PROGRESS lines (-> the bar) and the log (-> the label and run.log)."""
+            nonlocal pending
+            pending += chunk
+            lines = pending.split("\n")
+            pending = "" if final else lines.pop()
+            for ln in lines:
+                ln = ln.rstrip("\r")
+                if ln.startswith("PROGRESS "):
+                    parts = ln.split(" ", 2)
+                    try:
+                        wait.set_progress(float(parts[1]), parts[2] if len(parts) > 2 else "")
+                    except ValueError:
+                        pass
+                elif ln.strip():
+                    log.append(ln + "\n")
+                    wait.setLabelText(ln[:160])
+
         proc.start(sys.executable, ["-W", "ignore", "-m", "app.thermal", cfg_path])
         wait.attach(proc.processId())
         while not proc.waitForFinished(200):
@@ -1475,18 +1510,13 @@ class MainWindow(QMainWindow):
             chunk = bytes(proc.readAll()).decode("utf-8", "replace")
             if chunk:
                 wait.output_seen()
-                log.append(chunk)
-                last = "".join(log).strip().splitlines()[-1:]
-                if last:
-                    wait.setLabelText(last[0][:120] + ("\n(Elmer is solving: a few minutes)"
-                                                       if "boundary faces" in last[0] else ""))
+                take(chunk)
             if wait.wasCanceled():
-                proc.kill()
-                proc.waitForFinished(3000)
+                _kill_tree(proc)                         # ElmerSolver runs as a child: stop it too
                 wait.close()
                 self.statusBar().showMessage("Thermal run stopped")
                 return
-        log.append(bytes(proc.readAll()).decode("utf-8", "replace"))
+        take(bytes(proc.readAll()).decode("utf-8", "replace"), final=True)
         wait.close()
         text = "".join(log)
         with open(os.path.join(out_dir, "run.log"), "w", encoding="utf-8") as fh:
