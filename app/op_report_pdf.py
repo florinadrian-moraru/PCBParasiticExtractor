@@ -83,6 +83,7 @@ def load_result(folder: str) -> dict:
         ipk = {k: abs(complex(*v)) for k, v in cur.items()}
         rows.append(dict(f=h["f"], k=h["k"], dc=h["dc"], ipk=ipk, cu=h["copper_W"] * 1e3,
                          comp=h.get("components_W", 0.0) * 1e3, fed=h["input_W"] * 1e3,
+                         blk=h.get("components_block_W", h.get("components_W", 0.0)) * 1e3,
                          bal=100 * h["balance"], ok=h.get("ok", True), cond_warn=h.get("cond_warn", False)))
     single = len(driven) == 1
     i_rms = None
@@ -132,6 +133,8 @@ def load_result(folder: str) -> dict:
     return dict(
         folder=folder, name=os.path.basename(os.path.normpath(folder)), s=s, case=case, meta=c, rows=rows,
         total=total, comp_total=s.get("component_loss_W", 0.0) * 1e3, fed=s["input_power_W"] * 1e3,
+        comp_block=s.get("component_block_loss_W", s.get("component_loss_W", 0.0)) * 1e3,
+        bal_solver="component_block_loss_W" in s,
         driven=driven, refs=refs, label=label, terms=terms, single=single, i_rms=i_rms, ir_drop=ir_drop,
         R_eff=(total / i_rms ** 2) if (single and i_rms) else None, layers=layers, prof=prof, comps=comps,
         temp=float(s.get("copper_temp_c", case.get("copper_temp_c", 20.0))),
@@ -140,23 +143,36 @@ def load_result(folder: str) -> dict:
         cu_thick={f"L{i + 1}": L[2] for i, L in enumerate(cu_layers)}, n_cu=len(cu_layers),
         nets=list(case["net_domains"]), notes=s.get("notes", []),
         thermal=load_thermal(folder),
+        thermal_stale=load_thermal(folder, stale=True),
         bal_max=max((abs(r["bal"]) for r in rows if not r["dc"]), default=0.0),
         f0=s.get("f0") or min((r["f"] for r in rows if not r["dc"]), default=0.0))
 
 
-def load_thermal(folder: str) -> list:
+def load_thermal(folder: str, stale: bool = False) -> list:
     """Thermal cases (app.thermal) computed from this run: in the project's Thermal folder, or thermal_*
-    inside the run (earlier layout); still air first, then by age."""
+    inside the run (earlier layout); still air first, then by age. stale=True: the names of the cases left
+    out because they were computed before the parts' loss was handled (a run with component blocks whose
+    summary has no parts_loss_W: their loss sat as point sources in FR-4 above / below the board)."""
     from .layout import thermal_cases_for
-    out = []
+    try:
+        layers = json.load(open(os.path.join(folder, "case.json")))["case"]["grid"]["layers"]
+        has_parts = any(L[0].startswith("cmp") for L in layers)
+    except (OSError, ValueError, KeyError):
+        has_parts = False
+    out, old = [], []
     for case, res in thermal_cases_for(folder):
         try:
             t = json.load(open(os.path.join(res, "thermal_summary.json")))
         except (OSError, ValueError):
             continue
+        if has_parts and "parts_loss_W" not in t:
+            old.append(case)
+            continue
         t["dir"] = res
         t["case"] = case
         out.append(t)
+    if stale:
+        return old
     return sorted(out, key=lambda x: (bool(x["settings"].get("heatsink")), os.path.getmtime(x["dir"])))
 
 
@@ -474,9 +490,13 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
         body += (f"<tr class='tot'><td>Total</td>" + (f"<td class='n'>{d['i_rms']:.4g} rms</td>" if single else "")
                  + f"<td class='n'>{d['total']:.4g}</td><td class='n'>{d['comp_total']:.4g}</td><td class='n'>100 %</td>"
                  + (f"<td class='n'>{d['R_eff']:.4g} eff.</td><td></td>" if single else "")
-                 + f"<td class='n'>{100 * (d['fed'] / (d['total'] + d['comp_total']) - 1):.3f} %</td><td></td></tr>")
+                 + f"<td class='n'>{100 * (d['fed'] / (d['total'] + d['comp_block']) - 1):.3f} %</td><td></td></tr>")
         out.append("<h2>Loss per harmonic</h2><table>" + hdr + body + "</table>"
-                   "<p class='small'>Power balance = (power fed in &minus; losses) / losses; it should be about 0 %. "
+                   "<p class='small'>Power balance = (power fed in &minus; everything dissipated in the solve) / power fed "
+                   "in; it should be about 0 %. "
+                   + ("Components: each part's ESR &times; its current." if d["comp_total"] > 1e-6 else "")
+                   + (" (Earlier runs: the balance used that ESR loss, not what the component blocks dissipate.) "
+                      if d["comp_total"] > 1e-6 and not d["bal_solver"] else " ")
                    + ("R = 2P / I<sub>pk</sub><sup>2</sup> (copper + components); L = the partial inductance seen between "
                       "the terminals, which depends on the return path." if single else "") + "</p>")
     # ---- layers
@@ -559,6 +579,10 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
                    + "</table><p class='small'>The runs are compared as they are: check that the currents, terminals and "
                    "nets are the same before reading a difference as the effect of one change.</p>")
     # ---- thermal
+    if "thermal" in on and d.get("thermal_stale"):
+        out.append("<p class='small'>Thermal case(s) " + ", ".join(f"<code>{_e(c)}</code>" for c in d["thermal_stale"])
+                   + " left out: computed before the parts' own loss was handled (it was placed as point sources in "
+                   "the dielectric above and below the board); run them again.</p>")
     if "thermal" in on and d.get("thermal"):
         def cooling(t):
             st = t["settings"]
@@ -571,14 +595,22 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
                       + f", {st['hs_r_value']:g} {'K/W' if st['hs_r_mode'] == 'total' else 'K&middot;cm&sup2;/W'}"
                       + f" to {st['hs_temp_c'] if st['hs_temp_c'] is not None else st['t_amb_c']:g} &deg;C")
             return c
+
+        def parts(t):
+            if not t.get("parts_loss_W"):
+                return "&mdash;"
+            return (f"{t['parts_loss_W']:.2f} W, " + ("into the board under the leads" if t.get("parts_heat_W")
+                                                     else "left out"))
         th = d["thermal"]
         out.append("<div class='keep'><h2>Board temperature</h2><p>Steady state, from this operating point's loss alone "
                    "(Elmer HeatSolver over the whole board: copper of all nets, plated holes, natural convection and "
-                   "radiation on the surfaces). Other heat sources on the board are not included.</p>"
-                   "<table><tr><th>Case</th><th>Cooling</th><th>Ambient</th><th>Hottest</th><th>Net copper mean</th>"
+                   "radiation on the surfaces). Other heat sources on the board are not included. <i>Parts</i>: the loss of the "
+                   "parts placed in the operating point (component blocks with their leads, e.g. capacitor ESR) and "
+                   "where it went in the thermal model.</p>"
+                   "<table><tr><th>Case</th><th>Cooling</th><th>Parts</th><th>Ambient</th><th>Hottest</th><th>Net copper mean</th>"
                    "<th>Board mean</th><th>Heat out: air / heatsink</th><th>Balance</th></tr>"
                    + "".join(
-                       f"<tr><td><code>{_e(t['case'])}</code></td><td>{cooling(t)}</td><td>{t['t_amb_c']:g} &deg;C</td>"
+                       f"<tr><td><code>{_e(t['case'])}</code></td><td>{cooling(t)}</td><td>{parts(t)}</td><td>{t['t_amb_c']:g} &deg;C</td>"
                        f"<td><b>{t['t_max_c']:.1f} &deg;C</b>" + (f" (L{t['t_max_layer']})" if t.get("t_max_layer") else "")
                        + f"</td><td>{t['t_net_mean_c']:.1f} &deg;C</td><td>{t['t_board_mean_c']:.1f} &deg;C</td>"
                        f"<td>{(t['q_out_W'] - t['q_out_by']['heatsink']) * 1e3:.0f} / {t['q_out_by']['heatsink'] * 1e3:.0f} mW</td>"
@@ -596,8 +628,19 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
         bad = [r for r in rows if not r["ok"]]
         cw = [r for r in rows if r["cond_warn"]]
         out.append("<h2>Accuracy checks</h2><ul>"
-                   f"<li>Power balance: worst {d['bal_max']:.3f} % over the AC harmonics"
-                   + (" &mdash; fine." if d["bal_max"] < 0.5 else " &mdash; <b>more than 0.5 %: check the terminals.</b>") + "</li>"
+                   f"<li>Power balance (power fed in against everything dissipated in the solve): worst "
+                   f"{d['bal_max']:.3f} % over the AC harmonics"
+                   + (" &mdash; fine." if d["bal_max"] < 0.5 else " &mdash; <b>more than 0.5 %: check the terminals.</b>")
+                   + ("" if d["bal_solver"] or d["comp_total"] <= 1e-6 else
+                      " (This run's summary compares with each part's ESR loss instead of the blocks' dissipation, so "
+                      "with components the figure can be high although the solve is fine; post-process it again.)")
+                   + "</li>"
+                   + (f"<li>Components: {d['comp_total'] / 1e3:.3f} W from each part's ESR and current (the figure "
+                      f"reported), {d['comp_block'] / 1e3:.3f} W dissipated by the component blocks in the solve "
+                      f"({100 * (d['comp_block'] / d['comp_total'] - 1):+.1f} %). The difference is current circulating "
+                      f"across the wide blocks at high frequency (op_report.txt lists both per harmonic).</li>"
+                      if d["bal_solver"] and d["comp_total"] > 1e-6
+                      and abs(d["comp_block"] / d["comp_total"] - 1) > 0.01 else "")
                    + (f"<li><b>Not converged:</b> {', '.join(_hname(r) for r in bad)}.</li>" if bad else "")
                    + (f"<li>Ill-conditioned matrix (converged; trust it if the balance is about 0 %): "
                       f"{', '.join(_hname(r) for r in cw)}.</li>" if cw else "")
