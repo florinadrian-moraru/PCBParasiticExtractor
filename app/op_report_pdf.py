@@ -518,9 +518,11 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
         extra = (f" Half of the loss lies beyond s = {d['prof']['half_s']:.0f} mm; the peak is {d['prof']['peak']:.3g} mW/mm "
                  f"at s &asymp; {d['prof']['peak_s']:.0f} mm.") if d["prof"] else ""
         out.append(fig(os.path.join(op, "loss_profile.png"),
-                       "Loss per mm along the straight line from the driven terminal (s = 0) to the reference terminal, in "
-                       "0.5 mm bins, per layer and in total. For a bent path read s as the distance along the main "
-                       "direction, not as the arc length." + extra))
+                       "Right: loss per mm along the straight line from the driven terminal (s = 0) to the reference "
+                       "terminal, in 0.5 mm bins, per layer and in total. Every cell is projected onto that line, so s is "
+                       "not the length along a bent trace. Left: where each s lies on the board; the dashed lines join "
+                       "points of equal s, and the shaded strip (also shaded on the right) is the bin with the peak."
+                       + extra))
     # ---- current density
     if "current_density" in on:
         out.append("<h2>Current density</h2><table><tr><th>Where</th><th class='n'>rms</th><th class='n'>peak</th><th>At (mm)</th></tr>"
