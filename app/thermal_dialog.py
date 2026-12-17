@@ -7,12 +7,13 @@ import os
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
-    QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
-from .thermal import ThermalSettings
+from .thermal import ThermalSettings, max_cores
 
 _KEY = "thermal/last"
+DEFAULT_CORES = 8
 
 
 def _dspin(lo, hi, dec, step, val, tip=""):
@@ -114,6 +115,25 @@ class ThermalDialog(QDialog):
         self.scale_t = QCheckBox("Scale the loss with the local copper temperature (+0.393 %/K)")
         self.scale_t.setChecked(d.scale_loss_with_t)
         f.addRow("", self.scale_t)
+        self.parts = QComboBox()
+        self.parts.addItems(["into the board under their leads", "left out"])
+        self.parts.setCurrentIndex(1 if d.parts_heat == "none" else 0)
+        self.parts.setToolTip(
+            "Parts placed in the operating point (component blocks, e.g. capacitors with their ESR) have their own "
+            "loss, in the blocks above / below the board. Into the board: it enters the outer copper under the "
+            "part's leads (an SMD part sends most of its heat through its pads; a little pessimistic, as the part's "
+            "body also cools itself). Left out: the board copper's loss only. Runs without parts: no effect.")
+        f.addRow("Parts' own loss", self.parts)
+        self.cores = QSpinBox()
+        self.cores.setRange(1, max_cores())
+        # not saved yet: a default that pays off on most machines (memory hardly grows with the parts)
+        self.cores.setValue(min(d.n_cores, max_cores()) if "n_cores" in last else min(DEFAULT_CORES, max_cores()))
+        self.cores.setSuffix(f"  of {max_cores()}")
+        self.cores.setToolTip(
+            "ElmerSolver's cores: more than 1 splits the mesh into that many parts (ElmerGrid) and solves them in "
+            "parallel (ElmerSolver_mpi under Microsoft MPI's mpiexec). Same result; the time falls with the cores "
+            "up to a point (fine meshes: ~16-32 cores). 1 = the serial ElmerSolver.")
+        f.addRow("CPU cores (Elmer)", self.cores)
         lay.addWidget(g)
 
         self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -150,7 +170,8 @@ class ThermalDialog(QDialog):
             hs_r_mode="total" if self.hs_mode.currentIndex() == 1 else "specific", hs_r_value=self.hs_r.value(),
             hs_temp_c=self.hs_temp.value(), k_cu=self.k_cu.value(), k_fr4_xy=self.k_xy.value(),
             k_fr4_z=self.k_z.value(), via_plating_um=self.plating.value(), cell_fine_mm=self.cell.value(),
-            cell_max_mm=self.cmax.value(), scale_loss_with_t=self.scale_t.isChecked())
+            cell_max_mm=self.cmax.value(), scale_loss_with_t=self.scale_t.isChecked(), n_cores=self.cores.value(),
+            parts_heat="none" if self.parts.currentIndex() == 1 else "pads")
 
     def _accept(self):
         from .layout import op_results_dir
