@@ -283,6 +283,11 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
                     pad_check[t["name"]].append((complex(ip.sum()), it))
         cu_mask = part != 3
         p_cu = float((P[cu_mask] * wp).sum() * vol)
+        # what the component blocks dissipate in the solve. The balance checks the solve against this (power
+        # fed in = everything dissipated); p_comp (each part's ESR x its current) is the loss reported for the
+        # parts. The two differ where current circulates inside a wide block across its axis (eddy loops
+        # through the capacitive block at a few MHz: up to 2.3 x the ESR loss at 6.75 MHz on 32_AC_PROT).
+        p_blk = float((P[~cu_mask] * wp).sum() * vol)
         # PyPEEC's solution_ok = solver converged AND matrix condition below its tolerance. A capacitor at the
         # 1 Hz "DC" solve is nearly open, which alone can push the condition estimate past 1e15 although the
         # iterative solve converged (residual checked on the full system) and the power balances: report
@@ -290,8 +295,9 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
         converged = bool(sw.get("solver_status", {}).get("status", sw.get("solution_ok", True)))
         cond_warn = converged and not bool(sw.get("solution_ok", True))
         rows_h.append(dict(f=h["f"], k=h.get("k"), dc=dc, ok=converged, cond_warn=cond_warn,
-                           copper_W=p_cu, components_W=p_comp, input_W=s_in,
-                           balance=(s_in - p_cu - p_comp) / s_in if abs(s_in) > 1e-30 else 0.0,
+                           copper_W=p_cu, components_W=p_comp, components_block_W=p_blk, input_W=s_in,
+                           balance=(s_in - p_cu - p_blk) / s_in if abs(s_in) > 1e-30 else 0.0,
+                           balance_esr=(s_in - p_cu - p_comp) / s_in if abs(s_in) > 1e-30 else 0.0,
                            n_sys_eval=int(sw["solver_status"].get("n_sys_eval", 0))))
         if write_harmonics:
             g = base.copy()
@@ -439,6 +445,7 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
     summary = dict(
         f0=f0, harmonics=rows_h,
         copper_loss_W=float(loss[cu].sum() * vol), component_loss_W=float(sum(r["loss_W"] for r in comp_rows_out)),
+        component_block_loss_W=float(sum(r["components_block_W"] for r in rows_h)),
         input_power_W=float(sum(r["input_W"] for r in rows_h)),
         loss_by_net_W=by_net, loss_by_layer_W=by_layer,
         J_rms_max_A_per_mm2=float(jr[imax]), J_rms_max_at_mm=[float(v) for v in cen],
@@ -575,7 +582,11 @@ def report_text(s: dict) -> str:
         if e.get("coherence_min", 1.0) < 0.99:
             L.append(f"WARNING: the terminal currents change their ratio over the envelope (coherence "
                      f"{e['coherence_min']:.3f} at harmonic {e['coherence_worst_k']}): the loss is approximate.")
-    L.append(f"Component loss    {s['component_loss_W'] * 1e3:10.3f} mW")
+    L.append(f"Component loss    {s['component_loss_W'] * 1e3:10.3f} mW"
+             + (f"  (each part's ESR x its current; the component blocks dissipate "
+                f"{s['component_block_loss_W'] * 1e3:.3f} mW in the solve)"
+                if s.get("component_block_loss_W") and abs(s["component_block_loss_W"] - s["component_loss_W"])
+                > 0.01 * s["component_loss_W"] else ""))
     L.append(f"Power fed in      {s['input_power_W'] * 1e3:10.3f} mW   (check: = copper + components)")
     L.append(f"Max J rms         {s['J_rms_max_A_per_mm2']:10.3f} A/mm2 at ({s['J_rms_max_at_mm'][0]:.2f}, "
              f"{s['J_rms_max_at_mm'][1]:.2f}) mm  (board copper: not in via barrels or terminal pads / pins)")
@@ -591,10 +602,13 @@ def report_text(s: dict) -> str:
                  f"({s['J_rms_max_barrel_at_mm'][0]:.2f}, {s['J_rms_max_barrel_at_mm'][1]:.2f}) mm  (in the plating; "
                  f"ParaView field J_rms_real_A_per_mm2)")
     L.append("")
-    L.append("Per harmonic:      f (Hz)   copper mW  components mW   fed in mW  balance  solver passes")
+    blk = all("components_block_W" in r for r in s["harmonics"])
+    L.append("Per harmonic:      f (Hz)   copper mW  components mW" + ("  (in the blocks)" if blk else "")
+             + "   fed in mW  balance  solver passes")
     for r in s["harmonics"]:
         L.append(f"  {'DC' if r['dc'] else r['k'] or '':>4} {r['f']:14.6g} {r['copper_W'] * 1e3:11.4f} {r['components_W'] * 1e3:14.4f}"
-                 f" {r['input_W'] * 1e3:11.4f} {100 * r['balance']:7.3f} % {r['n_sys_eval']:6d}{'' if r['ok'] else '  NOT CONVERGED'}"
+                 + (f" {r['components_block_W'] * 1e3:16.4f}" if blk else "")
+                 + f" {r['input_W'] * 1e3:11.4f} {100 * r['balance']:7.3f} % {r['n_sys_eval']:6d}{'' if r['ok'] else '  NOT CONVERGED'}"
                  f"{'  (ill-conditioned matrix; converged - trust it if the balance is ~0 %)' if r.get('cond_warn') else ''}")
     L.append("")
     L.append("Copper loss by net:   " + ", ".join(f"{k}: {v * 1e3:.3f} mW" for k, v in s["loss_by_net_W"].items()))
