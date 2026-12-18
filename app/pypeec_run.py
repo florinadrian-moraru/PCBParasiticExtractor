@@ -93,6 +93,14 @@ def main() -> int:
         save()
         print(f"PEEC-RUN : grid {case.grid['nx']} x {case.grid['ny']} x {case.grid['nz']}, "
               f"{case.grid['used']} copper voxels, {len(case.problem['sweep_solver'])} sweeps", flush=True)
+        if case.grid.get("cropped_from") and meta.get("n_jobs_auto"):
+            # the dialog chose the parallel solves from the uncropped grid: a smaller grid fits more of them
+            from .pypeec_gen import pick_n_jobs
+            nj = pick_n_jobs(case, a.max_gb)
+            if nj > n_jobs:
+                print(f"PEEC-RUN : smaller grid after the crop: {nj} solves in parallel (was {max(1, n_jobs)})",
+                      flush=True)
+                n_jobs = nj
         t0 = time.time()
         sol = solve_case(case, vox, n_jobs)
         if case.mode == "op":

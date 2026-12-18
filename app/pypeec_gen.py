@@ -691,9 +691,15 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
         notes.append(f"Copper thickness: {max(1, s.nz_copper)} voxel(s) of {dz * 1000:.3g} um resolve the skin depth "
                      f"up to ~{f_z / 1e6:.3g} MHz (skin depth at fmax = {skin_depth_mm(max(freqs)) * math.sqrt(rho_cu / RHO_CU) * 1000:.1f} um). "
                      f"Above that the resistance is underestimated; raise nz_copper to push it up.")
-    notes.append(f"In the board plane a {s.cell_mm:g} mm cell resolves current crowding at conductor edges up to "
-                 f"~{f_xy / 1e6:.3g} MHz only; at higher frequency the edge share of the resistance rise is missed "
-                 f"(inductance is far less affected).")
+    if f_xy < max(freqs):
+        # measured on a 2-D cross-section (70 um copper, return 0.4 mm away), resistance vs an 11 um
+        # reference with 2 voxels through the copper: a 0.33 mm cell misses ~1 % at 0.5 MHz, ~3 % at
+        # 1 MHz, ~5 % at 2 MHz, ~8 % at 5 MHz (0.165 mm: about half of that). Inductance far less.
+        notes.append(f"In the board plane a {s.cell_mm:g} mm cell is coarser than the skin depth above "
+                     f"~{f_xy / 1e6:.2g} MHz: the crowding into the conductor edges and corners is only partly "
+                     f"resolved there, so the resistance comes out somewhat low at the high harmonics (a 0.33 mm "
+                     f"cell: about 3 % at 1 MHz, 8 % at 5 MHz on a 70 um layer; inductance far less affected). "
+                     f"The cells through the copper thickness matter more (see above).")
     if abs(s.copper_temp_c - 20.0) > 1e-9:
         notes.append(f"Copper at {s.copper_temp_c:g} degC: resistivity {rho_cu:.4g} ohm*m "
                      f"({rho_cu / RHO_CU:.3f} x the 20 degC value), in the copper, vias and terminal leads.")
@@ -821,6 +827,56 @@ def _conflict_names(case: PeecCase) -> str:
     return "; ".join(f"{label.get(a, a)} and {label.get(b, b)} ({n} cells)" for a, b, n in found[:8])
 
 
+CROP_GRID = True     # shrink the grid to the copper that is kept (tests set False to compare)
+
+
+def _crop_grid(vox: dict, dom: dict, nx: int, ny: int, nz: int, case: PeecCase) -> tuple[int, int]:
+    """Shrink the grid in x and y to the voxels still in use (after floating copper was dropped).
+
+    PyPEEC's FFT works on the whole grid (2 nx x 2 ny x 2 nz), empty cells included, so the copper of the
+    meshed nets that no terminal reaches still set the run time and memory although it was left out.
+    Cropping changes no voxel and no distance between voxels: the result is the same. z is kept (the
+    post-processing counts z from the bottom of the stack). Updates vox (n, s, c, domain_def,
+    component_def) and dom in place; returns the new (nx, ny)."""
+    import numpy as np
+    used = [v for v in dom.values() if len(v)]
+    if not used:
+        return nx, ny
+    allv = np.concatenate(used)
+    ix, iy = allv % nx, (allv // nx) % ny
+    x0, x1 = max(0, int(ix.min()) - 1), min(nx - 1, int(ix.max()) + 1)      # one empty cell of margin
+    y0, y1 = max(0, int(iy.min()) - 1), min(ny - 1, int(iy.max()) + 1)
+    nx2, ny2 = x1 - x0 + 1, y1 - y0 + 1
+    if nx2 * ny2 >= 0.95 * nx * ny:
+        return nx, ny
+
+    def remap(idx):
+        idx = np.asarray(idx, dtype=np.int64)
+        jx, jy, jz = idx % nx, (idx // nx) % ny, idx // (nx * ny)
+        inside = (jx >= x0) & (jx <= x1) & (jy >= y0) & (jy <= y1)
+        return ((jx - x0) + nx2 * (jy - y0) + nx2 * ny2 * jz)[inside]
+
+    for k in list(dom):
+        dom[k] = remap(dom[k])
+    vox["domain_def"] = {k: v for k, v in dom.items()}
+    if "component_def" in vox:                       # PyPEEC checks every connected group has a source
+        comps = [remap(c) for c in vox["component_def"]]
+        vox["component_def"] = [c for c in comps if len(c)]
+    d = np.asarray(vox["d"], float)
+    c = np.asarray(vox["c"], float)
+    org = c - np.array([nx, ny, nz]) * d / 2.0
+    lo = org + np.array([x0, y0, 0]) * d
+    n2 = np.array([nx2, ny2, nz])
+    vox["n"] = n2
+    vox["s"] = n2 * d
+    vox["c"] = lo + n2 * d / 2.0
+    case.grid["cropped_from"] = [nx, ny]
+    case.notes.append(f"Grid cropped to the copper that carries current: {nx} x {ny} -> {nx2} x {ny2} cells in "
+                      f"the board plane ({nx * ny / (nx2 * ny2):.1f}x fewer grid cells; same result, less time "
+                      f"and memory).")
+    return nx2, ny2
+
+
 def mesh_case(case: PeecCase):
     """Voxelize; drop copper not connected to any terminal; check that nets stayed separate and every
     net's terminals are connected; set the via resistivity from the voxel counts. Returns the PyPEEC
@@ -901,6 +957,8 @@ def mesh_case(case: PeecCase):
     if dropped:
         case.notes.append(f"{dropped} voxels of copper not connected to any port terminal were left out "
                           f"(floating copper has no defined potential).")
+    if CROP_GRID:
+        nx, ny = _crop_grid(vox, dom, nx, ny, nz, case)
     if case.mode == "op":
         # A reference terminal is a 0 V voltage source tied to EVERY voxel of its spot through a tiny
         # impedance. At AC the spot's voxels sit at slightly different induced potentials, and those stiff

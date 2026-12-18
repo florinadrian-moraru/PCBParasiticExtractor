@@ -711,7 +711,8 @@ class MainWindow(QMainWindow):
         if not out_dir:
             return
         run = PeecRunDialog(case, out_dir, n_jobs=dlg.n_jobs(), max_gb=dlg.max_gb_value(),
-                            export_fields=dlg.export_fields(), field_drives=dlg.field_drives(), parent=self)
+                            export_fields=dlg.export_fields(), field_drives=dlg.field_drives(), parent=self,
+                            extra_meta={"n_jobs_auto": dlg.jobs.value() == 0})
         ok = run.exec() == QDialog.Accepted
         res = run.result or {}
         if not ok:
@@ -1337,6 +1338,7 @@ class MainWindow(QMainWindow):
                 meta["op_generator"]["csv"] = name
             except OSError:
                 pass
+        meta["n_jobs_auto"] = True                         # chosen from memory; may rise after the grid crop
         run = PeecRunDialog(case, out_dir, n_jobs=dlg.n_jobs(), max_gb=dlg.max_gb_value(), parent=self,
                             extra_meta=meta)
         ok = run.exec() == QDialog.Accepted

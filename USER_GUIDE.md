@@ -412,6 +412,15 @@ skin depth through the copper and across the board, and anything that was left o
 the copper) — 6 high-frequency solves in 4.5 minutes. Memory is about 1 GB per million cells per parallel
 solve. The time per solve grows with frequency (about 20 solver passes at 100 kHz, up to about 100 at 100 MHz).
 
+**The grid is cropped to the copper that carries current.** The nets you select may have copper that no
+terminal reaches (islands, pours of the same net elsewhere on the board). That copper is left out of the
+solve, and the grid is then shrunk in x and y to the copper that is kept. PyPEEC's FFT works on the whole
+grid, empty cells included, so before this change the left-out copper still cost time. The result does not
+change (tested: identical to 13 digits); on a test with half the grid empty the solve took 403 s instead of
+659 s. The run log says `Grid cropped ... -> ... cells`. The estimate in the review is made before meshing,
+so it still shows the uncropped grid; with *automatic* parallel solves the run starts more of them when the
+cropped grid leaves room in memory.
+
 **The run window** shows progress (solves done of total), PyPEEC's log, and *Cancel*. At the end a table of
 R and L at the lowest and highest frequency appears, with the largest mismatch between Z[i][j] and Z[j][i]
 (a quality check; it should be far below 1 %). The folder also holds `case.json` (the problem) and
@@ -656,6 +665,24 @@ does not apply here. What does apply: the grid's skin-effect limit (§6.5: 1 vox
 up to ~3.5 MHz, enough for most converter ripple), copper at 25 °C (hot copper is 20–30 % more resistive),
 and component models at their own conditions (MLCC models are usually at 0 V DC bias: use the value at
 your operating voltage). DC is solved at 1 Hz.
+
+**Which cell for which frequency.** Measured on a 2-D cross-section of a 70 µm copper layer with its
+return 0.4 mm away (the XR800 stackup), against an 11 µm reference. Resistance error of the cell:
+
+| In-plane cell × voxels through 70 µm | 0.5 MHz | 1 MHz | 2 MHz | 5 MHz |
+|---|---|---|---|---|
+| 0.33 mm × 1 | −2 % | −7 % | −17 % | −42 % |
+| 0.33 mm × 2 | −1 % | −4 % | −9 % | −17 % |
+| 0.33 mm × 3 | −1 % | −3 % | −7 % | −11 % |
+| 0.165 mm × 3 | −0.5 % | −2 % | −4 % | −9 % |
+
+The voxels through the copper matter most; a finer in-plane cell gains little. Weighted by a real
+spectrum (125 kHz fundamental, 89 % of the copper loss below 1.25 MHz) the total copper loss came out
+5.5 % low with 0.33 mm × 1, 2.6 % with 0.33 mm × 2 and 1.1 % with 0.165 mm × 3 (about 6 × the cells).
+So for converter losses: **2 voxels through the copper, and an in-plane cell set by the narrowest
+trace and the clearances** (§6.5), not by the skin depth. The review's note on in-plane crowding
+states this. Harmonics above ~3 MHz usually carry a few % of the loss: *At most this many harmonics*
+(strongest first) trims the slow high-frequency solves at a small, reported cost.
 
 **How a component is modelled.** A block of voxels one cell above the board between the two pads, joined
 to them by solder two cells high, with air beneath. Along the part its resistivity gives exactly the
