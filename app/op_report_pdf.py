@@ -431,7 +431,13 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
                    + "".join(f"<th>{_e(L[0].replace('cu', 'Cu').replace('di', 'D'))}</th>" for L in st) + "</tr><tr><td>&micro;m</td>"
                    + "".join(f"<td>{L[3] * 1e3:.0f}</td>" for L in st) + "</tr></table>"
                    "<p class='small'>Cu0 is the top copper (L1). Dielectric layers are meshed in whole cells; the meshed "
-                   "thickness can differ slightly from the value shown.</p>")
+                   "thickness can differ slightly from the value shown."
+                   + (" cmpT / cmpT2 (above the top copper) and cmpB / cmpB2 (below the bottom copper) are not board "
+                      "layers: they hold the parts. The solder on each pad fills both (two cells high); the "
+                      "part's body (a block carrying its impedance) sits in cmpT2 / cmpB2 between the pads, with "
+                      "air in cmpT / cmpB beneath it, so the part touches the board only through its pads."
+                      if any(L[0].startswith("cmp") for L in st) else "")
+                   + "</p>")
         if case.get("components"):
             from .components import describe
             out.append("<h3>Components</h3><table><tr><th>Name</th><th>Model</th><th>Nets</th><th>Side</th></tr>"
