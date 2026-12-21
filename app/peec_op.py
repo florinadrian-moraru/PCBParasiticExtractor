@@ -37,7 +37,7 @@ from xml.sax.saxutils import escape
 
 import numpy as np
 
-from .components import impedance
+from .components import impedance, part_freq
 from .peec_fields import RHO_CU, base_grid
 
 
@@ -259,7 +259,7 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
             if (c["pads"][1][ax] - c["pads"][0][ax]) < 0:   # positive = from pad 1 to pad 2
                 i_c = -i_c
             comp_I[c["name"]].append(i_c)
-            z = impedance(c["model"], h["f"])
+            z = impedance(c["model"], part_freq(h))
             p_comp += (z.real * abs(i_c) ** 2) * (1.0 if dc else 0.5)
         sv = sw["source_values"]
         s_in = 0.0
@@ -398,7 +398,7 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
     comp_rows_out = []
     for c in comps:
         I = comp_I[c["name"]]
-        p = sum(impedance(c["model"], h["f"]).real * abs(i) ** 2 * (1.0 if dc else 0.5)
+        p = sum(impedance(c["model"], part_freq(h)).real * abs(i) ** 2 * (1.0 if dc else 0.5)
                 for h, i, dc in zip(harm, I, dcs))
         pk = peak_of(I)
         comp_rows_out.append(dict(name=c["name"], rms_A=rms_of(I, dcs), peak_A=pk, loss_W=p,
@@ -462,6 +462,9 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
     if env:
         summary["envelope"] = envelope_results(out_dir, env, harm, rows_h, summary, jc_max=float(
             (np.sqrt(j2c) * 1e-6)[plane].max()))
+    if any(c["model"].get("type") == "curves" for c in comps):
+        from .cap_curves import model_tables
+        summary["component_curves"] = model_tables(comps, [h["f"] for h in harm])
     with open(os.path.join(out_dir, "op_summary.json"), "w") as fh:
         json.dump(summary, fh, indent=1)
     with open(os.path.join(out_dir, "components.csv"), "w") as fh:
@@ -628,6 +631,17 @@ def report_text(s: dict) -> str:
         for r in s["components"]:
             pk = "" if r["peak_A"] is None else f"{r['peak_A']:10.4f}"
             L.append(f"  {r['name']:10s} {r['rms_A']:10.4f} {pk:>12s} {100 * r['share_of_mean']:9.1f} {r['loss_W'] * 1e3:11.4f}")
+    for t in s.get("component_curves") or []:
+        L.append("")
+        L.append(f"Capacitor curves {t['part']}: {', '.join(t['names'])}; DC bias {t['dc_bias']:g} V, {t['temp_c']:g} degC"
+                 + (f"; self-resonance {t['srf'] / 1e6:.4g} MHz" if t["srf"] else ""))
+        L.append("        f (Hz)  ESR (mOhm)      C (nF)    ESL (nH)    X (mOhm)  |Z| (mOhm)")
+        for f, r, c, l, x, z in t["rows"]:
+            L.append(f"{f:14.6g} {r * 1e3:11.4f} {c * 1e9:11.2f} {l * 1e9:11.3f} {x * 1e3:11.3f} {z * 1e3:11.3f}")
+        if t.get("esl_from"):
+            L.append(f"  ESL is resolved from the data above {t['esl_from'] / 1e3:.4g} kHz and held below; R and X are the data's "
+                     f"at every frequency.")
+        L += [f"  - {n}" for n in t["notes"]]
     L.append("")
     L.append("Terminals:    V rms (mV)   I rms (A)   I peak (A)")
     for t in s["terminals"]:

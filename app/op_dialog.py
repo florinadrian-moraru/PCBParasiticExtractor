@@ -17,7 +17,7 @@ from .components import ComponentError, describe, impedance
 from .pypeec_gen import PeecBuildError, PeecSettings, build_case, estimate_cost, pick_n_jobs, suggest_settings
 from .waveforms import (
     GEN_SAMPLES, GEN_SHAPES, WaveformError, choose_harmonics, coverage_curve, estimate_fundamental, gen_check, gen_describe,
-    PWL_DEFAULT, envelope_harmonics, envelope_spectrum, format_pwl, generate, parse_pwl, harmonics_for_case, read_csv, spectrum, window_waveform,
+    PWL_DEFAULT, envelope_harmonics, envelope_spectrum, format_pwl, generate, parse_pwl, reference_current_lines, harmonics_for_case, read_csv, spectrum, window_waveform,
 )
 
 
@@ -30,7 +30,10 @@ class ComponentDialog(QDialog):
     def __init__(self, name: str, side: str, sides: list, last_model: dict = None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Component between the two pads")
-        lay = QVBoxLayout(self)
+        self._curves_shown = None
+        outer = QHBoxLayout(self)
+        lay = QVBoxLayout()
+        outer.addLayout(lay)
         form = QFormLayout()
         self.name = QLineEdit(name)
         form.addRow("Name", self.name)
@@ -63,6 +66,14 @@ class ComponentDialog(QDialog):
         row.addWidget(self.path, 1)
         row.addWidget(browse)
         bl.addLayout(row)
+        self.rb_curves = QRadioButton("Measured curves (.csv): ESR, |Z|, C over bias / temperature")
+        self.rb_curves.setToolTip("CSV files of Murata SimSurfing, the TDK Product Center or your own table. ESR, C and "
+                                  "ESL are then taken from the curves at every simulated frequency.")
+        bl.addWidget(self.rb_curves)
+        from .curve_panel import CurvePanel
+        self.curves = CurvePanel(m if m.get("type") == "curves" else None)
+        bl.addWidget(self.curves.controls)
+        outer.addWidget(self.curves, 1)
         self.rb_short = QRadioButton("Short circuit: an ideal link between the two pads (no resistance, no inductance)")
         self.rb_short.setToolTip("Closes the current loop where a part is not modelled, e.g. across the two pins of a "
                                  "transformer winding, so the current has its return path through the board. Its "
@@ -72,9 +83,11 @@ class ComponentDialog(QDialog):
         self.check.setWordWrap(True)
         bl.addWidget(self.check)
         lay.addWidget(box)
-        {"spice": self.rb_spice, "short": self.rb_short}.get(m.get("type"), self.rb_rlc).setChecked(True)
-        for w in (self.rb_rlc, self.rb_spice, self.rb_short):
+        {"spice": self.rb_spice, "short": self.rb_short, "curves": self.rb_curves}.get(m.get("type"), self.rb_rlc).setChecked(True)
+        for w in (self.rb_rlc, self.rb_spice, self.rb_curves, self.rb_short):
             w.toggled.connect(self._update)
+        self.curves.changed.connect(self._update)
+        self.curves.changed.connect(lambda: QTimer.singleShot(0, self._fit))
         self.path.textChanged.connect(self._update)
         for w in (self.c_nf, self.r_mohm, self.l_nh):
             w.valueChanged.connect(self._update)
@@ -103,11 +116,27 @@ class ComponentDialog(QDialog):
             return {"type": "short"}
         if self.rb_spice.isChecked():
             return {"type": "spice", "path": self.path.text().strip()}
+        if self.rb_curves.isChecked():
+            return self.curves.model()
         return {"type": "rlc", "C": self.c_nf.value() * 1e-9, "R": self.r_mohm.value() * 1e-3,
                 "L": self.l_nh.value() * 1e-9}
 
+    def _fit(self):
+        """Size to the content, with the height the wrapped texts need at the final width."""
+        if not self._curves_shown:
+            self.adjustSize()
+            return
+        w = max(self.width(), self.sizeHint().width())
+        self.resize(w, max(self.sizeHint().height(), self.layout().totalHeightForWidth(w)))
+
     def _update(self, *_):
         ok = self.buttons.button(QDialogButtonBox.Ok)
+        on = self.rb_curves.isChecked()
+        if on != self._curves_shown:
+            self._curves_shown = on
+            self.curves.setVisible(on)
+            self.curves.controls.setVisible(on)
+            QTimer.singleShot(0, self._fit)
         try:
             m = self.model()
             zs = [impedance(m, f) for f in (1e5, 1e6, 1e7)]
@@ -1064,6 +1093,9 @@ class OperatingPointDialog(QDialog):
                                  f"temperature) choose 'Whole record, averaged over the envelope'.")
             except WaveformError:
                 pass
+        refs = [d.name for d in self._model.drive_terminals if d.reference]
+        if len(mapping) > 1 and len(refs) == 1:
+            lines += reference_current_lines(self._harm, refs[0], {t: c for t, (c, _s) in mapping.items()})
         dc_sum = sum(h["I"][t][0] for h in self._harm if h.get("dc") for t in h["I"])
         if rep["dc"]:
             lines.append(f"  DC into the board over the driven terminals: {dc_sum:.4g} A (the reference "

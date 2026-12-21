@@ -512,6 +512,8 @@ for the name, the side (top / bottom) and the impedance:
 - **Series C - ESR - ESL** (C = 0 gives a resistor or an R-L), or
 - **SPICE model**: an R/L/C-only subcircuit, such as the Murata, TDK or KEMET capacitor models
   (`.lib`). The dialog shows |Z| at 100 kHz, 1 MHz and 10 MHz as a check.
+- **Measured curves (.csv)**: the manufacturer's ESR and |Z| over frequency. ESR, C and ESL are then taken
+  from the curves at every simulated frequency (see *Capacitor curves from CSV files* below).
 - **Short circuit**: an ideal link between the two pads (1 µΩ, no inductance: the block's own
   inductance is always subtracted). Use it to **close a current loop where a part is not modelled**, e.g.
   across the two pins of a transformer winding: the current then returns through the board (the return
@@ -526,6 +528,51 @@ Placed parts appear on the board in orange (dashed = bottom side) and in the *Op
 (right), where they can be removed or edited: double-click a row (or *Edit selected...*) to change its
 name, side or value; with several rows selected the value is applied to all of them. The first part
 placed starts from 1000 nF / 5 mOhm / 0.5 nH, so check its value.
+
+#### Capacitor curves from CSV files
+
+One fixed ESR is right at one frequency only: the ESR of the Murata KC355WD7LP225MV01 is 5.8 mΩ at 125 kHz,
+7.5 mΩ at 1 MHz and 10.7 mΩ at 2 MHz. With *Measured curves* the solver uses the data at each harmonic.
+
+| Curve | Needed? | Used for |
+|---|---|---|
+| ESR (resistance) over frequency | yes | loss in the part at every harmonic |
+| \|Z\| over frequency (or reactance, C, L) | yes | reactance, C and ESL at every harmonic |
+| C over DC bias | optional | moves C from the bias of the files to your bias |
+| C over temperature | optional | moves C from the temperature of the files to yours |
+
+*Add .csv files...* takes several files at once. Each recognised curve is listed with its range and condition; the
+plots show the result at your **DC bias** and **temperature** (move the mouse over them to read values).
+*In the run, use its copper temperature* (on by default) takes the temperature set in the operating-point window.
+
+* **Murata SimSurfing**: set your DC bias and temperature, plot |Z| and R, and use the CSV download of the graph.
+  **This is the best data: export at the working bias and temperature.** The same curves at two or three
+  temperatures (or bias voltages) can be loaded together; the program interpolates between them.
+* **TDK Product Center**: *Download data as CSV* at the Impedance, ESR, DC bias and temperature graphs. TDK gives
+  |Z| and ESR without bias only, so load the DC bias file too. The temperature file holds two curves, without and
+  with bias; both are read.
+* **Which bias?** The DC voltage across the part in the application. In a half-bridge leg connected from phase to
+  neutral each capacitor sees half the line voltage, so the bias follows the line cycle: enter the value at the
+  instant of the waveform (230 V rms, at the crest: 230 × √2 / 2 = 163 V).
+* **Own table**: a header line with names and units, e.g. `Frequency [MHz], |Z| [mOhm], ESR [mOhm]`; comma, semicolon
+  or tab, decimal point or comma. Write the condition in the file name (`part_360V_65C.csv`), else 0 V / 25 °C is
+  assumed and said so.
+
+How it works, and its limits:
+- The reactance is √(|Z|² − ESR²), capacitive below the self-resonance and inductive above. **R + jX equals the
+  file's data at every frequency.**
+- **ESL** is what remains after C is taken out. Far below the resonance it cannot be read: at 125 kHz an error of
+  0.1 % in C is already 2 nH. There (dashed line) ESL is held at its first readable value and C takes the rest;
+  the total impedance is still exactly the data's.
+- **Bias and temperature do not simply multiply.** From 25 to 105 °C this Murata part loses 20 % of its capacitance at
+  0 V but only 1 % at 360 V. A C-over-temperature curve measured at 0 V is therefore *not* applied to a strongly
+  biased part; the dialog and the report say so. Curves measured under bias are used.
+- **ESR** has no bias or temperature curve of its own: outside the conditions of the files the nearest file is used,
+  with a note.
+- The curves are saved inside the project and the run, so the CSV files are not needed later. The report lists
+  ESR, C, ESL, X and |Z| at every harmonic, with the files used.
+- The curves are small-signal data (Murata: 10 mV for |Z| and ESR, 1 V rms for C over bias), and the part's own
+  **self-heating** is not checked: compare its rms current with the manufacturer's temperature-rise curve.
 
 **2. Place the current terminals.** Mode *Place current terminal*: click a pad where current enters or
 leaves (a connector pin, a MOSFET drain). Several pads can form one terminal (choose an existing
@@ -595,6 +642,12 @@ Two setups for a capacitor bank:
 | Copper temperature (°C) | sets the resistivity of the copper, the vias and the terminal leads: +0.393 % per K from 20 °C (100 °C = 1.314 ×). The report states it. The temperature is the same everywhere; the loss rises less than the resistivity where the current distribution is set by resistance (it spreads out more): on XR800 TC_to_TR, 20 → 100 °C gave +21.8 % loss for +31.4 % resistivity. Also in the R, L extraction settings (§6.5) |
 | Animation frames | time steps of one period written for ParaView (0 = none). Each frame is one map of the board on disk (C-par: ~15 MB). Change it later without solving: *Extract > Remake Operating-Point Animation…* (or `python -m app.pypeec_run <folder> --post-only --frames N`) |
 
+**Which way does the current flow?** A column at scale +1 is current INTO the board at its terminal; the 0 V
+reference takes whatever is left. A capacitive half-bridge leg is the classic trap: with the capacitors drawn
+`C1 U MID` and `C29 MID N`, I(C1) flows into the midpoint but I(C29) flows out of it, so the lower terminal needs
+scale **−1**. With +1 on both, the 125 kHz current never reaches the midpoint copper and its loss is missing. The
+review states the rms current of the reference and warns when the driven currents cancel at the fundamental.
+
 **Modulated currents (whole record).** A converter whose current follows the line (a PFC, a single-stage
 charger's transformer current) has a different switching period at every point of the line cycle. The loss
 that heats the board is the **average over the line cycle**, not the loss at the crest: under a half-sine
@@ -607,6 +660,12 @@ temperature rise. With *Whole record, averaged over the envelope*:
   harmonic is R_k |I|²/2, so this gives the **exact time-averaged loss** (R taken at k·f0: the envelope
   only adds sidebands a few hundred Hz from each line). The number of solves is the same as for one
   period.
+* The **DC entry** holds the mean of every switching period. On a capacitor that is not DC but its slow
+  (line-frequency) current. The app fits a sine to the period means and evaluates the **parts** at that
+  frequency (the review and report state it, e.g. "about 44 Hz, explains 83 %"); the copper still takes it
+  at the 1 Hz DC proxy. Before this, a capacitor from measured curves got its ESR at 1 Hz, where a constant
+  loss tangent makes it ~50× its 50 Hz value: a 10 ms half-bridge record showed 3.8 W of capacitor "DC" loss
+  instead of ~0.08 W.
 * The loss of **every period** follows from the same solves: P(n) = Σ_k P_k |I_k(n)|² / mean|I_k|².
   `envelope_loss.csv` and `envelope_loss.png` show it over the record, with the average and the crest.
 * The phases are those of the **crest period** (the one with the most loss), so peaks, the animation and

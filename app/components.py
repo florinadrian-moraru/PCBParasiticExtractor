@@ -10,6 +10,9 @@ Impedance models (`spec` dicts, JSON-friendly):
   {"type": "rlc", "R": ohm, "L": henry, "C": farad}   series R-L-C; C = 0 means no capacitor (R-L only)
   {"type": "spice", "path": ".../part.lib"}           R/L/C-only subcircuit, impedance between its first two
                                                        pins (Murata, TDK, KEMET, ... capacitor libraries)
+  {"type": "curves", "curves": [...], "dc_bias": V, "temp_c": degC, ...}
+                                                       measured ESR(f) and |Z|(f) from CSV files, with C over DC
+                                                       bias / temperature (see app.cap_curves)
   {"type": "short"}                                    an ideal link: SHORT_R_OHM, no inductance (the block's own
                                                        partial inductance is always subtracted). Closes a current
                                                        loop where a part is not modelled, e.g. across the two pins
@@ -105,6 +108,12 @@ def _spice_impedance(elems, p1: str, p2: str, f: float) -> complex:
     return complex(np.linalg.solve(Y, rhs)[ix[p1]])
 
 
+def part_freq(h: dict) -> float:
+    """Frequency at which the parts are evaluated for one harmonic entry: its own, except for the 'DC' of a
+    whole-record analysis, which is the parts' slow (line-frequency) current: 'f_parts'."""
+    return float(h.get("f_parts") or h["f"])
+
+
 def impedance(spec: dict, f: float) -> complex:
     """Z(f) of a component model spec."""
     kind = spec.get("type", "rlc")
@@ -118,6 +127,13 @@ def impedance(spec: dict, f: float) -> complex:
     if kind == "spice":
         elems, p1, p2 = load_spice(spec["path"])
         return _spice_impedance(elems, p1, p2, f)
+    if kind == "curves":
+        from . import cap_curves
+        try:
+            p = cap_curves.point(spec, f)
+        except cap_curves.CurveError as exc:
+            raise ComponentError(str(exc)) from exc
+        return complex(p["R"], p["X"])
     if kind == "short":
         return complex(float(spec.get("R", SHORT_R_OHM)), 0.0)
     raise ComponentError(f"unknown component model type '{kind}'")
@@ -126,6 +142,12 @@ def impedance(spec: dict, f: float) -> complex:
 def describe(spec: dict) -> str:
     if spec.get("type") == "short":
         return "short (ideal link)"
+    if spec.get("type") == "curves":
+        from . import cap_curves
+        try:
+            return cap_curves.describe(spec)
+        except cap_curves.CurveError as exc:
+            return f"CSV curves: {exc}"
     if spec.get("type", "rlc") == "spice":
         return os.path.basename(spec.get("path", "?"))
     parts = []

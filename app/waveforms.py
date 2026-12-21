@@ -324,6 +324,32 @@ def envelope_spectrum(w: Waveforms, f0: float, samples_per_period: int = ENV_SAM
                     period_mismatch={}, envelope=env)
 
 
+def slow_frequency(x, T: float, f0: float):
+    """Frequency of the slow current hidden in the 'DC' of a whole-record analysis: x = the mean of every
+    switching period (one value per period T). A single sine (no constant) is fitted at trial frequencies
+    from a quarter cycle over the record up to f0/20; the best fit wins. None when x is ~0.
+    Used for the parts: a capacitor carries no DC, the period means of its current are its line-frequency
+    current, and its ESR there (falling about as 1/f) must be taken at that frequency, not at the 1 Hz proxy."""
+    x = np.asarray(x, float)
+    n = len(x)
+    if n < 4 or float(np.sqrt((x ** 2).mean())) < 1e-9:
+        return None
+    t = (np.arange(n) + 0.5) * T
+    e0 = float((x ** 2).sum())
+
+    def resid(f):
+        A = np.stack([np.cos(2 * math.pi * f * t), np.sin(2 * math.pi * f * t)], axis=1)
+        c, *_ = np.linalg.lstsq(A, x, rcond=None)
+        return float(((A @ c - x) ** 2).sum())
+    fs = np.geomspace(0.25 / (n * T), f0 / 20.0, 400)
+    r = np.array([resid(f) for f in fs])
+    i = int(np.argmin(r))
+    fine = np.linspace(fs[max(i - 1, 0)], fs[min(i + 1, len(fs) - 1)], 81)
+    rf = np.array([resid(f) for f in fine])
+    f = float(fine[int(np.argmin(rf))])
+    return {"f": f, "explained": max(0.0, 1.0 - float(rf.min()) / e0)}
+
+
 def _sig(v, n=5):
     return float(f"{v:.{n}g}")
 
@@ -366,8 +392,15 @@ def envelope_harmonics(sp: Spectrum, keep: list, dc: bool, mapping: dict) -> tup
         for t, z in zip(terms, Is):
             z = complex(z)
             cur[t] = [z.real, 0.0] if k == 0 else [z.real, z.imag]
-        out.append({"f": DC_PROXY_HZ if k == 0 else k * sp.f0, "k": int(k), "dc": k == 0, "I": cur,
-                    "crest": s, "coherence": float(coh)})
+        e = {"f": DC_PROXY_HZ if k == 0 else k * sp.f0, "k": int(k), "dc": k == 0, "I": cur,
+             "crest": s, "coherence": float(coh)}
+        if k == 0 and lam1 > 0:                    # parts see the period means as a slow AC current
+            sf = slow_frequency((a * np.exp(-1j * np.angle(a[crest]))).real if abs(a[crest]) > 0 else a.real,
+                                env["T"], sp.f0)
+            if sf and sf["f"] > DC_PROXY_HZ:
+                e["f_parts"] = _sig(sf["f"], 4)
+                e["f_parts_fit"] = _sig(sf["explained"], 3)
+        out.append(e)
         g[str(k)] = [_sig(x, 4) for x in gk]
         cohs[k] = coh
     rms_in = {}
@@ -384,6 +417,27 @@ def envelope_harmonics(sp: Spectrum, keep: list, dc: bool, mapping: dict) -> tup
                 end_mismatch=env["end_mismatch"], f_drift_hz=env["f_drift_hz"], crest_to_mean=env["crest_to_mean"],
                 spp=env["spp"], leftover_s=env["leftover_s"])
     return out, info
+
+
+def reference_current_lines(harmonics: list, ref: str, columns: dict) -> list:
+    """Review text: the current the 0 V reference takes (minus the sum of the driven terminals), and a warning
+    when the driven currents cancel at the fundamental: the usual sign of a column that counts current OUT of
+    the board (e.g. the lower capacitor of a half bridge, I(C) from the midpoint to the return) used at + 1."""
+    def rms(sel, signs=None):
+        return math.sqrt(sum((1.0 if h.get("dc") else 0.5) * abs(sum((signs or {}).get(t, 1) * complex(*z)
+                                                                      for t, z in h["I"].items())) ** 2 for h in sel))
+    ac = [h for h in harmonics if not h.get("dc")]
+    out = [f"  {ref} (0 V reference) takes back the sum of the driven terminals: {rms(harmonics):.4g} A rms."]
+    h1 = next((h for h in ac if h["k"] == 1), None)
+    if h1 and len(h1["I"]) == 2:
+        a, b = h1["I"]
+        each = min(abs(complex(*h1["I"][a])), abs(complex(*h1["I"][b])))
+        if each > 0 and abs(complex(*h1["I"][a]) + complex(*h1["I"][b])) < 0.1 * each:
+            out.append(f"  CHECK THE SIGNS: at the fundamental the currents of {a} and {b} cancel, so {ref} carries none of it. "
+                       f"That is right if the current only passes from {a} to {b}. If {ref} is the midpoint that feeds both "
+                       f"(a capacitive half-bridge leg), one column counts current out of the board: set the scale of {b} "
+                       f"({columns.get(b, '')}) to the opposite sign; {ref} then takes {rms(harmonics, {b: -1}):.4g} A rms.")
+    return out
 
 
 def synth_csv(path: str, f0: float = 125e3, i_dc: float = 20.0, i_pp: float = 30.0, periods: int = 6,

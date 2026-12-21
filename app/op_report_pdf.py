@@ -22,6 +22,7 @@ import json
 import math
 import os
 import shutil
+import tempfile
 import subprocess
 import sys
 import time
@@ -555,6 +556,20 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
         out.append("<h2>Components</h2><table><tr>" + "".join(f"<th>{_e(k.replace('_', ' '))}</th>" for k in keys) + "</tr>"
                    + "".join("<tr>" + "".join(f"<td>{_e(r[k])}</td>" for k in keys) + "</tr>" for r in d["comps"])
                    + "</table>")
+        for t in s.get("component_curves") or []:
+            out.append(f"<h3>Capacitor data used: {_e(t['part'] or 'CSV curves')}</h3><p>Parts {_e(', '.join(t['names']))}, at a "
+                       f"DC bias of {t['dc_bias']:g} V and {t['temp_c']:g} &deg;C"
+                       + (f"; self-resonance {t['srf'] / 1e6:.3g} MHz" if t["srf"] else "") + ".</p>"
+                       "<table><tr><th class='n'>Harmonic</th><th class='n'>f (kHz)</th><th class='n'>ESR (m&Omega;)</th>"
+                       "<th class='n'>C (nF)</th><th class='n'>ESL (nH)</th><th class='n'>X (m&Omega;)</th>"
+                       "<th class='n'>|Z| (m&Omega;)</th></tr>"
+                       + "".join(f"<tr><td class='n'>{format(f / d['f0'], '.0f') if d['f0'] else ''}</td><td class='n'>{f / 1e3:.5g}</td>"
+                                 f"<td class='n'>{r * 1e3:.3f}</td><td class='n'>{c * 1e9:.1f}</td><td class='n'>{l * 1e9:.2f}</td>"
+                                 f"<td class='n'>{x * 1e3:.2f}</td><td class='n'>{z * 1e3:.2f}</td></tr>"
+                                 for f, r, c, l, x, z in t["rows"]) + "</table><p class='small'>"
+                       + (f"ESL is resolved from the data above {t['esl_from'] / 1e3:.0f} kHz and held constant below, where it is too "
+                          f"small a part of |Z| to be read; ESR and X are the data's at every frequency. " if t.get("esl_from") else "")
+                       + " ".join(_e(n) for n in t["notes"]) + " Data: " + _e("; ".join(t["files"])) + ".</p>")
     # ---- comparison
     if "comparison" in on and compare:
         runs = [d] + compare
@@ -686,15 +701,39 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
             + "</style></head><body>" + "\n".join(out) + "</body></html>")
 
 
-def find_browser() -> str | None:
-    for p in BROWSERS:
-        if os.path.exists(p):
-            return p
+def find_browsers() -> list:
+    """Every Chromium browser found (Edge first); printing tries them in turn."""
+    out = [p for p in BROWSERS if os.path.exists(p)]
     for n in ("msedge", "chrome", "google-chrome", "chromium"):
         p = shutil.which(n)
-        if p:
-            return p
-    return None
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
+def find_browser() -> str | None:
+    b = find_browsers()
+    return b[0] if b else None
+
+
+def print_pdf(hp: str, out_pdf: str) -> bool:
+    """HTML -> PDF with a headless browser. Each browser runs in its own profile folder (otherwise, with the
+    user's browser open, the call is handed to it and nothing is printed); if one writes no PDF (e.g. Edge
+    half-way through an update returns at once), the next one is tried."""
+    for br in find_browsers():
+        prof = tempfile.mkdtemp(prefix="pcbx_print_")
+        try:
+            subprocess.run([br, "--headless", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+                            f"--user-data-dir={prof}", "--no-pdf-header-footer", "--print-to-pdf-no-header",
+                            f"--print-to-pdf={out_pdf}", "file:///" + hp.replace("\\", "/")],
+                           capture_output=True, text=True, timeout=300)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        finally:
+            shutil.rmtree(prof, ignore_errors=True)
+        if os.path.exists(out_pdf) and os.path.getsize(out_pdf) > 0:
+            return True
+    return False
 
 
 def make_report(folder: str, sections=None, compare_folders=(), title: str = "", notes: str = "",
@@ -716,9 +755,7 @@ def make_report(folder: str, sections=None, compare_folders=(), title: str = "",
         return hp
     if os.path.exists(out_pdf):
         os.remove(out_pdf)
-    subprocess.run([br, "--headless", "--disable-gpu", "--no-pdf-header-footer", "--print-to-pdf-no-header",
-                    f"--print-to-pdf={out_pdf}", "file:///" + hp.replace("\\", "/")],
-                   capture_output=True, text=True, timeout=300)
+    print_pdf(hp, out_pdf)
     if not os.path.exists(out_pdf):
         raise ReportError(f"the browser did not write the PDF; the HTML is {hp}")
     return out_pdf

@@ -579,9 +579,28 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
                              f"cells go to '{other}'. Check that the parts' pads were picked right.")
         block_polys[c.name] = (tag2, poly)
         geometry_shape[dom] = _shape_entries(poly, [tag2])
-        components.append(dict(name=c.name, dom=dom, axis=axis, model=dict(c.model), side=c.side, nets=[na, nb],
+        cmodel = dict(c.model)
+        if cmodel.get("type") == "curves" and cmodel.get("temp_auto"):
+            cmodel.update(temp_c=float(s.copper_temp_c), temp_set=True)
+        components.append(dict(name=c.name, dom=dom, axis=axis, model=cmodel, side=c.side, nets=[na, nb],
                                 pads=[list(p) for p in c.pads],
                                 subtract_l=bool(s.subtract_block_inductance) or c.model.get("type") == "short"))
+
+    hdc = next((h for h in (op or {}).get("harmonics", []) if h.get("dc") and h.get("f_parts")), None)
+    if hdc and components:
+        notes.append(f"Whole record: the mean current of each switching period (the 'DC' entry) is a slow current of about "
+                     f"{hdc['f_parts']:.4g} Hz (a sine fitted to the period means explains {100 * hdc.get('f_parts_fit', 0):.0f} % "
+                     f"of it). The copper takes it at the 1 Hz DC proxy; the parts are evaluated at {hdc['f_parts']:.4g} Hz "
+                     f"(a capacitor carries no DC, and its ESR falls about as 1/f).")
+    if any(c["model"].get("type") == "curves" for c in components):
+        from .cap_curves import CurveError, model_tables
+        from .components import part_freq
+        try:
+            for t in model_tables(components, [part_freq(h) for h in op["harmonics"]]):
+                names = ", ".join(t["names"][:4]) + (f" ... ({len(t['names'])} parts)" if len(t["names"]) > 4 else "")
+                notes += [f"{names}: {n}" for n in t["notes"]]
+        except CurveError as exc:
+            raise PeecBuildError(f"Capacitor curves: {exc}") from exc
 
     term_names = [t["name"] for t in terminals]
     net_names = [f"net{i}" for i in range(len(nets))]
@@ -1015,7 +1034,7 @@ def mesh_case(case: PeecCase):
                                                          "rho_im": 0.0}
         case.grid.setdefault("via_rho_factor", {})[vd] = factor
     # component blocks: geometry factor A / l along the axis, the block's own inductance, rho(f) per sweep
-    from .components import block_inductance, block_rho, impedance
+    from .components import block_inductance, block_rho, impedance, part_freq
     dz = float(vox["d"][2])
     for c in case.components:
         idx = dom[c["dom"]]
@@ -1044,9 +1063,11 @@ def mesh_case(case: PeecCase):
         l_blk = block_inductance(length, width, n_z * dz) if c.get("subtract_l", True) else 0.0
         c.update(k_geom=k_geom, l_block=l_blk, block_mm=[length * 1e3, width * 1e3], n_vox=int(len(idx)),
                  slice_counts=[int(v) for v in n_s])
-        for sw in case.problem["sweep_solver"].values():
+        harm = case.harmonics or []
+        for name, sw in case.problem["sweep_solver"].items():
             f = sw["param"]["freq"]
-            sw["param"]["material_val"][f"mat_{c['dom']}"] = block_rho(impedance(c["model"], f), c["axis"],
+            fz = part_freq(harm[int(name[1:])]) if name.startswith("h") and int(name[1:]) < len(harm) else f
+            sw["param"]["material_val"][f"mat_{c['dom']}"] = block_rho(impedance(c["model"], fz), c["axis"],
                                                                         k_geom, l_blk, f)
     n_used = int(sum(len(v) for v in dom.values()))
     case.grid.update(nx=nx, ny=ny, nz=nz, cells=nx * ny * nz, used=n_used)
