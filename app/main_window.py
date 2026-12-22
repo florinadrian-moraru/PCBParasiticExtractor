@@ -205,6 +205,8 @@ class MainWindow(QMainWindow):
         edit_menu = m.addMenu("&Edit")
         act_stackup = edit_menu.addAction("Board Stackup...")
         act_stackup.triggered.connect(self._edit_stackup)
+        act_refdes = edit_menu.addAction("Name Components by Their Board Designators (IPC-356)...")
+        act_refdes.triggered.connect(self._name_by_designators)
 
         extract_menu = m.addMenu("&Extract")
         # R/L: PyPEEC runs by itself (default). FastHenry needs its own window clicked through, so it
@@ -260,6 +262,14 @@ class MainWindow(QMainWindow):
         spice_menu = m.addMenu("&SPICE")
         act_spice = spice_menu.addAction("Generate SPICE Subcircuit (R+L+C)...")
         act_spice.triggered.connect(self._generate_spice_subcircuit)
+
+        help_menu = m.addMenu("&Help")
+        act_guide = help_menu.addAction("User Guide")
+        act_guide.triggered.connect(self._open_guide)
+        act_upd = help_menu.addAction("Check for Updates...")
+        act_upd.triggered.connect(self._check_updates)
+        act_about = help_menu.addAction("About")
+        act_about.triggered.connect(self._about)
 
     # ------------------------------------------------------- left panel
     def _build_left_panel(self) -> QWidget:
@@ -1275,7 +1285,12 @@ class MainWindow(QMainWindow):
         n = len(self.model.components) + 1
         while any(c.name == f"C{n}" for c in self.model.components):
             n += 1
-        dlg = ComponentDialog(f"C{n}", side, sides, self._last_comp_model, self)
+        name = self._designator(p0, p1, side)                # the layout's own name (C1133 ...), when it is known
+        if not name or any(c.name == name for c in self.model.components):
+            name = f"C{n}"
+        else:
+            self.statusBar().showMessage(f"{name}: designator from the IPC-356 netlist")
+        dlg = ComponentDialog(name, side, sides, self._last_comp_model, self)
         if dlg.exec() != QDialog.Accepted:
             return
         self._last_comp_model = dlg.model()
@@ -1283,6 +1298,119 @@ class MainWindow(QMainWindow):
                                                dlg.side.currentText(), dlg.model()))
         self._refresh_op_tables()
         self.statusBar().showMessage(f"Placed {dlg.name.text().strip()} ({len(self.model.components)} components)")
+
+    def _designator(self, p0, p1, side) -> str:
+        """The IPC-356 designator both pads belong to ("" without a netlist or a unique match)."""
+        from .ipc_parts import designator
+        n_cu = sum(1 for L in self.model.stackup if L.kind == "copper")
+        return designator(self.model.netlist_path or "", p0, p1, side, n_cu)
+
+    def _name_by_designators(self):
+        if not self.model.netlist_path or not os.path.exists(self.model.netlist_path):
+            QMessageBox.information(self, "No netlist", "Load the board's IPC-356 netlist first (File menu): the "
+                                    "designators come from it.")
+            return
+        taken = {c.name for c in self.model.components}
+        ren, missing = [], []
+        for c in self.model.components:
+            d = self._designator(c.pads[0], c.pads[1], c.side)
+            if not d:
+                missing.append(c.name)
+            elif d != c.name and d not in taken:
+                ren.append((c, d))
+        if not ren:
+            QMessageBox.information(self, "Designators", "Nothing to rename." + (
+                f" No unique designator for: {', '.join(missing)}." if missing else ""))
+            return
+        txt = "<br>".join(f"{escape(c.name)} &rarr; {escape(d)}" for c, d in ren)
+        if QMessageBox.question(
+                self, "Name components by their designators",
+                f"Rename {len(ren)} component(s) to the designators of the layout?<br><br>{txt}"
+                + (f"<br><br>No unique designator (kept): {escape(', '.join(missing))}" if missing else "")
+                + "<br><br>Runs made before keep the old names. Give the parts the same names in the QSpice "
+                  "schematic: the simulated currents then map to the parts directly.") != QMessageBox.Yes:
+            return
+        for c, d in ren:
+            c.name = d
+        self._refresh_op_tables()
+        self.statusBar().showMessage(f"Renamed {len(ren)} component(s) to their board designators")
+
+    def _open_guide(self):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        from .version import ROOT
+        p = os.path.join(ROOT, "USER_GUIDE.md")
+        QDesktopServices.openUrl(QUrl.fromLocalFile(p) if os.path.exists(p)
+                                 else QUrl("https://github.com/florinadrian-moraru/PCBParasiticExtractor/blob/main/USER_GUIDE.md"))
+
+    def _about(self):
+        from .version import installed, REPO
+        v = installed()
+        QMessageBox.about(self, "PCB Parasitic Extractor",
+                          f"<b>PCB Parasitic Extractor</b> {escape(v['version'])}"
+                          + (f" (commit {escape(v['commit'][:7])})" if v.get("commit") else "")
+                          + "<br>Gerber/Excellon &rarr; PyPEEC (R, L, losses), Elmer (C, temperature) &rarr; SPICE, "
+                            f"PDF report.<br><br>https://github.com/{REPO}")
+
+    def _check_updates(self):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        from PySide6.QtWidgets import QApplication, QProgressDialog
+        from . import updates
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            r = updates.check()
+        except updates.UpdateError as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "Check for updates", f"Could not check: {escape(str(exc))}")
+            return
+        QApplication.restoreOverrideCursor()
+        if r["kind"] == "commit" and not r.get("known"):
+            QMessageBox.information(self, "Check for updates",
+                                    f"No release on GitHub yet. The latest change: {escape(r['latest'])}.<br>"
+                                    "This copy does not know which commit it was built from, so it cannot "
+                                    "compare.")
+            return
+        if not r["newer"]:
+            QMessageBox.information(self, "Check for updates",
+                                    f"This is the latest version ({escape(r['current'])}).")
+            return
+        notes = escape(r["notes"][:1500]).replace("\n", "<br>") if r["notes"] else ""
+        if not r["asset"]:
+            if QMessageBox.question(self, "Update available",
+                                    f"A newer version is on GitHub: {escape(r['latest'])} (this one: "
+                                    f"{escape(r['current'])}).<br><br>Open its page?") == QMessageBox.Yes:
+                QDesktopServices.openUrl(QUrl(r["url"]))
+            return
+        size = f" ({r['asset_size'] / 1e6:.1f} MB)" if r.get("asset_size") else ""
+        if QMessageBox.question(
+                self, "Update available",
+                f"Version {escape(r['latest'])} is available (this one: {escape(r['current'])}).<br><br>{notes}"
+                f"<br><br>Download the installer {escape(r['asset_name'])}{size} from GitHub and run it? The "
+                "application closes; your projects and results are not touched.") != QMessageBox.Yes:
+            return
+        prog = QProgressDialog("Downloading the installer...", "Cancel", 0, 100, self)
+        prog.setWindowModality(Qt.WindowModal)
+        prog.show()
+
+        def step(done, total):
+            if total:
+                prog.setValue(int(100 * done / total))
+            QApplication.processEvents()
+            if prog.wasCanceled():
+                raise updates.UpdateError("cancelled")
+        try:
+            exe = updates.download(r["asset"], r["asset_name"], step)
+        except updates.UpdateError as exc:
+            prog.close()
+            QMessageBox.warning(self, "Update", f"Not updated: {escape(str(exc))}")
+            return
+        prog.close()
+        ok = QProcess.startDetached(exe, [])
+        if ok[0] if isinstance(ok, tuple) else ok:
+            QApplication.quit()
+        else:
+            QMessageBox.warning(self, "Update", f"Could not start {escape(exe)}: run it by hand.")
 
     def _on_drive_requested(self, x, y):
         inside = pad_at_point(self.model, x, y, self.canvas._front_layer)

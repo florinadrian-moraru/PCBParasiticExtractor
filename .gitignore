@@ -25,3 +25,7 @@ fields/
 fields.previous*/
 op/
 op.previous*/
+
+# installer build
+dist/
+version.json

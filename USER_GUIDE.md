@@ -71,7 +71,19 @@ choose their own path. The field solvers find the current distribution; the prog
 
 ## 2. Installing and the four external tools
 
-Python 3.12+ (developed on 3.14) and these packages (`requirements.txt`):
+**With the installer (Windows):** install 64-bit Python 3.11 or newer (python.org), Elmer and ParaView, then
+run `PCBParasiticExtractor-<version>-Setup.exe` from the GitHub releases page. No administrator rights are
+needed: it installs in `%LOCALAPPDATA%\Programs\PCBParasiticExtractor`, makes a private Python environment
+(`.venv`, a few minutes, needs the internet) and puts an icon on the desktop and in the Start menu. It
+warns when Elmer or ParaView is missing; the rest of the application works without them.
+*Help > Check for Updates* compares this copy with the latest GitHub release and offers to download
+and run the new installer (projects and results are not touched). To repair the Python environment, run
+`installer\setup_env.ps1` in the install folder again.
+
+To make a release: raise `__version__` in `app/version.py`, commit, tag `v<version>` and push the tag;
+the GitHub workflow `.github/workflows/release.yml` builds the installer and attaches it to the release.
+
+**From the source:** Python 3.12+ (developed on 3.14) and these packages (`requirements.txt`):
 
 ```
 pip install -r requirements.txt     # gerbonara shapely PySide6 gmsh numpy scipy pypeec psutil
@@ -518,7 +530,12 @@ real parts (capacitors, resistors) placed on their pads and the current waveform
 terminals (a CSV from QSpice, from a scope, or from anything else).
 
 **1. Place the components.** Mode *Place component*: click the two pads of a part. The dialog asks
-for the name, the side (top / bottom) and the impedance:
+for the name, the side (top / bottom) and the impedance. With the board's IPC-356 netlist loaded, the
+name proposed is the part's designator in the layout (C1133 ...); *Edit > Name Components by Their Board
+Designators* renames components placed earlier. Give the parts the same names in the QSpice schematic:
+the simulated currents then map to the parts without a translation table. Every part has its own model,
+so different capacitor types (each with its own CSV files) can sit on one board; select several rows
+of the component table to give them one model at once. The report shows each type's curves.
 - **Series C - ESR - ESL** (C = 0 gives a resistor or an R-L), or
 - **SPICE model**: an R/L/C-only subcircuit, such as the Murata, TDK or KEMET capacitor models
   (`.lib`). The dialog shows |Z| at 100 kHz, 1 MHz and 10 MHz as a check.

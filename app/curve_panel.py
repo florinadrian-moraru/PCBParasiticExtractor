@@ -228,55 +228,8 @@ class CurvePanel(QWidget):
     def _draw(self):
         if self.canvas is None:
             return
-        fig, cm = self.fig, self._cm
-        fig.clear()
-        v, t = self.bias.value(), self.temp.value()
-        ax = fig.subplots(2, 2)
-        (a1, a2), (a3, a4) = ax
-        for a, title, xl, yl in ((a1, "Impedance and ESR", "Frequency (Hz)", "mOhm"), (a2, "ESL", "Frequency (Hz)", "nH"),
-                                 (a3, "Capacitance over DC bias", "DC bias (V)", "nF"),
-                                 (a4, "Capacitance over temperature", "Temperature (°C)", "nF")):
-            a.set_title(title, fontsize=9, loc="left")
-            a.set_xlabel(xl, fontsize=8)
-            a.set_ylabel(yl, fontsize=8)
-            a.tick_params(labelsize=8)
-            a.grid(True, color="#dddddd", lw=0.6)
-            a.spines[["top", "right"]].set_visible(False)
-        c_op = None
-        if cm is not None:
-            lo, hi = cm.f_range()
-            f = np.geomspace(lo, hi, 500)
-            p = [cm.point(x, v, t) for x in f]
-            a1.loglog(f, [math.hypot(q["R"], q["X"]) * 1e3 for q in p], color=BLUE, lw=1.8, label="|Z|")
-            a1.loglog(f, [q["R"] * 1e3 for q in p], color=RED, lw=1.8, label="ESR")
-            a1.legend(fontsize=8, frameon=False)
-            f_l = min((g["f_l"] for g in cm.x if g["f_l"]), default=None)
-            if f_l:
-                L = np.array([q["L"] for q in p]) * 1e9
-                a2.semilogx(f[f >= f_l], L[f >= f_l], color=BLUE, lw=1.8, label="from the data")
-                a2.semilogx(f[f < f_l], L[f < f_l], color=BLUE, lw=1.4, ls=(0, (3, 3)), label="held (not resolvable)")
-                a2.legend(fontsize=8, frameon=False, loc="lower left")
-                top = float(np.percentile(L[f >= f_l], 97))
-                a2.set_ylim(0, max(1.35 * top, 0.1))
-            else:
-                a2.text(0.5, 0.5, "the data do not reach\nthe self-resonance", ha="center", va="center", fontsize=8,
-                        color=GREY, transform=a2.transAxes)
-            c_op = cm.point(1e5, v, t)["C"] * 1e9
-
-        def scaled(c, x):                                  # curves given as a change in % have no absolute value
-            y = np.array(c["y"])
-            return y / np.interp(x, c["x"], y) * (c_op or 1.0) if max(y) > 1e-2 else y * 1e9
-        for a, kind, x, u in ((a3, "Cdc", v, "°C"), (a4, "Ct", t, "V")):
-            cs = [c for c in self._curves if c["kind"] == kind]
-            for c, ls in zip(cs, ("-", (0, (5, 2)), (0, (1, 1.5)), "-.")):
-                cond = c["tc"] if kind == "Cdc" else c["dc"]
-                a.plot(c["x"], scaled(c, x), color=BLUE, lw=1.8, ls=ls, label=f"file, at {cond:g} {u}")
-            if c_op:
-                a.plot([x], [c_op], "o", ms=8, color=RED, mec="white", mew=1.2, label=f"used (at {v:g} V, {t:g} °C): {c_op:.4g} nF")
-            if cs or c_op:
-                a.legend(fontsize=8, frameon=False)
-            a.set_ylim(bottom=0)
-        self._freq_axes = (a1, a2)
+        from .cap_plot import draw_model
+        self._freq_axes = draw_model(self.fig, self._cm, self._curves, self.bias.value(), self.temp.value())
         self.canvas.draw_idle()
 
     def _hover(self, ev):

@@ -289,6 +289,29 @@ def excitation_figures(d: dict, out_dir: str) -> dict:
 
 
 # ------------------------------------------------------------------ html
+def cap_figure(d: dict, t: dict, out: str) -> str:
+    """The four capacitor plots (app.cap_plot) of one model_tables entry, from the curves stored in case.json."""
+    try:
+        spec = next(c["model"] for c in d["case"].get("components", []) if c["name"] == t["names"][0])
+        if spec.get("type") != "curves":
+            return ""
+        spec = dict(spec, temp_c=t["temp_c"])
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from .cap_curves import prepared
+        from .cap_plot import draw_model
+        fig = plt.figure(figsize=(9, 5.6), facecolor="white")
+        draw_model(fig, prepared(spec), spec["curves"], float(spec.get("dc_bias", 0.0)), float(t["temp_c"]),
+                   marks=[r[0] for r in t["rows"]])
+        fig.tight_layout()
+        fig.savefig(out, dpi=150)
+        plt.close(fig)
+        return out
+    except Exception:                                          # noqa: BLE001 - the figure is optional
+        return ""
+
+
 def _img(path):
     with open(path, "rb") as fh:
         return "data:image/png;base64," + base64.b64encode(fh.read()).decode()
@@ -575,11 +598,17 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
         out.append("<h2>Components</h2><table><tr>" + "".join(f"<th>{_e(k.replace('_', ' '))}</th>" for k in keys) + "</tr>"
                    + "".join("<tr>" + "".join(f"<td>{_e(r[k])}</td>" for k in keys) + "</tr>" for r in d["comps"])
                    + "</table>")
-        for t in s.get("component_curves") or []:
+        for k, t in enumerate(s.get("component_curves") or []):
+            png = cap_figure(d, t, os.path.join(build, f"capacitor_{k}.png"))
             out.append(f"<h3>Capacitor data used: {_e(t['part'] or 'CSV curves')}</h3><p>Parts {_e(', '.join(t['names']))}, at a "
                        f"DC bias of {t['dc_bias']:g} V and {t['temp_c']:g} &deg;C"
                        + (f"; self-resonance {t['srf'] / 1e6:.3g} MHz" if t["srf"] else "") + ".</p>"
-                       "<table><tr><th class='n'>Harmonic</th><th class='n'>f (kHz)</th><th class='n'>ESR (m&Omega;)</th>"
+                       + (fig(png, f"Capacitor {_e(t['part'] or '')} at {t['dc_bias']:g} V and {t['temp_c']:g} &deg;C "
+                                   f"(part {_e(t['names'][0])}): |Z| and ESR from the measured curves, the dots at the "
+                                   "harmonics solved; ESL derived from them (dashed where |Z| is too capacitive to read "
+                                   "it); C over DC bias and temperature from the files, the red dot is the value used.")
+                          if png else "")
+                       + "<table><tr><th class='n'>Harmonic</th><th class='n'>f (kHz)</th><th class='n'>ESR (m&Omega;)</th>"
                        "<th class='n'>C (nF)</th><th class='n'>ESL (nH)</th><th class='n'>X (m&Omega;)</th>"
                        "<th class='n'>|Z| (m&Omega;)</th></tr>"
                        + "".join(f"<tr><td class='n'>{format(f / d['f0'], '.0f') if d['f0'] else ''}</td><td class='n'>{f / 1e3:.5g}</td>"
