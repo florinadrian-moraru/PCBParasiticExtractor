@@ -6,7 +6,7 @@ commit between releases can still tell whether the repository moved on."""
 import json
 import os
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 REPO = "florinadrian-moraru/PCBParasiticExtractor"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
