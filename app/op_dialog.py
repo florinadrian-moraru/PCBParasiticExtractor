@@ -837,7 +837,8 @@ class OperatingPointDialog(QDialog):
     # ---- CSV
     def _browse(self):
         p, _ = QFileDialog.getOpenFileName(self, "Current waveforms", os.path.dirname(self.csv.text()),
-                                           "CSV / text (*.csv *.txt *.dat);;All files (*)")
+                                           "Waveforms (*.csv *.txt *.dat *.qraw);;QSpice (*.qraw);;CSV / text (*.csv *.txt *.dat);;"
+                                           "All files (*)")
         if p:
             self.csv.setText(p)
             self._load(force=True)
@@ -859,7 +860,12 @@ class OperatingPointDialog(QDialog):
                 and self._w.source == self.csv.text().strip()):
             return
         try:
-            self._w = read_csv(self.csv.text().strip())
+            path = self.csv.text().strip()
+            if path.lower().endswith(".qraw"):
+                from .qraw import read_qraw
+                self._w = read_qraw(path)
+            else:
+                self._w = read_csv(path)
             self._csv_loaded = key
         except (OSError, WaveformError, ValueError) as exc:
             self._w = None
@@ -869,8 +875,15 @@ class OperatingPointDialog(QDialog):
             return
         w = self._w
         dt = (w.t[-1] - w.t[0]) / max(1, len(w.t) - 1)
+        dirs = {}
+        if w.source.lower().endswith(".qraw"):
+            from .qraw import current_directions
+            dirs = current_directions(w.source)
+        cols_txt = ", ".join(c + (f" [{dirs[c.upper()]}]" if c.upper() in dirs else "") for c in w.columns)
         self.csv_info.setText(f"{len(w.t)} samples, {(w.t[-1] - w.t[0]) * 1e6:.4g} us, mean step {dt * 1e9:.4g} ns; "
-                              f"columns: {', '.join(w.columns)}")
+                              f"columns: {cols_txt}"
+                              + ("\n[a -> b]: the current flows from node a through the part to node b (QSpice's "
+                                 "I(X)); give scale -1 where it flows OUT of the board's terminal." if dirs else ""))
         self._fill_map(list(w.columns))
         self._detect()
 
@@ -965,6 +978,8 @@ class OperatingPointDialog(QDialog):
         if self._w is None or getattr(self, "_sp", None) is None:
             return {}
         out = window_waveform(self._w, self._sp, self._mp)
+        from .waveforms import omitted_harmonics
+        out["omitted"] = omitted_harmonics(self._sp, [h["k"] for h in self._harm if not h.get("dc")], self._mp)
         if self._sp.envelope is not None and self._env:
             out["envelope"] = self._env               # whole record: the crest period above, and the envelope
         return out
@@ -1069,10 +1084,12 @@ class OperatingPointDialog(QDialog):
                              f"varies along the envelope is not modelled (the losses are taken at fixed harmonic "
                              f"frequencies).")
             if len(mapping) > 1 and e["coherence_min"] < 0.99:
-                lines.append(f"  WARNING: the terminal currents do not keep the same ratio over the envelope (coherence "
-                             f"{e['coherence_min']:.3f} at harmonic {e['coherence_worst_k']}; 1 = same ratio in every "
-                             f"period). Each harmonic is solved along the dominant pattern; up to "
-                             f"{100 * (1 - e['coherence_min']):.1f} % of that harmonic's current pattern is left out.")
+                share = e.get("incoherent_share", 1 - e["coherence_min"])
+                what = (f"the terminal currents do not keep the same ratio over the envelope (lowest coherence "
+                        f"{e['coherence_min']:.3f} at harmonic {e['coherence_worst_k']}; 1 = same ratio in every "
+                        f"period). Each harmonic is solved along its dominant pattern; weighted by each harmonic's "
+                        f"expected loss, about {100 * share:.2g} % of the loss is left out")
+                lines.append(("  WARNING: " + what + ".") if share > 0.02 else ("  Note: " + what + ": negligible."))
         lines.append(f"Fundamental {sp.f0:.6g} Hz, {sp.n_periods} period(s) analysed; solving "
                      f"{'DC + ' if rep['dc'] else ''}{len(keep)} harmonic(s): {', '.join(str(k) for k in keep)} "
                      f"(up to {rep['highest_hz'] / 1e6:.4g} MHz), covering {100 * rep['covered']:.3f} % of the "

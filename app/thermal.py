@@ -26,8 +26,9 @@ What is modelled
     of the dielectric cells they pass through.
   * Heat source: the loss of the operating point (all harmonics), summed per thermal cell, so the total is
     exact. Optionally (scale_loss_with_t) scaled with the local copper temperature:
-    q(T) = q * (1 + a (T - 20)) / (1 + a (T_op - 20)), T_op = the copper temperature of the operating point.
-    This assumes the current distribution does not change with temperature (slightly pessimistic).
+    q(T) = q * (1 + a (T - 20)) / (1 + a (T_op - 20)), T_op = the copper temperature of the operating point
+    (per voxel, T_op_C in combined.vtu, after an electro-thermal step: app.electrothermal).
+    This assumes the current distribution does not change with temperature; app.electrothermal re-solves it.
   * Surfaces: natural convection (board-level correlations for a horizontal or vertical plate, evaluated at
     the local surface temperature) plus radiation to ambient (emissivity). Optionally a heatsink: a contact
     region on the top or bottom with a thermal resistance (total K/W over the region, or specific K cm^2/W)
@@ -36,11 +37,17 @@ What is modelled
     0.1, the via fraction in steps of 1/4 decade, the heat source in steps of 1/24 decade (each class gets the
     volume-weighted mean, so the total heat is exact and local values are within +-5 %).
   * Parts of the operating point (component blocks above / below the board, e.g. capacitors with ESR): not in
-    the thermal grid; their loss (block + leads) goes into the outer copper under their leads (parts_heat =
-    "pads", not scaled with temperature) or is left out ("none").
-What is NOT modelled: other heat sources on the board (other parts, other nets' losses), the parts' bodies and their
-heatsinking, solder mask, an enclosure, forced air. The result is the temperature caused by this trace's
-loss alone, in the cooling conditions given.
+    the thermal grid. parts_heat = "bodies" (default): each part is a box on its pads (size from part_sizes,
+    else its pads' extent and part_h_mm) with its own temperature: P + G (T_pads - T_body) = air(T_body), G the
+    conduction of a uniformly heated bar (k = part_k) plus half a lead (part_r_lead); air = convection on its
+    top and exposed sides (board correlations and the board's lengths) + radiation (part_emissivity); the
+    board faces under it are adiabatic. G (T_body - T_pads) enters its pad cells as a heat source table in T.
+    "pads": the whole loss into the outer copper under the leads (not scaled with temperature); "none": left
+    out. part_limits: rating per pattern (C*=125), checked in the report.
+  * T_stack.npz: the temperature of every stack layer per (x, y) cell, read by the electro-thermal step.
+What is NOT modelled: other heat sources on the board (other parts, other nets' losses), solder mask, an
+enclosure, forced air. The result is the temperature caused by this trace's loss alone, in the cooling
+conditions given.
 """
 from __future__ import annotations
 
@@ -69,6 +76,10 @@ class ThermalSettings:
     cool_top: bool = True
     cool_bottom: bool = True
     cool_edges: bool = True
+    # forced air (0 = still air): a uniform stream along the board, over the cooled top / bottom (and edges)
+    air_speed_m_s: float = 0.0
+    air_dir: str = "+x"                      # the air flows towards +x, -x, +y or -y
+    air_strips: int = 16                     # strips along the flow, each with the h at its distance from the edge
     # heatsink
     heatsink: bool = False
     hs_side: str = "bottom"                  # "top" | "bottom"
@@ -89,9 +100,27 @@ class ThermalSettings:
     dielectric_cell_mm: float = 0.4          # dielectric layers: cells at most this thick
     # electro-thermal
     scale_loss_with_t: bool = True
-    # parts of the operating point (component blocks above / below the board, e.g. capacitors with ESR): their
-    # loss (block + leads) goes "pads" = into the outer copper under the part's leads, or "none" = left out
-    parts_heat: str = "pads"
+    # parts of the operating point (component blocks above / below the board, e.g. capacitors with ESR):
+    #   "bodies" = each part is a body (box) on its pads: its own loss heats it, it passes heat to the pads through
+    #              its terminations and loses heat to the air from its top and its exposed sides; the board under
+    #              it does not see the air. Its temperature is reported and checked against part_limits.
+    #   "pads"   = its loss goes into the outer copper under its leads (no body)
+    #   "none"   = left out
+    parts_heat: str = "bodies"
+    part_sizes: str = ""                     # "C*=6.1x5.3x3.0; U1=10x10x2": length (along the pads) x width x
+                                             # height in mm; parts not named: from their pads, height part_h_mm
+    part_h_mm: float = 2.5
+    part_k: float = 5.0                      # W/m/K: effective conductivity of the body along its length
+    part_r_lead: float = 0.0                 # K/W of each termination / lead (metal frame, leg) between body and pad
+    part_emissivity: float = 0.9
+    part_limits: str = ""                    # "C*=125; U1=150": highest allowed body temperature, degC
+    # other heat sources (switches, magnetics, ...): "Q1=5.2; Q2=5.2; T1*=1.5" W per reference designator (patterns:
+    # each matching part gets that power), placed on their pads from the IPC-356 netlist (other_netlist; empty =
+    # the project's netlist, else an IPC-356 file in the fab folder); bodies like the parts above (sizes from
+    # part_sizes, else the pads' extent and part_h_mm; limits from part_limits), or into their pads with
+    # parts_heat = "pads"
+    other_sources: str = ""
+    other_netlist: str = ""
     # solver
     max_nonlinear: int = 60
     n_cores: int = 1                         # >1: the mesh is split in n parts, ElmerSolver_mpi under mpiexec
@@ -225,6 +254,346 @@ def h_natural(dT: float, t_amb_k: float, L: float, where: str) -> float:
     return nu_ * k / L
 
 
+def h_forced_avg(x0: float, x1: float, u: float, t_film_k: float) -> float:
+    """Forced convection (W/m^2/K), mean over the stretch x0..x1 (m from the leading edge) of a flat plate in a
+    stream of speed u: laminar h_x = 0.332 k / x Re_x^1/2 Pr^1/3, turbulent above Re_x = 5e5:
+    h_x = 0.0296 k / x Re_x^0.8 Pr^1/3 (integrated in closed form)."""
+    if u <= 0:
+        return 0.0
+    k, nu, pr = _air(t_film_k)
+    x0, x1 = max(x0, 1e-4), max(x1, max(x0, 1e-4) + 1e-6)
+    xt = 5e5 * nu / u
+    c_l = 0.332 * k * pr ** (1 / 3) * math.sqrt(u / nu)          # h_x = c_l x^-1/2
+    c_t = 0.0296 * k * pr ** (1 / 3) * (u / nu) ** 0.8           # h_x = c_t x^-0.2
+    q = 0.0
+    a, b = x0, min(x1, xt)
+    if b > a:
+        q += 2 * c_l * (math.sqrt(b) - math.sqrt(a))
+    a, b = max(x0, xt), x1
+    if b > a:
+        q += 1.25 * c_t * (b ** 0.8 - a ** 0.8)
+    return q / (x1 - x0)
+
+
+def h_mixed(dT: float, t_amb_k: float, L: float, where: str, xf=None, u: float = 0.0) -> float:
+    """Natural convection, combined with forced convection over xf = (x0, x1) m from the leading edge at u
+    m/s: (h_n^3 + h_f^3)^1/3 (Churchill's mixed-convection blend)."""
+    hn = h_natural(dT, t_amb_k, L, where)
+    if not xf or u <= 0:
+        return hn
+    hf = h_forced_avg(xf[0], xf[1], u, t_amb_k + max(dT, 0.0) / 2)
+    return (hn ** 3 + hf ** 3) ** (1 / 3)
+
+
+def flow_frame(bounds, s: "ThermalSettings"):
+    """(distance along the flow from the board's leading edge in m for x, y in mm, flow length in m)."""
+    bx0, by0, bx1, by1 = bounds
+    d = (s.air_dir or "+x").strip().lower()
+    if d == "+x":
+        return (lambda x, y: (np.asarray(x, float) - bx0) * 1e-3), (bx1 - bx0) * 1e-3
+    if d == "-x":
+        return (lambda x, y: (bx1 - np.asarray(x, float)) * 1e-3), (bx1 - bx0) * 1e-3
+    if d == "+y":
+        return (lambda x, y: (np.asarray(y, float) - by0) * 1e-3), (by1 - by0) * 1e-3
+    if d == "-y":
+        return (lambda x, y: (by1 - np.asarray(y, float)) * 1e-3), (by1 - by0) * 1e-3
+    raise ThermalError(f"air direction '{s.air_dir}': use +x, -x, +y or -y")
+
+
+# ------------------------------------------------------------------ part bodies
+def parse_patterns(text: str, kind=float) -> list:
+    """'C*=125; U1=150' -> [('C*', 125.0), ('U1', 150.0)] (first match wins)."""
+    out = []
+    for item in (text or "").replace(",", ";").split(";"):
+        if "=" not in item:
+            continue
+        k, v = item.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if k and v:
+            out.append((k, kind(v)))
+    return out
+
+
+def match_pattern(name: str, pats: list):
+    import fnmatch
+    for k, v in pats:
+        if fnmatch.fnmatchcase(name.upper(), k.upper()):
+            return v
+    return None
+
+
+def _size(text: str):
+    a = [float(x) for x in text.lower().replace("*", "x").split("x") if x.strip()]
+    if len(a) != 3 or min(a) <= 0:
+        raise ThermalError(f"part size '{text}': give length x width x height in mm, e.g. 6.1x5.3x3")
+    return a
+
+
+def part_conductance(p: dict, s: ThermalSettings) -> float:
+    """W/K between the body (its mean temperature) and its pads: conduction along the body (uniform heating,
+    both ends held: mean rise P L / (12 k A)) in series with the two leads in parallel."""
+    L, W, H = p["L"] * 1e-3, p["W"] * 1e-3, p["H"] * 1e-3
+    r = L / (12.0 * s.part_k * W * H) + s.part_r_lead / 2.0
+    return 1.0 / max(r, 1e-9)
+
+
+def body_balance(P: float, tp: float, p: dict, s: ThermalSettings, ta: float):
+    """Body of one part at pad temperature tp (K): P + G (tp - tb) = air(tb). Returns (tb, q_board, q_air) in
+    K, W into the board (negative: the body cools the pads), W to the air."""
+    G = p["G"]
+
+    def air(tb):
+        dt = tb - ta
+        a = abs(dt)
+        h_top = h_mixed(a, ta, p["Lc"], p["where_top"], p.get("xf"), s.air_speed_m_s)
+        h_side = h_mixed(a, ta, p["Lc_side"], "vertical", p.get("xf"), s.air_speed_m_s)
+        conv = (p["A_top"] * h_top + p["A_side"] * h_side) * dt
+        return conv + s.part_emissivity * SIGMA_SB * (p["A_top"] + p["A_side"]) * (tb ** 4 - ta ** 4)
+    lo, hi = min(tp, ta) - 1.0, max(tp, ta) + P / G + 400.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if P + G * (tp - mid) - air(mid) > 0:
+            lo = mid
+        else:
+            hi = mid
+    tb = 0.5 * (lo + hi)
+    return tb, G * (tb - tp), air(tb)
+
+
+def part_bodies(case: dict, cen, p_w, in_part, top_side, s: ThermalSettings, L_board=(0.05, 0.05), log=print) -> list:
+    """The parts of the operating point as bodies: owner of every part voxel (nearest pad-to-pad segment on its
+    side), loss, size (from part_sizes, else the extent of its voxels and part_h_mm), exposed areas.
+    Convection from a body uses the board's lengths (L_board = horizontal, vertical; m): a body a few mm tall
+    sits in the board's boundary layer, so its own small size would overstate its cooling."""
+    comps = case.get("components") or []
+    idx = np.where(in_part)[0]
+    if not comps or not len(idx):
+        return []
+    P2 = cen[idx, :2]
+    d = np.full((len(comps), len(idx)), np.inf)
+    for k, c in enumerate(comps):
+        a, b = np.array(c["pads"][0][:2], float), np.array(c["pads"][1][:2], float)
+        ab = b - a
+        t = np.clip(((P2 - a) @ ab) / max(float(ab @ ab), 1e-12), 0.0, 1.0)
+        dist = np.linalg.norm(P2 - (a + t[:, None] * ab), axis=1)
+        d[k] = np.where(top_side[idx] == (c.get("side", "top") == "top"), dist, np.inf)
+    own = d.argmin(0)
+    dx = float(case.get("grid", {}).get("dx_mm", 0.0) or 0.0)
+    sizes = parse_patterns(s.part_sizes, _size)
+    parts = []
+    for k, c in enumerate(comps):
+        sel = idx[own == k]
+        if not len(sel):
+            continue
+        ax = int(c.get("axis", 0)) if int(c.get("axis", 0)) in (0, 1) else 0
+        a, b = np.array(c["pads"][0][:2], float), np.array(c["pads"][1][:2], float)
+        given = match_pattern(c["name"], sizes)
+        if given:
+            L, W, H = given
+        else:
+            L = float(np.ptp(cen[sel, ax])) + dx
+            W = float(np.ptp(cen[sel, 1 - ax])) + dx
+            H = s.part_h_mm
+        parts.append(dict(name=c["name"], k=k, side=c.get("side", "top"), axis=ax, cx=float((a[0] + b[0]) / 2),
+                          cy=float((a[1] + b[1]) / 2), L=L, W=W, H=H, P=float(p_w[sel].sum()), vox=sel,
+                          size_from="given" if given else "pads"))
+    finish_bodies(parts, s, L_board)
+    log(f"part bodies: {len(parts)} ({sum(p['P'] for p in parts) * 1e3:.1f} mW); e.g. {parts[0]['name']} "
+        f"{parts[0]['L']:.2f} x {parts[0]['W']:.2f} x {parts[0]['H']:.2f} mm ({parts[0]['size_from']}), "
+        f"{1 / parts[0]['G']:.1f} K/W body to pads, exposed sides {parts[0]['A_side'] * 1e6:.0f} mm2" if parts else
+        "part bodies: none")
+    return parts
+
+
+def finish_bodies(parts: list, s: ThermalSettings, L_board) -> None:
+    """Box, exposed areas (a side facing another body closer than its height counts in proportion, gap /
+    height), convection lengths, conductance and limit of every body (the parts of the operating point and the
+    other heat sources together, so that they shade each other)."""
+    for p in parts:
+        hx, hy = (p["L"], p["W"]) if p["axis"] == 0 else (p["W"], p["L"])
+        p["box"] = (p["cx"] - hx / 2, p["cy"] - hy / 2, p["cx"] + hx / 2, p["cy"] + hy / 2)
+    for p in parts:
+        x0, y0, x1, y1 = p["box"]
+        a_side = 0.0
+        for dirn in ("xm", "xp", "ym", "yp"):
+            gap = np.inf
+            for o in parts:
+                if o is p or o["side"] != p["side"]:
+                    continue
+                u0, v0, u1, v1 = o["box"]
+                if dirn in ("xm", "xp") and min(y1, v1) - max(y0, v0) > 0.3 * (y1 - y0):
+                    g = x0 - u1 if dirn == "xm" else u0 - x1
+                elif dirn in ("ym", "yp") and min(x1, u1) - max(x0, u0) > 0.3 * (x1 - x0):
+                    g = y0 - v1 if dirn == "ym" else v0 - y1
+                else:
+                    continue
+                if g >= -1e-6:
+                    gap = min(gap, max(g, 0.0))
+            length = (y1 - y0) if dirn in ("xm", "xp") else (x1 - x0)
+            f = 1.0 if not np.isfinite(gap) else min(1.0, gap / max(p["H"], 1e-3))
+            a_side += f * length * p["H"]
+        p["A_top"] = (x1 - x0) * (y1 - y0) * 1e-6
+        p["A_side"] = a_side * 1e-6
+        p["Lc"] = L_board[1] if s.orientation == "vertical" else L_board[0]
+        p["Lc_side"] = L_board[1]
+        p["where_top"] = "vertical" if s.orientation == "vertical" else ("up" if p["side"] == "top" else "down")
+        p["G"] = part_conductance(p, s)
+    lim = parse_patterns(s.part_limits)
+    for p in parts:
+        p["limit_c"] = match_pattern(p["name"], lim)
+
+
+def refdes_of_parts(rows: list, case: dict, netlist: str) -> dict:
+    """{part name: reference designator} for the parts of the operating point, by matching their pads with the
+    IPC-356 records (same side, within 0.05 mm); other heat sources carry their designator already."""
+    if not netlist or not os.path.exists(netlist):
+        return {}
+    import gerbonara as gn
+    from scipy.spatial import cKDTree
+    recs = [r for r in gn.Netlist.open(netlist).test_records if r.ref_des and r.x is not None and not r.is_via]
+    if not recs:
+        return {}
+    xy = np.array([[r.unit.convert_to("mm", r.x) if r.unit else r.x, r.unit.convert_to("mm", r.y) if r.unit else r.y]
+                   for r in recs])
+    tree = cKDTree(xy)
+    comps = {c["name"]: c for c in case.get("components") or []}
+    n_cu = sum(1 for L in case["grid"]["layers"] if L[0].startswith("cu"))
+    out = {}
+    for r in rows:
+        c = comps.get(r["name"])
+        if c is None or r.get("source") == "given":
+            continue
+        want = 1 if c.get("side", "top") == "top" else n_cu
+        cand = None
+        for q in c["pads"]:
+            refs = {recs[i].ref_des for i in tree.query_ball_point(q[:2], 0.05)
+                    if int(recs[i].access_layer or 0) in (0, want)}
+            cand = refs if cand is None else cand & refs
+        if cand and len(cand) == 1:
+            out[r["name"]] = next(iter(cand))
+    return out
+
+
+def kitherm_export(summary: dict, out_dir: str, refdes: dict) -> None:
+    """part_powers.csv and kitherm_sources.txt: the heat of every part body of this case as KiTherm commands
+    (KiTherm: KiCad board thermal tool, github.com/samerps/KiTherm; its documented CLI only)."""
+    rows = summary.get("parts") or []
+    if not rows:
+        return
+    with open(os.path.join(out_dir, "part_powers.csv"), "w") as fh:
+        fh.write("designator,name,side,power_W,source,t_body_c,limit_c\n")
+        for r in rows:
+            fh.write(f"{refdes.get(r['name'], r['name'])},{r['name']},{r['side']},{r['loss_mW'] * 1e-3:.6g},"
+                     f"{r.get('source', '')},{r['t_body_c']:.2f},{'' if r['limit_c'] is None else r['limit_c']}\n")
+    st = summary["settings"]
+    L = ["# The heat of the part bodies of this thermal case, as KiTherm commands (KiTherm: a KiCad board thermal",
+         "# tool, https://github.com/samerps/KiTherm, early development). Run them in the folder of the board's",
+         "# KiTherm project (BOARD.thermal.json, made by 'python -m kitherm init' from the .kicad_pcb); 'add' makes a",
+         "# source, 'set' changes one that exists. Parts whose designator was not found in the netlist keep the",
+         "# name they have here: check them. KiTherm takes lumped part powers only, so the copper's own loss",
+         f"# ({summary.get('copper_heat_W', 0):.3g} W, spread along the traces) is NOT in these commands.",
+         ""]
+    for r in rows:
+        ref = refdes.get(r["name"], r["name"])
+        L.append(f'python -m kitherm sources BOARD.thermal.json add {ref} --power {r["loss_mW"] * 1e-3:.4g}'
+                 + ("" if ref != r["name"] or r.get("source") == "given" else "    # designator not found"))
+    L += ["", "# or, for sources that exist already:"]
+    L += [f'python -m kitherm sources BOARD.thermal.json set "{refdes.get(r["name"], r["name"])}" --power '
+          f'{r["loss_mW"] * 1e-3:.4g}' for r in rows]
+    lim = ",".join(f"{k}={v:g}" for k, v in parse_patterns(st.get("part_limits", "")))
+    L += ["", f"# solve and check the limits (KiTherm's own ambient and air settings apply, here: ambient "
+              f"{summary['t_amb_c']:g} degC"
+              + (f", air {st['air_speed_m_s']:g} m/s" if st.get("air_speed_m_s") else ", still air") + ")",
+          "python -m kitherm run BOARD.thermal.json --case CASE --json" + (f' --limit "{lim}"' if lim else "")]
+    with open(os.path.join(out_dir, "kitherm_sources.txt"), "w") as fh:
+        fh.write("\n".join(L) + "\n")
+
+
+def find_netlist(op_dir: str, fab_dir: str, given: str = "") -> str:
+    """The IPC-356 netlist for the other heat sources: given, else the project's, else one in the fab folder."""
+    if given:
+        return given
+    from .layout import find_project
+    root = find_project(op_dir)
+    if root:
+        try:
+            with open(os.path.join(root, "project.json")) as fh:
+                nl = json.load(fh).get("netlist") or ""
+            if nl and os.path.exists(nl):
+                return nl
+        except (OSError, ValueError):
+            pass
+    if fab_dir and os.path.isdir(fab_dir):
+        from pathlib import Path
+        from .fabfiles import _sniff
+        for nm in sorted(os.listdir(fab_dir)):
+            try:
+                if _sniff(Path(fab_dir) / nm)[0] == "ipc356":
+                    return os.path.join(fab_dir, nm)
+            except (OSError, ValueError, IndexError, TypeError):
+                continue
+    return ""
+
+
+def other_sources(s: ThermalSettings, netlist: str, n_cu: int, taken_pads: list, log=print) -> list:
+    """Bodies for the other heat sources (see ThermalSettings.other_sources): pads from the IPC-356 netlist."""
+    pats = parse_patterns(s.other_sources)
+    if not pats:
+        return []
+    if not netlist or not os.path.exists(netlist):
+        raise ThermalError("Other heat sources need the board's IPC-356 netlist (the project's, or give it in the "
+                           "thermal settings): none found.")
+    import gerbonara as gn
+    recs = {}
+    for r in gn.Netlist.open(netlist).test_records:
+        if r.ref_des and r.x is not None and r.y is not None and not r.is_via:
+            recs.setdefault(r.ref_des, []).append(r)
+    sizes = parse_patterns(s.part_sizes, _size)
+    taken = np.array(taken_pads, float).reshape(-1, 2)
+    out, missing = [], []
+    for pat, pw in pats:
+        hit = [ref for ref in recs if match_pattern(ref, [(pat, 1.0)]) is not None]
+        if not hit:
+            missing.append(pat)
+    for ref in sorted(recs):
+        pw = match_pattern(ref, pats)
+        if pw is None or pw <= 0:
+            continue
+        rs = recs[ref]
+        rects = []
+        for r in rs:
+            cv = (lambda v: r.unit.convert_to("mm", v)) if r.unit is not None else (lambda v: v)
+            x, y = cv(r.x), cv(r.y)
+            w = cv(r.w) if r.w else 0.5
+            h = cv(r.h) if r.h else w
+            if r.rotation and int(round(r.rotation)) % 180 == 90:
+                w, h = h, w
+            rects.append((x - w / 2, y - h / 2, x + w / 2, y + h / 2))
+        if len(taken) and min(np.hypot(taken[:, 0] - (q[0] + q[2]) / 2, taken[:, 1] - (q[1] + q[3]) / 2).min()
+                              for q in rects) < 0.05:
+            log(f"other heat source {ref}: its pads are those of a part placed in the operating point: left out "
+                f"(that part's loss comes from the operating point)")
+            continue
+        acc = {int(r.access_layer or 0) for r in rs}
+        side = "bottom" if acc and acc <= {n_cu} and n_cu > 1 else "top"
+        rects = [q for q, r in zip(rects, rs) if int(r.access_layer or 0) in (0, 1 if side == "top" else n_cu)] or rects
+        x0, y0 = min(q[0] for q in rects), min(q[1] for q in rects)
+        x1, y1 = max(q[2] for q in rects), max(q[3] for q in rects)
+        ax = 0 if (x1 - x0) >= (y1 - y0) else 1
+        given = match_pattern(ref, sizes)
+        if given:
+            L, W, H = given
+        else:
+            L, W, H = max(x1 - x0, y1 - y0), min(x1 - x0, y1 - y0), s.part_h_mm
+        out.append(dict(name=ref, k=None, side=side, axis=ax, cx=(x0 + x1) / 2, cy=(y0 + y1) / 2, L=L, W=W, H=H,
+                        P=float(pw), vox=None, rects=rects, size_from="given" if given else "pads", other=True))
+    if missing:
+        log(f"warning: other heat sources not in the netlist: {', '.join(missing)}")
+    log(f"other heat sources: {len(out)} ({sum(p['P'] for p in out):.3g} W) from {os.path.basename(netlist)}"
+        + (": " + ", ".join(f"{p['name']} {p['P']:g} W ({p['side']})" for p in out[:12]) if out else ""))
+    return out
+
+
 # ------------------------------------------------------------------ build
 def build(op_dir: str, fab_dir: str, s: ThermalSettings, log=print) -> dict:
     import pyvista as pv
@@ -243,10 +612,20 @@ def build(op_dir: str, fab_dir: str, s: ThermalSettings, log=print) -> dict:
     g = pv.read(os.path.join(op_results_dir(op_dir), "combined.vtu"))
     cen = np.asarray(g.cell_centers().points, float)
     p_w = np.asarray(g.cell_data["loss_mW"], float) * 1e-3
+    # temperature at which each voxel's loss was solved: per voxel after an electro-thermal step, else one value
+    t_op_v = (np.asarray(g.cell_data["T_op_C"], float) if "T_op_C" in g.cell_data
+              else np.full(len(p_w), t_op))
     keep = p_w > 0
-    cen, p_w = cen[keep], p_w[keep]
+    cen, p_w, t_op_v = cen[keep], p_w[keep], t_op_v[keep]
     p_total = float(p_w.sum())
-    log(f"loss voxels: {len(p_w)}, total {p_total * 1e3:.1f} mW, copper at {t_op:g} degC in the operating point")
+    t_op_map = "T_op_C" in g.cell_data
+    if t_op_map:
+        t_op = float(np.average(t_op_v, weights=p_w)) if p_total > 0 else t_op
+        log(f"loss voxels: {len(p_w)}, total {p_total * 1e3:.1f} mW, copper at the board temperature of an earlier "
+            f"thermal result: {t_op_v.min():.1f} .. {t_op_v.max():.1f} degC (loss-weighted {t_op:.1f} degC)")
+    else:
+        log(f"loss voxels: {len(p_w)}, total {p_total * 1e3:.1f} mW, copper at {t_op:g} degC in the operating point")
+    p_n = p_w / (1 + ALPHA_CU * (t_op_v - 20.0))           # loss / (1 + a (T_op - 20)): x (1 + a (T - 20)) at T
     # voxel z (from the bottom, voxel thicknesses) -> stack layer index + fraction inside it
     zb, z = [], 0.0
     for L in reversed(layers):
@@ -363,8 +742,10 @@ def build(op_dir: str, fab_dir: str, s: ThermalSettings, log=print) -> dict:
         pos = np.minimum((lay_frac[sel] * len(cand)).astype(int), len(cand) - 1)
         izv[sel] = np.array(cand)[pos]
     P_cu = np.zeros((nx, ny, nz))
+    P_cu_n = np.zeros((nx, ny, nz))
     P_parts = np.zeros((nx, ny, nz))
     np.add.at(P_cu, (ixv[~in_part], iyv[~in_part], izv[~in_part]), p_w[~in_part])
+    np.add.at(P_cu_n, (ixv[~in_part], iyv[~in_part], izv[~in_part]), p_n[~in_part])
     p_parts = float(p_w[in_part].sum())
     if p_parts > 0:
         # the parts' loss (blocks between the pads and their leads): into the outer copper layer of their side,
@@ -373,7 +754,25 @@ def build(op_dir: str, fab_dir: str, s: ThermalSettings, log=print) -> dict:
         first_board = min(j for j in range(len(layers)) if not is_part[j])
         cu_z = [iz for iz, c in enumerate(zcells) if c[1] == "cu"]
         top_side = lay_idx < first_board
-        if s.parts_heat == "pads":
+        if s.parts_heat == "bodies":
+            parts = part_bodies(case, cen, p_w, in_part, top_side, s,
+                                (outline.area / outline.length * 1e-3, (by1 - by0) * 1e-3), log)
+            for p in parts:
+                iz_out = max(cu_z) if p["side"] == "top" else min(cu_z)
+                f_out = cu_frac[cu_of_stack[zcells[iz_out][0]]]
+                v = p["vox"]
+                over = f_out[ixv[v], iyv[v]] >= 0.5
+                cells = {(int(i), int(j)) for i, j in zip(ixv[v][over], iyv[v][over])}
+                if not cells:
+                    comp = case["components"][p["k"]]
+                    for q in comp["pads"]:
+                        cells.add((int(np.clip(np.searchsorted(xe, q[0]) - 1, 0, nx - 1)),
+                                   int(np.clip(np.searchsorted(ye, q[1]) - 1, 0, ny - 1))))
+                p["cells"] = (np.array([c[0] for c in cells]), np.array([c[1] for c in cells]),
+                              np.full(len(cells), iz_out))
+            log(f"parts (component blocks and their leads, outside the board): {p_parts * 1e3:.1f} mW, in "
+                f"{len(parts)} part bodies on their pads")
+        elif s.parts_heat == "pads":
             from scipy.spatial import cKDTree
             for side, iz_out in ((True, max(cu_z)), (False, min(cu_z))):
                 sel = in_part & (top_side == side)
@@ -390,13 +789,54 @@ def build(op_dir: str, fab_dir: str, s: ThermalSettings, log=print) -> dict:
                 f"outer copper under their leads (not scaled with temperature)")
         else:
             log(f"parts (component blocks and their leads, outside the board): {p_parts * 1e3:.1f} mW, left out")
+    if p_parts <= 0 or s.parts_heat != "bodies":
+        parts = []
+    # other heat sources (switches, magnetics ...) on their pads from the IPC-356 netlist
+    others = []
+    if parse_patterns(s.other_sources):
+        cu_z_ = [iz for iz, c in enumerate(zcells) if c[1] == "cu"]
+        taken = [q[:2] for c in case.get("components") or [] for q in c["pads"]]
+        others = other_sources(s, find_netlist(op_dir, fab_dir, s.other_netlist), n_cu, taken, log)
+        xcc, ycc = 0.5 * (xe[:-1] + xe[1:]), 0.5 * (ye[:-1] + ye[1:])
+        for p in others:
+            iz_out = max(cu_z_) if p["side"] == "top" else min(cu_z_)
+            cells = set()
+            for (x0, y0, x1, y1) in p["rects"]:
+                ii = np.where((xcc >= x0) & (xcc <= x1))[0]
+                jj = np.where((ycc >= y0) & (ycc <= y1))[0]
+                if len(ii) and len(jj):
+                    cells.update((int(i), int(j)) for i in ii for j in jj)
+                else:
+                    cells.add((int(np.clip(np.searchsorted(xe, (x0 + x1) / 2) - 1, 0, nx - 1)),
+                               int(np.clip(np.searchsorted(ye, (y0 + y1) / 2) - 1, 0, ny - 1))))
+            p["cells"] = (np.array([c[0] for c in cells]), np.array([c[1] for c in cells]),
+                          np.full(len(cells), iz_out))
+        if s.parts_heat == "bodies":
+            parts = parts + others
+            finish_bodies(parts, s, (outline.area / outline.length * 1e-3, (by1 - by0) * 1e-3))
+        else:                                             # "pads" / "none": into the pads' copper
+            for p in others:
+                ia, ja, ka = p["cells"]
+                np.add.at(P_parts, (ia, ja, ka), p["P"] / len(ia))
+            log(f"other heat sources: {sum(p['P'] for p in others):.3g} W put into their pads (no bodies)")
+    if s.air_speed_m_s > 0 and parts:                     # forced air: each body at its distance from the edge
+        xf_of, _ = flow_frame(outline.bounds, s)
+        for p in parts:
+            x0, y0, x1, y1 = p["box"]
+            d = sorted([float(xf_of(x0, y0)), float(xf_of(x1, y1))])
+            p["xf"] = (max(d[0], 1e-4), max(d[1], d[0] + 1e-4))
     P = P_cu + P_parts
     vol = _areas(xe, ye)[:, :, None] * np.diff(ze)[None, None, :] * 1e-9   # m^3
+    part_id = np.zeros((nx, ny, nz), dtype=np.int64)        # 1 + index into parts: the pad cells of a body
+    for n_, p in enumerate(parts, start=1):
+        part_id[p["cells"]] = n_
+        p["V"] = float(vol[p["cells"]].sum())
     exists = np.repeat(inside[:, :, None], nz, axis=2)
     lost = P[~exists].sum()
     if lost > 1e-6 * p_total:
         log(f"warning: {lost * 1e3:.2f} mW of loss lies outside the board outline and is dropped")
         P_cu[~exists] = 0.0
+        P_cu_n[~exists] = 0.0
         P_parts[~exists] = 0.0
         P = P_cu + P_parts
     # check: the loss of the copper-layer voxels should sit in cells that the fab files call copper
@@ -419,25 +859,31 @@ def build(op_dir: str, fab_dir: str, s: ThermalSettings, log=print) -> dict:
     # --- bodies: unique (material class, source class, share of the parts' heat in 1/4 steps)
     with np.errstate(invalid="ignore", divide="ignore"):
         sbin = np.where(P > 0, np.round(4 * P_parts / np.where(P > 0, P, 1.0)), 0).astype(np.int64)
-    key = (matkey.astype(np.int64) * 1000 + qbin) * 8 + sbin
+    key = ((matkey.astype(np.int64) * 1000 + qbin) * 8 + sbin) * (len(parts) + 1) + part_id
     key[~exists] = -1
     uk, inv = np.unique(key[exists], return_inverse=True)
     body = np.zeros((nx, ny, nz), dtype=np.int32)
     body[exists] = inv + 1
     bodies = []
     flat_kx, flat_kz = kx[exists], kz[exists]
-    flat_P, flat_V, flat_Pp = P[exists], vol[exists], P_parts[exists]
+    flat_P, flat_V, flat_Pp, flat_Pn = P[exists], vol[exists], P_parts[exists], P_cu_n[exists]
+    npart = len(parts) + 1
     for b, kk in enumerate(uk, start=1):
         sel = inv == b - 1
         Vb = flat_V[sel].sum()
-        has_q = bool((kk // 8) % 1000)
+        pid = int(kk % npart)
+        has_q = bool(((kk // npart) // 8) % 1000)
         bodies.append(dict(id=b, kx=float(np.average(flat_kx[sel], weights=flat_V[sel])),
                            kz=float(np.average(flat_kz[sel], weights=flat_V[sel])),
                            q=float(flat_P[sel].sum() / Vb) if has_q else 0.0,
-                           q_parts=float(flat_Pp[sel].sum() / Vb) if has_q else 0.0, n=int(sel.sum())))
+                           q_parts=float(flat_Pp[sel].sum() / Vb) if has_q else 0.0, n=int(sel.sum()),
+                           q_n=float(flat_Pn[sel].sum() / Vb) if has_q else 0.0,
+                           part=pid - 1 if pid else None))
     log(f"{len(bodies)} property classes (bodies); heat in the mesh {P.sum() * 1e3:.1f} mW")
     return dict(xe=xe, ye=ye, ze=ze, zcells=zcells, exists=exists, body=body, bodies=bodies, P=P, vol=vol,
-                P_cu=P_cu, P_parts=P_parts, p_parts_op=p_parts,
+                P_cu=P_cu, P_cu_n=P_cu_n, P_parts=P_parts, p_parts_op=p_parts, parts=parts, part_id=part_id,
+                p_other=float(sum(p["P"] for p in others)), fab_dir=fab_dir,
+                t_op_map=([float(t_op_v.min()), float(t_op_v.max())] if t_op_map else None),
                 kx=kx, kz=kz, q=q, inside=inside, cu_frac=cu_frac, cu_of_stack=cu_of_stack, layers=layers,
                 n_cu=n_cu, p_total=p_total, t_op=t_op, outline=outline, fine=(fx0, fy0, fx1, fy1),
                 case=case, cen=cen, p_w=p_w)
@@ -479,6 +925,8 @@ def write_elmer(m: dict, s: ThermalSettings, case_dir: str, log=print) -> dict:
         np.savetxt(fh, np.column_stack([np.arange(1, ne + 1), m["body"][ex], np.full(ne, 808), en]), fmt="%d")
     # boundary faces: a face of an existing cell whose neighbour does not exist
     faces = []                                            # (tag, parent, n1..n4, ix, iy, area m^2, cz)
+    xc = 0.5 * (xe[:-1] + xe[1:])
+    yc = 0.5 * (ye[:-1] + ye[1:])
     hs = s.heatsink
     hx = s.hs_region_mm or None
 
@@ -498,14 +946,30 @@ def write_elmer(m: dict, s: ThermalSettings, case_dir: str, log=print) -> dict:
             ("yp", (0, 1, 0), [(0, 1, 0), (0, 1, 1), (1, 1, 1), (1, 1, 0)])):
         nb = pad[1 + di:1 + di + nx, 1 + dj:1 + dj + ny, 1 + dk:1 + dk + nz]
         add(dirn, np.argwhere(ex & ~nb), quad)
-    xc = 0.5 * (xe[:-1] + xe[1:])
-    yc = 0.5 * (ye[:-1] + ye[1:])
-    rows, tags_area = [], {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0}
+    rows, tags_area = [], {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.0}
     face_info = []
+    forced = s.air_speed_m_s > 0
+    if forced:                                            # top / bottom split into strips along the flow
+        xf_of, Lf = flow_frame(m["outline"].bounds, s)
+        nst = max(1, int(s.air_strips))
+        st_edges = Lf * (np.arange(nst + 1) / nst) ** 2   # finer near the leading edge, where h changes fast
+        for t in range(nst):
+            tags_area[10 + t] = 0.0
+            tags_area[40 + t] = 0.0
     for dirn, par, nds, a, b, c in faces:
         if dirn in ("top", "bottom"):
             tag = np.full(len(a), 1 if dirn == "top" else 2)
             area = np.diff(xe)[a] * np.diff(ye)[b] * 1e-6
+            for p in m.get("parts", []):                  # under a body: no air (adiabatic; the body cools)
+                if (p["side"] == "top") != (dirn == "top"):
+                    continue
+                x0, y0, x1, y1 = p["box"]
+                tag[(xc[a] >= x0) & (xc[a] <= x1) & (yc[b] >= y0) & (yc[b] <= y1)] = 5 if dirn == "top" else 6
+            if forced:
+                ist = np.clip(np.searchsorted(st_edges, xf_of(xc[a], yc[b])) - 1, 0, nst - 1)
+                base_t = 1 if dirn == "top" else 2
+                strip = tag == base_t
+                tag[strip] = (10 if dirn == "top" else 40) + ist[strip]
             if hs and s.hs_side == dirn:
                 inr = np.ones(len(a), bool) if not hx else ((xc[a] >= hx[0]) & (xc[a] <= hx[2]) &
                                                             (yc[b] >= hx[1]) & (yc[b] <= hx[3]))
@@ -516,7 +980,7 @@ def write_elmer(m: dict, s: ThermalSettings, case_dir: str, log=print) -> dict:
                 area = np.diff(ye)[b] * np.diff(ze)[c] * 1e-6
             else:
                 area = np.diff(xe)[a] * np.diff(ze)[c] * 1e-6
-        for t in (1, 2, 3, 4):
+        for t in tags_area:
             tags_area[t] += float(area[tag == t].sum())
         rows.append(np.column_stack([tag, par, np.zeros(len(a), dtype=np.int64), np.full(len(a), 404), nds]))
         face_info.append((tag, nds, area))
@@ -536,12 +1000,20 @@ def write_elmer(m: dict, s: ThermalSettings, case_dir: str, log=print) -> dict:
     L_v = (ob.bounds[3] - ob.bounds[1]) * 1e-3             # vertical: the height (y extent)
     dts = np.concatenate([[0.0, 0.5, 1, 2, 3, 5, 7.5], np.arange(10, 301, 5.0)])
 
-    def htab(where, L):
-        return "\n".join(f"    {ta + dt:.3f} {h_natural(dt, ta, L, where):.5f}" for dt in dts)
+    u = s.air_speed_m_s
+
+    def htab(where, L, xf=None):
+        return "\n".join(f"    {ta + dt:.3f} {h_mixed(dt, ta, L, where, xf, u):.5f}" for dt in dts)
     if s.orientation == "vertical":
         h_top = h_bot = h_edge = ("vertical", L_v)
     else:
         h_top, h_bot, h_edge = ("up", L_h), ("down", L_h), ("vertical", max(L_v, 1e-3))
+    hdefs = {1: h_top, 2: h_bot, 3: h_edge}               # tag -> (where, L[, (x0, x1) along the flow])
+    if forced:
+        hdefs[3] = h_edge + ((0.0, Lf),)                  # edges: the mean over the whole flow length
+        for t in range(nst):
+            hdefs[10 + t] = h_top + ((st_edges[t], st_edges[t + 1]),)
+            hdefs[40 + t] = h_bot + ((st_edges[t], st_edges[t + 1]),)
     if s.hs_r_mode == "total":
         a_hs = tags_area[4]
         if a_hs <= 0:
@@ -551,12 +1023,18 @@ def write_elmer(m: dict, s: ThermalSettings, case_dir: str, log=print) -> dict:
         h_hs = 1.0 / (s.hs_r_value * 1e-4)
     a_ = ALPHA_CU
 
-    def scale(tk):
-        return (1 + a_ * (tk - K0 - 20)) / (1 + a_ * (m["t_op"] - 20)) if s.scale_loss_with_t else 1.0
+    def copper(b, tk):                                    # the class's copper loss at tk (K)
+        if s.scale_loss_with_t:
+            return b.get("q_n", 0.0) * (1 + a_ * (tk - K0 - 20))
+        return b["q"] - b.get("q_parts", 0.0)
 
     def heat(b, tk):
         qp = b.get("q_parts", 0.0)
-        return (b["q"] - qp) * scale(tk) + qp
+        if b.get("part") is not None:                     # pad cells of a body: copper loss + what the body passes
+            p = m["parts"][b["part"]]
+            return copper(b, tk) + body_balance(p["P"], tk, p, s, ta)[1] / p["V"]
+        return copper(b, tk) + qp
+    t_tab = np.concatenate([np.arange(ta - 30.0, ta + 150.0, 2.0), np.arange(ta + 150.0, ta + 451.0, 10.0)])
     L = ["Header", '  Mesh DB "." "mesh"', "End", "",
          "Simulation", "  Max Output Level = 5", "  Coordinate System = Cartesian 3D",
          "  Simulation Type = Steady State", "  Steady State Max Iterations = 1", "  Output Intervals = 1",
@@ -576,11 +1054,15 @@ def write_elmer(m: dict, s: ThermalSettings, case_dir: str, log=print) -> dict:
     for b in m["bodies"]:
         L += [f"Body {b['id']}", f"  Target Bodies(1) = {b['id']}", "  Equation = 1", f"  Material = {b['id']}",
               "  Initial Condition = 1"]
-        if b["q"] > 0:
+        if b["q"] > 0 or b.get("part") is not None:
             L.append(f"  Body Force = {b['id']}")
         L += ["End", f"Material {b['id']}", "  Density = 1.0",
               f"  Heat Conductivity(3,3) = {b['kx']:.6g} 0 0 0 {b['kx']:.6g} 0 0 0 {b['kz']:.6g}", "End"]
-        if b["q"] > 0:
+        if b.get("part") is not None:
+            L += [f"Body Force {b['id']}", "  Heat Source = Variable Temperature", "    Real"]
+            L += [f"      {tk:.3f} {heat(b, tk):.8g}" for tk in t_tab]
+            L += ["    End", "End"]
+        elif b["q"] > 0:
             L += [f"Body Force {b['id']}", "  Heat Source = Variable Temperature",
                   "    Real", f"      150.0 {heat(b, 150.0):.8g}", f"      900.0 {heat(b, 900.0):.8g}",
                   "    End", "End"]
@@ -595,7 +1077,14 @@ def write_elmer(m: dict, s: ThermalSettings, case_dir: str, log=print) -> dict:
         return out + ["End", ""]
     L += bc(1, 1, h_top if s.cool_top else None, s.cool_top)
     L += bc(2, 2, h_bot if s.cool_bottom else None, s.cool_bottom)
-    L += bc(3, 3, h_edge if s.cool_edges else None, s.cool_edges)
+    L += bc(3, 3, hdefs[3] if s.cool_edges else None, s.cool_edges)
+    n_bc = 4
+    if forced:
+        for t in range(nst):
+            n_bc += 1
+            L += bc(n_bc, 10 + t, hdefs[10 + t] if s.cool_top else None, s.cool_top)
+            n_bc += 1
+            L += bc(n_bc, 40 + t, hdefs[40 + t] if s.cool_bottom else None, s.cool_bottom)
     if s.heatsink:
         L += ["Boundary Condition 4", "  Target Boundaries(1) = 4", f"  External Temperature = {ths:.3f}",
               f"  Heat Transfer Coefficient = {h_hs:.6g}", "End", ""]
@@ -604,7 +1093,7 @@ def write_elmer(m: dict, s: ThermalSettings, case_dir: str, log=print) -> dict:
     with open(os.path.join(case_dir, "ELMERSOLVER_STARTINFO"), "w") as fh:
         fh.write("case.sif\n1\n")
     return dict(nodes=X, nid=nid, used=used, face_info=face_info, tags_area=tags_area, h_hs=h_hs, ta=ta, ths=ths,
-                L_h=L_h, L_v=L_v, hdefs=dict(top=h_top, bottom=h_bot, edge=h_edge), n_nodes=nn, n_el=ne)
+                L_h=L_h, L_v=L_v, hdefs=dict(top=h_top, bottom=h_bot, edge=h_edge), htag=hdefs, n_nodes=nn, n_el=ne)
 
 
 def find_elmer() -> str:
@@ -826,26 +1315,45 @@ def post(m: dict, e: dict, s: ThermalSettings, case_dir: str, out_dir: str, log=
     vol = np.diff(xe)[:, None, None] * np.diff(ye)[None, :, None] * np.diff(ze)[None, None, :]
 
     # heat balance: generated (with the temperature scaling) vs leaving through the surfaces
-    sc = (1 + ALPHA_CU * (Tc - 20)) / (1 + ALPHA_CU * (m["t_op"] - 20)) if s.scale_loss_with_t else np.ones_like(Tc)
-    q_gen = float(np.nansum(m["P_cu"] * sc) + m["P_parts"].sum())
+    if s.scale_loss_with_t:
+        q_cu = float(np.nansum(m["P_cu_n"] * (1 + ALPHA_CU * (Tc - 20))))
+    else:
+        q_cu = float(m["P_cu"].sum())
+    q_gen = q_cu + float(m["P_parts"].sum()) + sum(p["P"] for p in m.get("parts", []))
+    part_rows, q_bodies_air = [], 0.0
+    for p in m.get("parts", []):
+        tp = float(np.average(Tc[p["cells"]], weights=vol[p["cells"]])) + K0
+        tb, qb, qa = body_balance(p["P"], tp, p, s, e["ta"])
+        q_bodies_air += qa
+        lim = p.get("limit_c")
+        part_rows.append(dict(name=p["name"], side=p["side"], loss_mW=p["P"] * 1e3, t_pads_c=tp - K0, t_body_c=tb - K0,
+                              to_board_mW=qb * 1e3, to_air_mW=qa * 1e3, size_mm=[p["L"], p["W"], p["H"]],
+                              size_from=p["size_from"], r_body_k_w=1.0 / p["G"], limit_c=lim,
+                              source="given" if p.get("other") else "operating point",
+                              margin_k=(lim - (tb - K0)) if lim is not None else None))
     ta, ths = e["ta"], e["ths"]
     out = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0}
+    htag = e.get("htag") or {1: e["hdefs"]["top"], 2: e["hdefs"]["bottom"], 3: e["hdefs"]["edge"]}
     for tag, nds, area in e["face_info"]:
         Tf = Tn[nds - 1].mean(1)
-        for t in (1, 2, 3, 4):
+        for t in np.unique(tag):
+            t = int(t)
             sel = tag == t
-            if not sel.any():
-                continue
             if t == 4:
                 out[4] += float((e["h_hs"] * (Tf[sel] - ths) * area[sel]).sum())
                 continue
-            cooled = {1: s.cool_top, 2: s.cool_bottom, 3: s.cool_edges}[t]
+            if t not in htag:                             # 5, 6: under part bodies (adiabatic)
+                continue
+            grp = 1 if (t == 1 or 10 <= t < 40) else 2 if (t == 2 or t >= 40) else 3
+            cooled = {1: s.cool_top, 2: s.cool_bottom, 3: s.cool_edges}[grp]
             if not cooled:
                 continue
-            where, L = e["hdefs"][{1: "top", 2: "bottom", 3: "edge"}[t]]
-            hh = np.array([h_natural(dt, ta, L, where) for dt in (Tf[sel] - ta)])
-            out[t] += float((hh * (Tf[sel] - ta) * area[sel]).sum()
-                            + (s.emissivity * SIGMA_SB * (Tf[sel] ** 4 - ta ** 4) * area[sel]).sum())
+            hd = htag[t]
+            hh = np.array([h_mixed(dt, ta, hd[1], hd[0], hd[2] if len(hd) > 2 else None, s.air_speed_m_s)
+                           for dt in (Tf[sel] - ta)])
+            out[grp] += float((hh * (Tf[sel] - ta) * area[sel]).sum()
+                              + (s.emissivity * SIGMA_SB * (Tf[sel] ** 4 - ta ** 4) * area[sel]).sum())
+    out["bodies"] = q_bodies_air
     q_out = sum(out.values())
 
     # where the loss is: cells with a source
@@ -868,12 +1376,23 @@ def post(m: dict, e: dict, s: ThermalSettings, case_dir: str, out_dir: str, log=
         t_amb_c=s.t_amb_c, t_max_c=float(np.nanmax(Tc)), t_max_at_mm=[float(xc[a]), float(yc[b]), float(zc[c])],
         t_max_layer=zc_layer.get(c), t_net_max_c=float(Tc[src].max()), t_net_mean_c=float(np.average(Tc[src], weights=w)),
         t_board_mean_c=float(np.average(Tc[ex], weights=vol[ex])), per_layer=per_layer, q_gen_W=q_gen, q_out_W=q_out,
-        q_out_by=dict(top=out[1], bottom=out[2], edges=out[3], heatsink=out[4]), loss_op_W=m["p_total"], op_dir=m.get("op_dir", ""),
-        t_op_c=m["t_op"], settings=asdict(s), parts_loss_W=float(m["p_parts_op"]),
-        parts_heat_W=float(m["P_parts"].sum()), board_loss_W=float(m["P_cu"].sum()), areas_m2=dict(top=e["tags_area"][1], bottom=e["tags_area"][2],
+        q_out_by=dict(top=out[1], bottom=out[2], edges=out[3], heatsink=out[4], bodies=out["bodies"]),
+        parts=part_rows, loss_op_W=m["p_total"], op_dir=m.get("op_dir", ""),
+        t_op_c=m["t_op"], t_op_map=m.get("t_op_map"), copper_heat_W=q_cu, settings=asdict(s), parts_loss_W=float(m["p_parts_op"]),
+        other_sources_W=float(m.get("p_other", 0.0)),
+        parts_heat_W=float(m["P_parts"].sum() + sum(r["to_board_mW"] for r in part_rows) * 1e-3), board_loss_W=float(m["P_cu"].sum()), areas_m2=dict(top=e["tags_area"][1], bottom=e["tags_area"][2],
                                                             edges=e["tags_area"][3], heatsink=e["tags_area"][4]),
         h_heatsink=e["h_hs"], L_char_mm=dict(horizontal=e["L_h"] * 1e3, vertical=e["L_v"] * 1e3),
         grid=dict(nx=nx, ny=ny, nz=nz, cells=int(ex.sum()), nodes=e["n_nodes"], bodies=len(m["bodies"])))
+    if summary.get("parts"):                               # designators and the KiTherm export
+        try:
+            nl = find_netlist(m.get("op_dir", ""), m.get("fab_dir", ""), s.other_netlist)
+            rd = refdes_of_parts(summary["parts"], m["case"], nl)
+            for r in summary["parts"]:
+                r["designator"] = r["name"] if r.get("source") == "given" else rd.get(r["name"])
+            kitherm_export(summary, out_dir, rd)
+        except Exception as exc:                            # a report extra: never fail the case for it
+            log(f"note: no designators / KiTherm export: {exc}")
     with open(os.path.join(out_dir, "thermal_summary.json"), "w") as fh:
         json.dump(summary, fh, indent=1)
     # ParaView: the grid with cell temperature, heat source and conductivity
@@ -890,6 +1409,8 @@ def post(m: dict, e: dict, s: ThermalSettings, case_dir: str, out_dir: str, log=
         lay_no[:, :, iz] = Lno
     rg.cell_data["layer"] = flat(lay_no)
     rg.save(os.path.join(out_dir, "thermal_grid.vtr"))
+    from .temp_map import write_stack                      # for an electro-thermal step (app.electrothermal)
+    write_stack(os.path.join(out_dir, "T_stack.npz"), xe, ye, m["zcells"], m["layers"], Tc, ex, vol)
     write_paraview_script(out_dir, summary, sorted(set(zc_layer.values())))
     figures(m, Tc, summary, out_dir)
     txt = report_text(summary)
@@ -919,7 +1440,8 @@ def write_paraview_script(out_dir: str, summary: dict, layers: list) -> str:
     x, y, _z = summary["t_max_at_mm"]
     title = (f"{case}: ambient {summary['t_amb_c']:g} C"
              + (f", heatsink {st['hs_side']} {st['hs_r_value']:g} "
-                f"{'K/W' if st['hs_r_mode'] == 'total' else 'K cm2/W'}" if st.get("heatsink") else ", still air")
+                f"{'K/W' if st['hs_r_mode'] == 'total' else 'K cm2/W'}" if st.get("heatsink") else
+                (f", air {st['air_speed_m_s']:g} m/s {st.get('air_dir', '+x')}" if st.get("air_speed_m_s") else ", still air"))
              + f"\nhottest {summary['t_max_c']:.1f} C at ({x:.1f}, {y:.1f}) mm"
              + (f", L{summary['t_max_layer']}" if summary.get("t_max_layer") else ""))
     script = (PV_TEMPLATE.replace("@VTR@", repr(os.path.abspath(os.path.join(out_dir, "thermal_grid.vtr")).replace("\\", "/")))
@@ -1038,7 +1560,10 @@ def report_text(s: dict) -> str:
     st = s["settings"]
     L = [f"Board temperature from the loss of the operating point ({s['loss_op_W'] * 1e3:.1f} mW at "
          f"{s['t_op_c']:g} degC copper)",
-         f"Ambient {s['t_amb_c']:g} degC; still air, board {st['orientation']}, emissivity {st['emissivity']:g}"
+         f"Ambient {s['t_amb_c']:g} degC; "
+         + (f"forced air {st['air_speed_m_s']:g} m/s towards {st.get('air_dir', '+x')} (mixed with natural convection; "
+            f"local h along the flow in {st.get('air_strips', 16)} strips)" if st.get("air_speed_m_s") else "still air")
+         + f", board {st['orientation']}, emissivity {st['emissivity']:g}"
          + (f"; heatsink on the {st['hs_side']} at {st['hs_temp_c'] if st['hs_temp_c'] is not None else st['t_amb_c']:g} degC, "
             f"{st['hs_r_value']:g} {'K/W over the region' if st['hs_r_mode'] == 'total' else 'K cm2/W'}"
             f" (h = {s['h_heatsink']:.4g} W/m2K)" if st["heatsink"] else ""),
@@ -1054,17 +1579,47 @@ def report_text(s: dict) -> str:
          f"Heat generated {s['q_gen_W'] * 1e3:.1f} mW" + (" (scaled with the local copper temperature)" if st["scale_loss_with_t"] else ""),
          f"Heat leaving   {s['q_out_W'] * 1e3:.1f} mW  (top {s['q_out_by']['top'] * 1e3:.1f}, bottom "
          f"{s['q_out_by']['bottom'] * 1e3:.1f}, edges {s['q_out_by']['edges'] * 1e3:.1f}, heatsink "
-         f"{s['q_out_by']['heatsink'] * 1e3:.1f}); balance {100 * (s['q_out_W'] / s['q_gen_W'] - 1):+.2f} %",
+         f"{s['q_out_by']['heatsink'] * 1e3:.1f}" + (f", part bodies {s['q_out_by']['bodies'] * 1e3:.1f}"
+                                                   if s['q_out_by'].get('bodies') else "") + f"); balance {100 * (s['q_out_W'] / s['q_gen_W'] - 1):+.2f} %",
          f"Grid {s['grid']['nx']} x {s['grid']['ny']} x {s['grid']['nz']}, {s['grid']['cells']} cells on the board, "
          f"{s['grid']['bodies']} property classes"]
-    if s.get("parts_loss_W"):
+    if s.get("other_sources_W"):
+        L.insert(2, f"Other heat sources (given, on their pads from the netlist): {s['other_sources_W']:.3g} W: "
+                    + s["settings"].get("other_sources", ""))
+    if s.get("parts"):
+        rows = s["parts"]
+        n_op = sum(1 for r in rows if r.get("source") != "given")
+        L.insert(2, f"Parts (component blocks and their leads): {s['parts_loss_W'] * 1e3:.1f} mW of the operating "
+                    f"point's loss in {n_op} part bodies on their pads"
+                    + (f", plus {len(rows) - n_op} other heat source bodies" if len(rows) > n_op else "")
+                    + f"; {s['q_out_by'].get('bodies', 0) * 1e3:.1f} mW leaves from the bodies to the air")
+        hot = max(rows, key=lambda r: r["t_body_c"])
+        over = [r for r in rows if r["limit_c"] is not None and r["margin_k"] < 0]
+        L += ["", f"Parts: hottest body {hot['name']} {hot['t_body_c']:.1f} degC (its pads {hot['t_pads_c']:.1f} degC)"
+              + (f"; {len(over)} part(s) ABOVE their limit: " + ", ".join(f"{r['name']} {r['t_body_c']:.1f} > {r['limit_c']:g}"
+                                                                     for r in sorted(over, key=lambda r: r["margin_k"])[:8])
+                 if over else ("; all within their limits" if any(r["limit_c"] is not None for r in rows) else
+                               "; no limits given"))]
+        L.append(f"  {'part':14s} {'loss mW':>8s} {'pads C':>7s} {'body C':>7s} {'limit':>6s} {'margin K':>8s}  size mm")
+        for r in sorted(rows, key=lambda r: -r["t_body_c"]):
+            lim = f"{r['limit_c']:g}" if r["limit_c"] is not None else "-"
+            mar = f"{r['margin_k']:+.1f}" if r["margin_k"] is not None else "-"
+            nm = r["name"] + (f"/{r['designator']}" if r.get("designator") and r["designator"] != r["name"] else "")
+            L.append(f"  {nm:14s} {r['loss_mW']:8.1f} {r['t_pads_c']:7.1f} {r['t_body_c']:7.1f} {lim:>6s} {mar:>8s}  "
+                     f"{r['size_mm'][0]:.2f} x {r['size_mm'][1]:.2f} x {r['size_mm'][2]:.2f} ({r['size_from']})")
+    elif s.get("parts_loss_W"):
         L.insert(2, f"Parts (component blocks and their leads): {s['parts_loss_W'] * 1e3:.1f} mW of the operating "
                     f"point's loss, " + ("put into the board under their leads" if s.get("parts_heat_W")
                                          else "left out (board copper only)"))
-    if abs(s["t_net_mean_c"] - s["t_op_c"]) > 10:
+    if s.get("t_op_map"):
+        L.append(f"Electro-thermal: the operating point was solved with the copper at the board temperature of an "
+                 f"earlier thermal result ({s['t_op_map'][0]:.1f} .. {s['t_op_map'][1]:.1f} degC, loss-weighted "
+                 f"{s['t_op_c']:.1f} degC); this result's loss-weighted copper temperature is {s['t_net_mean_c']:.1f} "
+                 f"degC (difference {s['t_net_mean_c'] - s['t_op_c']:+.1f} K).")
+    elif abs(s["t_net_mean_c"] - s["t_op_c"]) > 10:
         L.append(f"NOTE: the copper is at about {s['t_net_mean_c']:.0f} degC, the operating point was solved at "
                  f"{s['t_op_c']:g} degC: solve the operating point again at about {s['t_net_mean_c']:.0f} degC for a "
-                 f"consistent loss.")
+                 f"consistent loss (Extract > Electro-thermal).")
     return "\n".join(L) + "\n"
 
 

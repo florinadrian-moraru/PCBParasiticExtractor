@@ -260,6 +260,23 @@ def harmonics_for_case(sp: Spectrum, keep: list, dc: bool, mapping: dict, scale:
     return out
 
 
+def omitted_harmonics(sp: Spectrum, keep: list, mapping: dict, rel: float = 1e-9) -> list:
+    """The AC harmonics NOT solved: [[f, sum over the drive terminals of |I_k|^2 (A^2, peak; whole record: the
+    rms over the record)]], those above rel x the largest. For the estimate of their loss after the solve
+    (peec_op: from the resistance the solved harmonics see at their frequencies)."""
+    if not mapping:
+        return []
+    K = min(len(sp.phasors[c]) for c, _ in mapping.values()) - 1
+    i2 = np.zeros(K + 1)
+    for col, sign in mapping.values():
+        i2 += np.abs(np.asarray(sp.phasors[col][:K + 1]) * sign) ** 2
+    i2[0] = 0.0
+    kept = set(int(k) for k in keep)
+    top = float(i2[1:].max()) if K >= 1 else 0.0
+    return [[_sig(k * sp.f0, 7), _sig(float(i2[k]), 5)] for k in range(1, K + 1)
+            if k not in kept and i2[k] > rel * top]
+
+
 ENV_SAMPLES = 1024                    # samples per switching period for the whole-record analysis
 ENV_MAX_SAMPLES = 1 << 25             # whole record: fewer samples per period above this
 
@@ -369,8 +386,9 @@ def envelope_harmonics(sp: Spectrum, keep: list, dc: bool, mapping: dict) -> tup
     env = sp.envelope
     X, N, crest = env["X"], env["n"], env["crest"]
     terms = list(mapping)
-    out, g, cohs = [], {}, {}
+    out, g, cohs, wts = [], {}, {}, {}
     ks = ([0] if dc else []) + [k for k in keep if k > 0]
+    wk = _loss_weight(max(ks) if ks else 1, sp.f0)
     for k in ks:
         A = np.stack([X[col][:, k] * sign for col, sign in (mapping[t] for t in terms)], axis=1)   # (N, m)
         M = (A.T @ A.conj()) / N
@@ -403,6 +421,7 @@ def envelope_harmonics(sp: Spectrum, keep: list, dc: bool, mapping: dict) -> tup
         out.append(e)
         g[str(k)] = [_sig(x, 4) for x in gk]
         cohs[k] = coh
+        wts[k] = float(wk[k]) * tr                  # loss weight of the harmonic: ~ R(f_k) x its current power
     rms_in = {}
     for t in terms:
         col, sign = mapping[t]
@@ -414,6 +433,9 @@ def envelope_harmonics(sp: Spectrum, keep: list, dc: bool, mapping: dict) -> tup
                 t_ms=[_sig((env["t_start"] + (n + 0.5) * T) * 1e3, 7) for n in range(N)], g=g, rms_in=rms_in,
                 coherence_min=float(min(cohs.values())) if cohs else 1.0,
                 coherence_worst_k=int(min(cohs, key=cohs.get)) if cohs else 1,
+                # share of the loss-weighted current left out by solving each harmonic along its dominant pattern
+                incoherent_share=(float(sum(wts[k] * (1 - cohs[k]) for k in cohs) / sum(wts.values()))
+                                  if cohs and sum(wts.values()) > 0 else 0.0),
                 end_mismatch=env["end_mismatch"], f_drift_hz=env["f_drift_hz"], crest_to_mean=env["crest_to_mean"],
                 spp=env["spp"], leftover_s=env["leftover_s"])
     return out, info

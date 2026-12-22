@@ -244,7 +244,9 @@ class PeecRunDialog(QDialog):
     """Runs `python -m app.pypeec_run <case_dir>` and follows it."""
 
     def __init__(self, case, case_dir: str, n_jobs: int = 0, max_gb: float = 12.0, export_fields: bool = False,
-                 field_drives: str = "", parent=None, extra_meta: dict = None):
+                 field_drives: str = "", parent=None, extra_meta: dict = None, resume: bool = False):
+        """resume=True: the folder holds an interrupted run (case.json + checkpoint/): case.json is kept and
+        the run goes on from the frequencies already solved."""
         super().__init__(parent)
         self.setWindowTitle("PyPEEC extraction running")
         self.resize(760, 480)
@@ -266,9 +268,10 @@ class PeecRunDialog(QDialog):
                 while os.path.exists(f"{fdir}.previous{k}"):
                     k += 1
                 os.replace(fdir, f"{fdir}.previous{k}")
-        with open(os.path.join(case_dir, "case.json"), "w") as fh:
-            json.dump({"case": case.to_json(), "n_jobs": n_jobs, "export_fields": bool(export_fields),
-                       "field_drives": field_drives, **(extra_meta or {})}, fh)
+        if not resume:
+            with open(os.path.join(case_dir, "case.json"), "w") as fh:
+                json.dump({"case": case.to_json(), "n_jobs": n_jobs, "export_fields": bool(export_fields),
+                           "field_drives": field_drives, **(extra_meta or {})}, fh)
 
         root = QVBoxLayout(self)
         self.status = QLabel("Starting ...")

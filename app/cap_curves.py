@@ -512,32 +512,59 @@ def describe(spec: dict) -> str:
 
 def model_tables(components: list, freqs: list) -> list:
     """For the reports: [{names, part, dc_bias, temp_c, srf, files, notes, rows: [[f, ESR, C, ESL, X, |Z|]]}], one
-    entry per different curve model among the components of a case."""
+    entry per different curve model among the components of a case. Parts of the same model at different
+    temperatures (electro-thermal: each at its own) give two entries, the coolest and the hottest, with every
+    part's temperature in the notes."""
     out = []
     fs = [f for f in freqs if f > 10]
+    groups = []                                     # [(model, [(name, temp)])] per curves + bias
     for c in components:
         m = c["model"]
         if m.get("type") != "curves":
             continue
-        same = next((o for o in out if o["_m"].get("dc_bias") == m.get("dc_bias")
-                     and o["_m"].get("temp_c") == m.get("temp_c") and o["_m"]["curves"] == m["curves"]), None)
-        if same:
-            same["names"].append(c["name"])
-            continue
-        v, t = float(m.get("dc_bias", 0.0)), float(m.get("temp_c", 25.0))
+        g = next((g for g in groups if g[0].get("dc_bias") == m.get("dc_bias") and g[0]["curves"] == m["curves"]), None)
+        if g is None:
+            g = (m, [])
+            groups.append(g)
+        g[1].append((c["name"], float(m.get("temp_c", 25.0))))
+    for m, members in groups:
+        v = float(m.get("dc_bias", 0.0))
         cm = prepared(m)
-        rows = []
-        for f in fs:
-            p = cm.point(f, v, t)
-            rows.append([f, p["R"], p["C"], p["L"], p["X"], math.hypot(p["R"], p["X"])])
         srcs = []
         for k in m["curves"]:
-            s = f"{k['src']}: {curve_text(k)}"
-            if s not in srcs:
-                srcs.append(s)
-        out.append(dict(_m=m, names=[c["name"]], part=m.get("part", ""), dc_bias=v, temp_c=t, srf=cm.srf(v, t),
-                        esl_from=min((g["f_l"] for g in cm.x if g["f_l"]), default=None),
-                        files=srcs, notes=cm.notes(v, t, fs), rows=rows))
-    for o in out:
-        del o["_m"]
+            s_ = f"{k['src']}: {curve_text(k)}"
+            if s_ not in srcs:
+                srcs.append(s_)
+        temps = sorted({t for _, t in members})
+        if len(temps) == 1:
+            picks = [(temps[0], [n for n, _ in members], [])]
+        else:
+            lo = min(members, key=lambda x: x[1])
+            hi = max(members, key=lambda x: x[1])
+            each = ", ".join(f"{n} {t:.1f}" for n, t in members)
+            note = (f"Each part at its own temperature (electro-thermal), {lo[1]:.1f} .. {hi[1]:.1f} degC; shown: "
+                    f"the coolest ({lo[0]}) and the hottest ({hi[0]}). Per part (degC): {each}.")
+            picks = [(lo[1], [lo[0]], [note]), (hi[1], [hi[0]], [])]
+        for t, names, extra in picks:
+            rows = []
+            for f in fs:
+                p_ = cm.point(f, v, t)
+                rows.append([f, p_["R"], p_["C"], p_["L"], p_["X"], math.hypot(p_["R"], p_["X"])])
+            out.append(dict(names=names, part=m.get("part", ""), dc_bias=v, temp_c=t, srf=cm.srf(v, t),
+                            esl_from=min((g["f_l"] for g in cm.x if g["f_l"]), default=None),
+                            files=srcs, notes=extra + cm.notes(v, t, fs), rows=rows))
     return out
+
+
+def loss_weighted_bias(t, v, i=None) -> dict:
+    """The DC bias to use for a part whose voltage v(t) changes over the record (e.g. half the line voltage
+    plus ripple): |v| weighted by the part's instantaneous loss i(t)^2 (ESR x i^2), so the bias is the one at
+    which the part dissipates; without i, the time mean of |v|. Also the range of |v| over the record."""
+    t = np.asarray(t, float)
+    v = np.abs(np.asarray(v, float))
+    dt = np.gradient(t)
+    w = dt * (np.asarray(i, float) ** 2 if i is not None else 1.0)
+    if not np.any(w > 0):
+        w = dt
+    return dict(v_eff=float((v * w).sum() / w.sum()), v_mean=float((v * dt).sum() / dt.sum()),
+                v_min=float(v.min()), v_max=float(v.max()), weighted=i is not None)

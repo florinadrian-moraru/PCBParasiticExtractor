@@ -372,6 +372,13 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
         g.cell_data["J_peak_real_A_per_mm2"] = (j_peak * to_real * 1e-6).astype(np.float32)
         g.cell_data["V_peak_mV"] = (v_peak * 1e3).astype(np.float32)
         g.cell_data["Vdrop_peak_mV"] = (vd_peak * 1e3).astype(np.float32)
+    if getattr(case, "temp_map", None):                  # electro-thermal: the temperature each voxel was solved at
+        from .temp_map import voxel_temperature
+        di = solution["data_init"]
+        try:
+            g.cell_data["T_op_C"] = voxel_temperature(case, di["n"], di["d"], di["c"], g0["idx_vc"]).astype(np.float32)
+        except (OSError, KeyError, ValueError) as exc:
+            print(f"PEEC-RUN : no per-voxel temperature in combined.vtu: {exc}", flush=True)
     g.save(os.path.join(out_dir, "combined.vtu"), binary=True)
     if hfiles:
         _pvd(os.path.join(out_dir, "harmonics.pvd"), hfiles)
@@ -458,13 +465,17 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
         Vdrop_anchor={g0["nets"][k - 1]: labels[ti] for k, ti in anchor.items() if k},
         components=comp_rows_out, terminals=terms, notes=list(case.notes),
         copper_temp_c=float(getattr(case, "copper_temp_c", 20.0)), rho_cu=float(getattr(case, "rho_cu", RHO_CU)),
+        temp_map=case.grid.get("temp_map") if getattr(case, "temp_map", None) else None,
         pin_check=dict(sum_vs_terminal=pin_mismatch, line_end_residual=face_resid) if pad_I else None)
     if env:
         summary["envelope"] = envelope_results(out_dir, env, harm, rows_h, summary, jc_max=float(
             (np.sqrt(j2c) * 1e-6)[plane].max()))
+    om = omitted_estimate(harm, rows_h, (waveform or {}).get("omitted"))
+    if om:
+        summary["omitted_harmonics"] = om
     if any(c["model"].get("type") == "curves" for c in comps):
         from .cap_curves import model_tables
-        summary["component_curves"] = model_tables(comps, [h["f"] for h in harm])
+        summary["component_curves"] = model_tables(comps, [part_freq(h) for h in harm])   # DC: the slow current
     with open(os.path.join(out_dir, "op_summary.json"), "w") as fh:
         json.dump(summary, fh, indent=1)
     with open(os.path.join(out_dir, "components.csv"), "w") as fh:
@@ -500,6 +511,39 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
     return summary
 
 
+def omitted_estimate(harm: list, rows_h: list, omitted) -> dict:
+    """Loss of the harmonics that were not solved, from the loss per unit current the solved ones show:
+    p(f) = P_k / sum_t |I_k,t|^2 over the solved AC harmonics. Between the solved harmonics: p interpolated
+    log-log in f. Above the highest: the median p of the solved harmonics in its top octave, x sqrt(f / f_max)
+    for the copper (skin effect), flat for the parts (rough: resonances of the board and parts are not known
+    there). An estimate: it assumes the left-out harmonics share the current pattern of the solved ones."""
+    if not omitted:
+        return None
+    pts = []
+    for h, r in zip(harm, rows_h):
+        if h.get("dc"):
+            continue
+        i2 = sum(a * a + b * b for a, b in h["I"].values())
+        if i2 > 0:
+            pts.append((float(h["f"]), r.get("copper_W", 0.0) / i2, r.get("components_W", 0.0) / i2))
+    if not pts:
+        return None
+    pts.sort()
+    lf = np.log([p[0] for p in pts])
+    fmax = pts[-1][0]
+    top = [p for p in pts if p[0] >= fmax / 2]
+    hi = {j: float(np.median([p[j] for p in top])) for j in (1, 2)}
+    out = dict(n=len(omitted), f_min=min(f for f, _ in omitted), f_max=max(f for f, _ in omitted), f_solved_max=fmax,
+               n_above=sum(1 for f, _ in omitted if f > fmax))
+    for key, j in (("copper", 1), ("components", 2)):
+        y = np.log(np.array([max(p[j], 1e-30) for p in pts]))
+        inside = sum(float(np.exp(np.interp(math.log(f), lf, y))) * i2 for f, i2 in omitted if f <= fmax)
+        above = sum(hi[j] * (math.sqrt(f / fmax) if j == 1 else 1.0) * i2 for f, i2 in omitted if f > fmax)
+        out[f"{key}_inside_W"], out[f"{key}_above_W"] = inside, above
+        out[f"{key}_W"] = inside + above
+    return out
+
+
 def envelope_results(out_dir: str, env: dict, harm: list, rows_h: list, summary: dict, jc_max: float) -> dict:
     """Loss of every switching period of a whole-record case: P(n) = sum_h P_h g_h(n) (copper and components
     separately), envelope_loss.csv and envelope_loss.png; returns summary["envelope"]."""
@@ -527,6 +571,16 @@ def envelope_results(out_dir: str, env: dict, harm: list, rows_h: list, summary:
                J_rms_crest_max_A_per_mm2=jc_max, coherence_min=float(env.get("coherence_min", 1.0)),
                coherence_worst_k=env.get("coherence_worst_k"), f_drift_hz=env.get("f_drift_hz", 0.0),
                end_mismatch=env.get("end_mismatch", 0.0), csv="envelope_loss.csv")
+    # loss left out by solving each harmonic along its dominant terminal pattern: the coherent part carries the
+    # share coherence of the harmonic's current power, so the rest ~ P_k (1 - c_k) / c_k (estimate)
+    left, tot = 0.0, 0.0
+    for r, h in zip(rows_h, harm):
+        pk = float(r.get("copper_W", 0.0)) + float(r.get("components_W", 0.0))
+        c = float(h.get("coherence", 1.0))
+        tot += pk
+        if 0 < c < 1:
+            left += pk * (1 - c) / c
+    out.update(incoherent_loss_W=left, incoherent_share=left / tot if tot > 0 else 0.0)
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -570,7 +624,11 @@ def report_text(s: dict) -> str:
     L = []
     f0txt = f", fundamental {s['f0']:g} Hz" if s["f0"] else ""
     L.append("Operating point" + f0txt)
-    if s.get("rho_cu"):
+    if s.get("temp_map"):
+        tm = s["temp_map"]
+        L.append(f"Copper at the board temperature (electro-thermal): resistivity per voxel, {tm['t_min_c']:.1f} .. "
+                 f"{tm['t_max_c']:.1f} degC, from {tm.get('source', '')}")
+    elif s.get("rho_cu"):
         L.append(f"Copper at {s.get('copper_temp_c', 20.0):g} degC (resistivity {s['rho_cu']:.4g} ohm*m)")
     e = s.get("envelope")
     if e:
@@ -583,14 +641,33 @@ def report_text(s: dict) -> str:
                  f"{e['crest_to_avg']:.3g} x the average; every period in envelope_loss.csv)")
         L.append(f"Max J rms, crest period {e['J_rms_crest_max_A_per_mm2']:8.3f} A/mm2")
         if e.get("coherence_min", 1.0) < 0.99:
-            L.append(f"WARNING: the terminal currents change their ratio over the envelope (coherence "
-                     f"{e['coherence_min']:.3f} at harmonic {e['coherence_worst_k']}): the loss is approximate.")
+            sh = e.get("incoherent_share")
+            if sh is None:
+                L.append(f"WARNING: the terminal currents change their ratio over the envelope (coherence "
+                         f"{e['coherence_min']:.3f} at harmonic {e['coherence_worst_k']}): the loss is approximate.")
+            else:
+                L.append(("WARNING: " if sh > 0.02 else "Note: ")
+                         + f"the terminal currents change their ratio over the envelope (lowest coherence "
+                         f"{e['coherence_min']:.3f} at harmonic {e['coherence_worst_k']}). Weighted by the loss of each "
+                         f"harmonic, the part left out is about {e['incoherent_loss_W'] * 1e3:.3g} mW "
+                         f"({100 * sh:.2g} % of the loss)" + (": the loss is approximate." if sh > 0.02 else ": negligible."))
     L.append(f"Component loss    {s['component_loss_W'] * 1e3:10.3f} mW"
              + (f"  (each part's ESR x its current; the component blocks dissipate "
                 f"{s['component_block_loss_W'] * 1e3:.3f} mW in the solve)"
                 if s.get("component_block_loss_W") and abs(s["component_block_loss_W"] - s["component_loss_W"])
                 > 0.01 * s["component_loss_W"] else ""))
     L.append(f"Power fed in      {s['input_power_W'] * 1e3:10.3f} mW   (check: = copper + components)")
+    om = s.get("omitted_harmonics")
+    if om:
+        tot = s["copper_loss_W"] + s["component_loss_W"]
+        ins = om.get("copper_inside_W", om["copper_W"]) + om.get("components_inside_W", om["components_W"])
+        abv = om.get("copper_above_W", 0.0) + om.get("components_above_W", 0.0)
+        L.append(f"Harmonics not solved: {om['n']} ({om['f_min'] / 1e3:.4g} kHz .. {om['f_max'] / 1e6:.4g} MHz), not in "
+                 f"the losses above. Estimated from the loss per A^2 of the solved harmonics: "
+                 f"{ins * 1e3:.3g} mW between the solved ones"
+                 + (f" + {abv * 1e3:.3g} mW above the highest solved ({om['f_solved_max'] / 1e6:.4g} MHz; rough)"
+                    if om.get("n_above") else "")
+                 + f" = {100 * (ins + abv) / tot if tot > 0 else 0:.2g} % of the loss.")
     L.append(f"Max J rms         {s['J_rms_max_A_per_mm2']:10.3f} A/mm2 at ({s['J_rms_max_at_mm'][0]:.2f}, "
              f"{s['J_rms_max_at_mm'][1]:.2f}) mm  (board copper: not in via barrels or terminal pads / pins)")
     if s.get("J_peak_max_A_per_mm2") is not None:

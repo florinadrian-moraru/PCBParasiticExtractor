@@ -61,7 +61,15 @@ class CurvePanel(QWidget):
         self.bias.setSuffix(" V")
         self.bias.setValue(float(m.get("dc_bias", 0.0)))
         self.bias.setToolTip("DC voltage across the capacitor in the application.")
-        form.addRow("DC bias", self.bias)
+        brow = QHBoxLayout()
+        brow.addWidget(self.bias, 1)
+        bsim = QPushButton("From a simulation...")
+        bsim.setToolTip("The bias from the part's voltage in a QSpice .qraw or a CSV: |v(t)| weighted by the part's "
+                        "loss i(t)^2, i.e. the bias at which it dissipates (for a voltage that changes over the "
+                        "record, e.g. half the line voltage).")
+        bsim.clicked.connect(self._bias_from_sim)
+        brow.addWidget(bsim)
+        form.addRow("DC bias", brow)
         self.temp = QDoubleSpinBox()
         self.temp.setRange(-55, 250)
         self.temp.setDecimals(0)
@@ -98,6 +106,64 @@ class CurvePanel(QWidget):
         self.auto.toggled.connect(self._refresh)
         self.part.textChanged.connect(lambda *_: self.changed.emit())
         self._refresh()
+
+    def _bias_from_sim(self):
+        from PySide6.QtWidgets import QComboBox, QDialog, QDialogButtonBox
+        path, _ = QFileDialog.getOpenFileName(self, "Simulation with the part's voltage",
+                                              self._qs.value("curves/last_sim", ""),
+                                              "Waveforms (*.qraw *.csv *.txt *.dat);;All files (*)")
+        if not path:
+            return
+        self._qs.setValue("curves/last_sim", path)
+        try:
+            if path.lower().endswith(".qraw"):
+                from .qraw import read_qraw
+                w = read_qraw(path, voltages=True)
+            else:
+                from .waveforms import read_csv
+                w = read_csv(path)
+        except Exception as exc:                          # any reader error: say it, keep the bias
+            self.msg.setText(f"Cannot read {os.path.basename(path)}: {exc}")
+            return
+        cols = list(w.columns)
+        vcols = [c for c in cols if c.upper().startswith("V(")] or cols
+        icols = [c for c in cols if c.upper().startswith("I(")] or cols
+        d = QDialog(self)
+        d.setWindowTitle("DC bias from a simulation")
+        f = QFormLayout(d)
+        va, vb, ic = QComboBox(), QComboBox(), QComboBox()
+        va.addItems(vcols)
+        vb.addItems(["0 (ground)"] + vcols)
+        ic.addItems(["none: plain time mean of |v|"] + icols)
+        f.addRow("Voltage at", va)
+        f.addRow("minus", vb)
+        f.addRow("Weighted by the current", ic)
+        res = QLabel(" ")
+        res.setWordWrap(True)
+        f.addRow(res)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(d.accept)
+        bb.rejected.connect(d.reject)
+        f.addRow(bb)
+        out = {}
+
+        def calc(*_):
+            v = w.columns[va.currentText()]
+            if vb.currentIndex() > 0:
+                v = v - w.columns[vb.currentText()]
+            i = w.columns[ic.currentText()] if ic.currentIndex() > 0 else None
+            r = cc.loss_weighted_bias(w.t, v, i)
+            out.update(r)
+            res.setText(f"Bias {r['v_eff']:.1f} V ({'loss-weighted' if r['weighted'] else 'time mean'}); |v| "
+                        f"{r['v_min']:.1f} .. {r['v_max']:.1f} V over {(w.t[-1] - w.t[0]) * 1e3:.4g} ms, time mean "
+                        f"{r['v_mean']:.1f} V.")
+        for cb in (va, vb, ic):
+            cb.currentIndexChanged.connect(calc)
+        calc()
+        if d.exec() == QDialog.Accepted and out:
+            self.bias.setValue(round(out["v_eff"], 1))
+            self.msg.setText(f"DC bias {out['v_eff']:.1f} V from {os.path.basename(path)} "
+                             f"(|v| {out['v_min']:.0f} .. {out['v_max']:.0f} V over the record).")
 
     def model(self) -> dict:
         return {"type": "curves", "part": self.part.text().strip(), "curves": self._curves,

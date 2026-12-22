@@ -7,7 +7,7 @@ import os
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
-    QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from .thermal import ThermalSettings, max_cores
@@ -31,14 +31,21 @@ class ThermalDialog(QDialog):
     def __init__(self, op_dir: str = "", fab_dir: str = "", parent=None):
         super().__init__(parent)
         self.setWindowTitle("Board temperature from the losses (Elmer)")
-        self.resize(620, 720)
+        self.resize(640, 900)
         st = QSettings("PCBParasiticExtractor", "PCBParasiticExtractor")
         try:
             last = json.loads(st.value(_KEY, "") or "{}")
         except ValueError:
             last = {}
         d = ThermalSettings(**{k: v for k, v in last.items() if k in ThermalSettings.__dataclass_fields__})
-        lay = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        scroll.setWidget(inner)
+        outer.addWidget(scroll, 1)
 
         form = QFormLayout()
         self.op_dir = self._path_row(form, "Operating-point result", op_dir, folder=True,
@@ -51,7 +58,7 @@ class ThermalDialog(QDialog):
         form.addRow("Case name", self.name)
         lay.addLayout(form)
 
-        g = QGroupBox("Ambient and still air")
+        g = QGroupBox("Ambient and air")
         f = QFormLayout(g)
         self.t_amb = _dspin(-55, 200, 1, 5, d.t_amb_c)
         f.addRow("Ambient temperature (°C)", self.t_amb)
@@ -71,6 +78,22 @@ class ThermalDialog(QDialog):
             row.addWidget(w)
         row.addStretch(1)
         f.addRow("Cooled by air", row)
+        arow = QHBoxLayout()
+        self.air_u = _dspin(0, 30, 2, 0.5, getattr(d, "air_speed_m_s", 0.0),
+                            "0 = still air (natural convection only). Above 0: a uniform stream along the board "
+                            "(fan, duct) over the cooled sides; the local coefficient falls with the distance from "
+                            "the board's leading edge (laminar / turbulent flat plate) and is combined with natural "
+                            "convection. Typical: 0.5-1 m/s for a gently ventilated box, 2-5 m/s in front of a fan.")
+        self.air_dir = QComboBox()
+        self.air_dir.addItems(["+x", "-x", "+y", "-y"])
+        self.air_dir.setCurrentText(getattr(d, "air_dir", "+x"))
+        self.air_dir.setToolTip("The direction the air flows in, in board coordinates (+x: it enters at the left "
+                                "edge, the smallest x).")
+        arow.addWidget(self.air_u)
+        arow.addWidget(QLabel("towards"))
+        arow.addWidget(self.air_dir)
+        arow.addStretch(1)
+        f.addRow("Forced air (m/s)", arow)
         lay.addWidget(g)
 
         self.hs = QGroupBox("Heatsink (thermal resistance to a heatsink at a fixed temperature)")
@@ -115,15 +138,6 @@ class ThermalDialog(QDialog):
         self.scale_t = QCheckBox("Scale the loss with the local copper temperature (+0.393 %/K)")
         self.scale_t.setChecked(d.scale_loss_with_t)
         f.addRow("", self.scale_t)
-        self.parts = QComboBox()
-        self.parts.addItems(["into the board under their leads", "left out"])
-        self.parts.setCurrentIndex(1 if d.parts_heat == "none" else 0)
-        self.parts.setToolTip(
-            "Parts placed in the operating point (component blocks, e.g. capacitors with their ESR) have their own "
-            "loss, in the blocks above / below the board. Into the board: it enters the outer copper under the "
-            "part's leads (an SMD part sends most of its heat through its pads; a little pessimistic, as the part's "
-            "body also cools itself). Left out: the board copper's loss only. Runs without parts: no effect.")
-        f.addRow("Parts' own loss", self.parts)
         self.cores = QSpinBox()
         self.cores.setRange(1, max_cores())
         # not saved yet: a default that pays off on most machines (memory hardly grows with the parts)
@@ -136,15 +150,86 @@ class ThermalDialog(QDialog):
         f.addRow("CPU cores (Elmer)", self.cores)
         lay.addWidget(g)
 
+        g = QGroupBox("Parts placed in the operating point (e.g. capacitors with their ESR)")
+        f = QFormLayout(g)
+        self.parts = QComboBox()
+        self.parts.addItems(["bodies on their pads (temperature of each part)", "loss into the board under their leads",
+                             "left out"])
+        self.parts.setCurrentIndex({"bodies": 0, "pads": 1, "none": 2}.get(d.parts_heat, 0))
+        self.parts.setToolTip(
+            "Bodies: each part is a box on its pads. Its own loss heats it; it passes heat to the pads through its "
+            "body and terminations and loses heat to the air from its top and exposed sides (a side facing a "
+            "neighbour closer than the part's height counts in proportion); the board under it does not see the "
+            "air. Every part's body and pad temperature is reported and checked against its limit.\n"
+            "Into the board: the loss enters the outer copper under the leads (no body).\nLeft out: the board "
+            "copper's loss only. Runs without parts: no effect.")
+        self.parts.currentIndexChanged.connect(self._parts_mode)
+        f.addRow("Parts", self.parts)
+        self.part_sizes = QLineEdit(d.part_sizes)
+        self.part_sizes.setPlaceholderText("e.g. C*=6.1x5.3x3.0; U1=10x10x2   (empty: from the pads)")
+        self.part_sizes.setToolTip("Length (along the pads) x width x height in mm per part name (wildcards * ?, "
+                                   "first match wins). Parts not named: length and width from the extent of their "
+                                   "pads and block in the operating point, height below.")
+        f.addRow("Body sizes (mm)", self.part_sizes)
+        self.part_h = _dspin(0.1, 50, 2, 0.1, d.part_h_mm, "Height of the parts not named above.")
+        f.addRow("Default height (mm)", self.part_h)
+        self.part_k = _dspin(0.1, 400, 1, 1, d.part_k,
+                             "Effective conductivity of the body along its length: MLCC ~3-10 (ceramic with nickel "
+                             "electrodes), plastic packages ~0.5-1, with a copper frame more.")
+        f.addRow("Body k (W/m/K)", self.part_k)
+        self.part_rl = _dspin(0, 1000, 2, 1, d.part_r_lead,
+                              "Thermal resistance of each termination between body and pad: 0 for a chip soldered "
+                              "directly; a metal-frame lead or a leg a few K/W to tens of K/W.")
+        f.addRow("Each lead (K/W)", self.part_rl)
+        self.part_eps = _dspin(0, 1, 2, 0.05, d.part_emissivity, "Ceramic and plastic bodies ~0.9.")
+        f.addRow("Body emissivity", self.part_eps)
+        self.part_lim = QLineEdit(d.part_limits if "part_limits" in last else "C*=125")
+        self.part_lim.setPlaceholderText("e.g. C*=125; U1=150")
+        self.part_lim.setToolTip("Highest allowed body temperature (degC) per part name; the report flags the parts "
+                                 "above it. 125 degC is the upper limit of X7R / X7S / X7T ceramics: check each "
+                                 "part's datasheet (C0G 125, X8R/X8L 150, Y5V 85).")
+        f.addRow("Limits (°C)", self.part_lim)
+        self._part_widgets = (self.part_sizes, self.part_h, self.part_k, self.part_rl, self.part_eps, self.part_lim)
+        self._parts_mode()
+        lay.addWidget(g)
+
+        g = QGroupBox("Other heat sources (switches, magnetics, ... not in the operating point)")
+        f = QFormLayout(g)
+        self.others = QLineEdit(getattr(d, "other_sources", ""))
+        self.others.setPlaceholderText("e.g. Q1=5.2; Q2=5.2; TR15*=0.8  (W per reference designator)")
+        self.others.setToolTip("Power (W) of each part, by its reference designator in the netlist; a pattern gives "
+                               "every matching part that power. Each one sits on its own pads (positions and sizes "
+                               "from the IPC-356 netlist) as a body like the parts above (Body sizes, Limits), or "
+                               "its heat goes into its pads when the parts' mode is 'into the board under the leads'.")
+        f.addRow("Power (W)", self.others)
+        self.other_nl = QLineEdit(getattr(d, "other_netlist", ""))
+        self.other_nl.setPlaceholderText("empty = the project's IPC-356 netlist")
+        bt = QPushButton("Browse...")
+        bt.clicked.connect(lambda: self.other_nl.setText(
+            QFileDialog.getOpenFileName(self, "IPC-356 netlist", self.other_nl.text(), "IPC-356 (*.ipc *.d356 *.356 *.txt);;All files (*)")[0]
+            or self.other_nl.text()))
+        w = QWidget()
+        row = QHBoxLayout(w)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(self.other_nl, 1)
+        row.addWidget(bt)
+        f.addRow("Netlist", w)
+        lay.addWidget(g)
+
         self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         self.buttons.button(QDialogButtonBox.Ok).setText("Run")
         self.buttons.accepted.connect(self._accept)
         self.buttons.rejected.connect(self.reject)
-        lay.addWidget(self.buttons)
         self.msg = QLabel("")
         self.msg.setStyleSheet("color: #b00;")
         self.msg.setWordWrap(True)
-        lay.addWidget(self.msg)
+        outer.addWidget(self.msg)
+        outer.addWidget(self.buttons)
+        from PySide6.QtGui import QGuiApplication
+        scr = QGuiApplication.primaryScreen()
+        if scr is not None:                                  # fit the screen; the rest scrolls
+            self.resize(min(700, scr.availableGeometry().width() - 40),
+                        min(inner.sizeHint().height() + 90, scr.availableGeometry().height() - 60))
 
     def _path_row(self, form, label, value, folder=True, tip=""):
         w = QWidget()
@@ -166,12 +251,21 @@ class ThermalDialog(QDialog):
         return ThermalSettings(
             t_amb_c=self.t_amb.value(), orientation=self.orient.currentText(), emissivity=self.eps.value(),
             cool_top=self.c_top.isChecked(), cool_bottom=self.c_bot.isChecked(), cool_edges=self.c_edge.isChecked(),
+            air_speed_m_s=self.air_u.value(), air_dir=self.air_dir.currentText(),
             heatsink=self.hs.isChecked(), hs_side=self.hs_side.currentText(), hs_region_mm=reg,
             hs_r_mode="total" if self.hs_mode.currentIndex() == 1 else "specific", hs_r_value=self.hs_r.value(),
             hs_temp_c=self.hs_temp.value(), k_cu=self.k_cu.value(), k_fr4_xy=self.k_xy.value(),
             k_fr4_z=self.k_z.value(), via_plating_um=self.plating.value(), cell_fine_mm=self.cell.value(),
             cell_max_mm=self.cmax.value(), scale_loss_with_t=self.scale_t.isChecked(), n_cores=self.cores.value(),
-            parts_heat="none" if self.parts.currentIndex() == 1 else "pads")
+            parts_heat=("bodies", "pads", "none")[self.parts.currentIndex()], part_sizes=self.part_sizes.text().strip(),
+            part_h_mm=self.part_h.value(), part_k=self.part_k.value(), part_r_lead=self.part_rl.value(),
+            part_emissivity=self.part_eps.value(), part_limits=self.part_lim.text().strip(),
+            other_sources=self.others.text().strip(), other_netlist=self.other_nl.text().strip())
+
+    def _parts_mode(self):
+        on = self.parts.currentIndex() == 0
+        for w in self._part_widgets:
+            w.setEnabled(on)
 
     def _accept(self):
         from .layout import op_results_dir
@@ -186,6 +280,15 @@ class ThermalDialog(QDialog):
             s = self.settings()
         except ValueError:
             self.msg.setText("Contact region: four numbers x0, y0, x1, y1 (mm), or empty.")
+            return
+        from .thermal import ThermalError, _size, parse_patterns
+        try:
+            parse_patterns(s.part_sizes, _size)
+            parse_patterns(s.part_limits)
+            parse_patterns(s.other_sources)
+        except (ThermalError, ValueError) as exc:
+            self.msg.setText(f"Parts: {exc}" if isinstance(exc, ThermalError) else
+                             "Parts: limits as name=temperature, e.g. C*=125; U1=150.")
             return
         if s.heatsink and s.hs_region_mm and len(s.hs_region_mm) != 4:
             self.msg.setText("Contact region: four numbers x0, y0, x1, y1 (mm), or empty.")

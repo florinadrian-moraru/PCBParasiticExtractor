@@ -25,7 +25,8 @@ This guide assumes you have never used a field solver. Read section 1–3 once, 
    - 6.5a Current density and voltage drop in ParaView
    - 6.5b PyPEEC or FastHenry? When to use which
    - 6.5d Operating point: losses, current density and voltage drop from current waveforms
-   - 6.5e Board temperature from the losses (Elmer)
+   - 6.5e Board temperature from the losses (Elmer); part bodies; electro-thermal loop
+   - 6.5f Run queue: several runs one after the other
    - 6.5c Extract R and L with FastHenry (manual cross-check): every setting
    - 6.6 Run FastHenry
    - 6.7 Extract C (Elmer)
@@ -427,6 +428,15 @@ R and L at the lowest and highest frequency appears, with the largest mismatch b
 `result.json` (status, timing, grid, notes). The same run can be started without the window:
 `python -m app.pypeec_run <folder> --max-gb 12` (from the application folder).
 
+**Resuming an interrupted run.** A run keeps what it has done in `<folder>\checkpoint\`. After meshing it keeps the
+mesh, and after each frequency it keeps that frequency's solution. A run stopped by *Cancel*, the memory limit,
+a crash or a reboot can then go on where it stopped: *Extract > Resume an Interrupted Extraction...*, choose the
+run's folder. The box says how many frequencies are kept, asks for the memory limit, and solves only the rest.
+The result is the same as an uninterrupted run (tested: identical loss to all digits). The checkpoint belongs to
+the `case.json` it was made with: if the case changed, it is thrown away and the run starts over. It is deleted
+when the run finishes. From the command line the same happens by starting `python -m app.pypeec_run <folder>`
+again; `--fresh` ignores the checkpoint.
+
 ### 6.5a Current density and voltage drop in ParaView
 
 With **Write current-density and voltage maps for ParaView** checked in the PyPEEC settings (default), the
@@ -569,8 +579,16 @@ How it works, and its limits:
   biased part; the dialog and the report say so. Curves measured under bias are used.
 - **ESR** has no bias or temperature curve of its own: outside the conditions of the files the nearest file is used,
   with a note.
+- **DC bias from a simulation.** *From a simulation...* beside *DC bias* reads a QSpice `.qraw` or a CSV. Pick
+  the voltage at the part's node, minus the voltage at its other node (or ground), and the part's current. The
+  bias is |v(t)| weighted by the part's loss i(t)², which is the voltage at which the part actually
+  dissipates. The box also gives the range of |v| over the record. Example: in the half-bridge capacitor leg
+  the voltage swings around half the line voltage, and the bias follows the crest, where most of the loss is.
 - The curves are saved inside the project and the run, so the CSV files are not needed later. The report lists
-  ESR, C, ESL, X and |Z| at every harmonic, with the files used.
+  ESR, C, ESL, X and |Z| at every harmonic, with the files used. The *DC* row of a whole-record run is the
+  parts' slow (line-frequency) current, at the frequency fitted to it (e.g. 44 Hz). With the electro-thermal
+  loop, the parts are each at their own temperature: the report shows the coolest and the hottest, and lists
+  all of them.
 - The curves are small-signal data (Murata: 10 mV for |Z| and ESR, 1 V rms for C over bias), and the part's own
   **self-heating** is not checked: compare its rms current with the manufacturer's temperature-rise curve.
 
@@ -628,6 +646,7 @@ Two setups for a capacitor bank:
 |---|---|
 | CSV file / Built-in waveform | where the currents come from (choose at the top) |
 | CSV | first column time in seconds, then one column per current in amperes. Separator `,` `;` or tab, header lines are skipped. A QSpice export (*File > Export data*) works as is. |
+| QSpice .qraw | the simulation's own waveform file, read directly with no export. Every saved current is offered, and so is the current of every resistor, which QSpice stores as a formula of two node voltages (`.alias`): a 1 mΩ sense resistor in series with a part therefore gives that part's current even when the part's own current was not saved. If the netlist (`.net`/`.cir` with the same name) is beside it, each current is shown with its direction, `I(C29) [UHB -> O]`: the current enters the part at the first node. Give scale −1 to a current that flows *out of* the board's terminal. Stepped runs: the first step. Text (`Values:`) and AC files are refused. |
 | Built-in waveform | one column `I(gen)`, map it to the driven terminal(s) like a CSV column (scale −1 where it flows out). It swings between offset − amplitude and offset + amplitude (amplitude = half of peak-to-peak). **Sine**: frequency, amplitude, offset. **Triangle**: + rise time (low → high; half the period = symmetric). **Trapezoid / rectangular**: + rise time, on-time (pulse width at the 50 % level), fall time (rise = fall = 0: rectangular; edges shorter than period/4096 are one sample). **Sawtooth**: + fall time (0 = ideal edge). **Piecewise linear (PWL)**: any shape over one period, typed or pasted as points, one per line: time in µs, current in A (`4.2, -15`; comma, semicolon, tab or space between them, so two columns copied from Excel paste as they are). The times lie within one period (0 … 1/frequency) and must not decrease; the same time twice is a vertical step. The waveform is linear between the points and runs from the last point back to the first one across the period boundary. *Period = last point* sets the frequency so the period ends at the last point. The currents are used as given (no amplitude); the offset adds to them; *AC only* and the envelope work as for the other shapes. **AC only** removes the mean (the offset is then ignored): use it for a current that cannot carry DC, e.g. into a capacitor bank. **Envelope**: *Half-sine envelope over … ms* multiplies the waveform by \|sin(π t / record)\| over a record of that length (10 ms = a rectified 50 Hz line); amplitude and offset are then the crest values, and the record is analysed as a whole (see *Modulated currents* below). The fundamental follows the frequency; without an envelope one period is analysed. The generated waveform is saved with the results (`generated_waveform.csv`) and the settings in `case.json` (`op_generator`) |
 | Show waveform… | opens a window that follows the settings live, for any source (CSV or built-in). Top: the whole record of every mapped column (× its scale; all columns while none is mapped), with the part that is analysed shaded: the last periods (steady-state window) or the whole record with the crest period in red. Bottom: one period of what is analysed (the first period of the window, or the crest period), the input and, dashed, the current the field solve uses (the sum of the solved harmonics; whole record: scaled to the crest period), with both rms values below. A long record (a 10 ms QSpice export) is drawn as its minimum and maximum per screen column, so no peak is lost; zooming with the toolbar redraws the visible range at full detail. Use it to check that the right part of the record is analysed and that the solved harmonics follow the waveform |
 | Section sizes | the dialog's sections (waveforms, terminal table, grid, messages) are separated by drag bars: pull them to give the terminal table more rows or the messages more room. The dialog's size and the bars are remembered |
@@ -786,24 +805,72 @@ cores; try 32–64 for meshes of several million nodes. Memory hardly grows with
   the total is exact. With *Scale the loss with the local copper temperature* each cell's loss follows
   ρ(T): q·(1 + 0.00393 (T − 20)) / (1 + 0.00393 (T_op − 20)), where T_op is the copper temperature of the
   operating point.
-- **Parts' own loss.** Parts placed in the operating point (§6.5d component blocks, e.g. capacitors with
-  their ESR) sit in layers above and below the board, which are not part of the thermal model. Their loss
-  (block plus leads) is handled by *Parts' own loss*. **Into the board under their leads** (default): the loss
-  enters the outer copper where the part is soldered. An SMD part sends most of its heat through its pads,
-  so this is somewhat pessimistic, because the part's body also cools itself. This heat is not scaled with
-  the copper temperature. **Left out**: only the board copper's loss. The report gives both numbers. Thermal
-  cases computed before this setting existed put the parts' loss as point sources into FR-4 above and below
-  the board (far too hot): the report leaves them out and says so; run them again.
+- **Parts placed in the operating point** (§6.5d component blocks, e.g. capacitors with their ESR) sit in
+  layers above and below the board, which are not part of the thermal model's grid. Their own loss (block plus
+  leads) is handled by *Parts placed in the operating point*:
+  - **Bodies with their own temperature** (default). Each part is a box on its pads. Its own loss heats the box.
+    Heat flows to the pads through the body and leads, and from the box to the air through its top and its
+    exposed sides. The program finds each part's temperature together with the board's: a part on a hot board
+    can even take heat *from* the board and cool its pads. The report lists every part's body temperature, its
+    pads' temperature, where its heat goes, and its margin to its limit (below).
+  - **Into the board under the leads**: the whole loss enters the outer copper where the part is soldered,
+    and the body does not cool itself. This is somewhat pessimistic for the board and says nothing about the
+    part itself.
+  - **Left out**: only the board copper's loss.
+
+  Thermal cases computed before these settings existed put the parts' loss as point sources into FR-4 above
+  and below the board (far too hot): the report leaves them out and says so; run them again.
+
+  **The body model.** Body → pads: G = 1 / (L / (12 k W H) + R_lead / 2), the conduction of a uniformly heated
+  bar of length L (along the pads), width W and height H: the heat P_b that the body sends to its pads
+  sets its mean temperature T_body = T_pads + P_b / G; the bar's centre is 1.5 × that rise above the pads. Body → air: top area plus
+  the four sides. A side facing a neighbour closer than the part's height counts in proportion to the gap, so the
+  inner capacitors of a row cool less than the outer ones. Convection uses the board's correlations and the
+  board's own size, because the body sits in the board's boundary layer. Radiation uses the body emissivity.
+  The board under a body is not cooled by the air. Settings:
+  - *Body sizes*: `C*=5.7x5.0x2.5; R12=3.2x1.6x0.6` (L × W × H in mm, patterns with `*` and `?`, first match
+    wins). A part without an entry gets L and W from the outer edges of its pads (usually larger than the real
+    body, so slightly optimistic for its cooling) and the *Default height*.
+  - *Body k*: the body's conductivity along its length (W/m·K). MLCC: about 5 (ceramic with inner electrodes);
+    film capacitor: 0.3; resistor on alumina: 20.
+  - *Each lead*: the thermal resistance of one lead or termination (K/W); 0 for SMD chip parts soldered flat.
+  - *Body emissivity*: 0.9 for most bodies.
+  - *Limits*: `C*=125; R*=155` (°C). The report flags every part above its limit, with its margin.
+- **Other heat sources** (switches, magnetics, anything whose loss is not in the operating point): *Power (W)*
+  `Q1=5.2; Q2=5.2; TR15*=0.8`, by reference designator, where a pattern gives every matching part that power.
+  Each one is placed on its own pads, with positions, pad sizes and side taken from the board's IPC-356 netlist.
+  By default that is the project's netlist; otherwise give it under *Netlist*. With part bodies it is a body like
+  the parts above: *Body sizes* and *Limits* apply by designator, so give `Q1=10x15x4.5` for a TO-247 lying flat
+  or similar. Otherwise its heat goes into its pads. A designator whose pads are those of a part already placed
+  in the operating point is skipped, because that part's loss comes from the solve. The report marks these
+  sources with *.
+- **Designators and KiTherm.** The report names every part also by its reference designator, found from its
+  pads in the netlist (e.g. C1 = C1133). Each case writes `part_powers.csv` (designator, power, body temperature,
+  limit) and `kitherm_sources.txt`. The latter holds the commands that put the same part powers into a
+  [KiTherm](https://github.com/samerps/KiTherm) project of the board (`python -m kitherm sources BOARD.thermal.json
+  add C1133 --power 0.103` ..., and `run ... --limit "C*=125"`), so you can cross-check the parts with KiTherm's
+  3D bodies from the `.kicad_pcb`. KiTherm takes lumped part powers only: the copper's own loss along the traces
+  is not in those commands, so KiTherm will show the parts cooler than this case. KiTherm is in early
+  development, and the commands use only its documented command line.
 - **The surfaces** lose heat by natural convection and radiation to ambient. Convection uses the
   board-level correlations for a horizontal plate (top 0.54 Ra^¼ / 0.15 Ra^⅓, bottom 0.52 Ra^0.2) or a
   vertical plate (Churchill–Chu), evaluated at the local surface temperature. Radiation uses the emissivity
   you set (solder mask ≈ 0.9).
+- **Forced air** (*Forced air*, m/s, and the direction it flows in; 0 = still air): a uniform stream along the
+  board over the cooled sides, for example from a fan or in a duct. The coefficient is that of a flat plate. It
+  is laminar, h_x = 0.332 k/x Re_x^½ Pr^⅓, and turbulent above Re_x = 5·10⁵, so it is highest at the board's
+  leading edge and falls with the distance x from it. The top and bottom are cut into 16 strips along the flow,
+  finer near the leading edge, and each strip has its own mean h. The edges get the mean over the whole length.
+  Forced and natural convection are combined as (h_n³ + h_f³)^⅓, so a slow stream changes little. Part bodies
+  get the h at their own position. Examples, mean over a 100 mm board: 0.5 m/s ≈ 8 W/m²K, 1 m/s ≈ 12, 2 m/s ≈ 17,
+  5 m/s ≈ 27 (still air, 50 K rise: ≈ 8 W/m²K on top). Parts upstream, an enclosure or a fan's swirl change the
+  real flow; treat the result as the board in a clean stream.
 - **The heatsink**, if enabled, is a contact on the top or bottom: a region x0, y0, x1, y1 in mm (empty =
   the whole side). Give its resistance either per area (K·cm²/W; for example a 1 mm gap pad of 3 W/m·K is
   3.3 K·cm²/W) or as a total in K/W for the whole region. The heatsink stays at a fixed temperature.
 
-**What is not modelled:** other heat sources (other parts, other nets), the parts' bodies and their own cooling, an
-enclosure, forced air. The result is the temperature rise from **this operating point's loss alone**.
+**What is not modelled:** other heat sources (other parts, other nets), an enclosure, the disturbance of the air
+flow by tall parts. The result is the temperature rise from **this operating point's loss alone**.
 
 | Setting | Meaning |
 |---|---|
@@ -814,18 +881,21 @@ enclosure, forced air. The result is the temperature rise from **this operating 
 | Board orientation | horizontal or vertical (vertical: the board's y axis points up) |
 | Emissivity | 0.9 for solder mask, ~0.05 for bare copper |
 | Cooled by air | top / bottom / edges; untick a side that is covered |
+| Forced air | air speed (m/s; 0 = still air) and the direction it flows in (+x: it enters at the smallest x) |
 | Heatsink: side, region, resistance, temperature | see above |
 | Copper k, dielectric k in-plane / through | 390 W/m·K (copper at ~100 °C); FR-4 about 0.8 / 0.3 W/m·K |
 | Via plating | barrel wall thickness (µm) |
 | Fine cell, Largest cell | grid near the net and towards the edges |
-| Parts' own loss | into the board under the parts' leads (default), or left out; no effect without parts |
+| Parts placed in the operating point | bodies with their own temperature (default), into the board under the leads, or left out; no effect without parts |
+| Body sizes, Default height, Body k, Each lead, Body emissivity, Limits | the body model (above) |
 | CPU cores (Elmer) | 1 = serial ElmerSolver; more = the mesh split into parts, solved in parallel (MPI); default 8 |
 
 **Results** (in `Thermal\<loss run>__<name>\`: `Results\` holds the files below, `Elmer\` the solver's; for a run outside a project all in `thermal_<name>\`):
 
 | File | Content |
 |---|---|
-| `thermal_report.txt`, `thermal_summary.json` | hottest point (°C, position, layer); hottest and loss-weighted mean temperature of the net's copper, also per layer; board mean; heat generated against heat leaving through top, bottom, edges and heatsink (the balance should be within a few %) |
+| `thermal_report.txt`, `thermal_summary.json` | hottest point (°C, position, layer); hottest and loss-weighted mean temperature of the net's copper, also per layer; board mean; heat generated against heat leaving through top, bottom, edges, part bodies and heatsink (the balance should be within a few %); with bodies: every part's loss, pad and body temperature, heat to the board / to the air, size, body resistance, limit and margin |
+| `T_stack.npz` | temperature of every stack layer on the thermal grid (for the electro-thermal step) |
 | `temperature_layers.png` | temperature of every copper layer around the net; the copper edge is drawn as a contour |
 | `temperature_board.png` | the whole board, hottest layer |
 | `thermal_grid.vtr` | ParaView: cell temperature `T_C`, heat `heat_W_per_mm3`, conductivities `k_xy`, `k_z`, `on_board`, copper `layer` (1 = top, 0 = dielectric) |
@@ -850,14 +920,50 @@ click the eye icons:
 Choose `heat_W_per_mm3` in the colour list to see where the loss is put. Elmer's own result (node
 temperatures in kelvin) is `elmer\mesh\thermal_t0001.vtu`.
 
-**Electro-thermal consistency.** The losses were solved at one copper temperature (§6.5d, *Copper
-temperature*). If the loss-weighted copper temperature found here is more than 10 K away from it, the
-report says so: solve the operating point again at that temperature and repeat the thermal step (one
-repetition is usually enough).
+**Electro-thermal: the losses at the board temperature.** The losses were solved at one copper temperature
+(§6.5d, *Copper temperature*). The thermal case already corrects each cell's loss for its own temperature with
+ρ(T), but it keeps the currents as they were solved. On a board whose hot spot is 60 K above the solve
+temperature, that is a 25 % change of resistivity in exactly the copper that matters. *Extract > Electro-thermal:
+Losses Again at the Board Temperature...* closes the loop:
+
+1. Choose a finished thermal case (it names its operating point), the number of steps (default 2) and the
+   memory limit.
+2. Each step solves the operating point again with **every copper and via voxel at its own temperature**, taken
+   from the last thermal result (PyPEEC's per-voxel resistivity). Parts with measured curves (§6.5d) that take
+   *the copper temperature* are set to their own temperature: their body temperature from a case with part
+   bodies, otherwise the temperature of the outer copper under them. Then it runs the thermal case again with the
+   same settings.
+3. It stops early when the hottest point moved less than 1 K and the copper loss less than 1 % in the last step.
+
+The new runs go to new folders next to the start: `Losses\<run>_ET1`, `Thermal\<run>_ET1__<case>`, then `_ET2` and
+so on. The start folders are only read. A step costs one loss run plus one thermal run. In each new thermal
+folder, `electrothermal.txt` lists the steps so far: copper and parts loss, hottest point, mean copper
+temperature and the hottest part. The loss report of an `_ET` run says which thermal result its copper
+temperature came from, and its range. `combined.vtu` has the temperature each voxel was solved at
+(`T_op_C`), and the thermal case after it uses that per-voxel temperature for its ρ(T) correction.
+If the loop is stopped or a run fails, start it again from the same thermal case. It goes on in the folders it
+made (a loss run resumes from its checkpoint; a finished thermal step is kept).
+Command line: `python -m app.electrothermal <thermal case folder> --steps 2 --max-gb 16`.
 
 **Command line:** `python -m app.thermal <config.json>`, with
 `{"op_dir": ..., "fab_dir": ..., "name": ..., "settings": {...}}` (the settings keys are the fields of
 `ThermalSettings` in `app/thermal.py`).
+
+### 6.5f Run queue: several runs one after the other
+
+Loss runs, thermal cases and electro-thermal loops take from minutes to hours, and two at once only fight for
+memory. When you start one of them in a project, a box asks *Run now* or *Add to the queue*. A queued run is
+prepared (folder, `case.json` or `config.json`) but not started. *Extract > Run Queue...* lists the jobs:
+- **Start the queue** runs them one after the other in a separate process, so it goes on if you close the
+  application (log: `queue.log` in the project folder). Before each job it waits until the job's memory is
+  free (70 % of a loss run's memory limit, 6 GB for a thermal case), for at most an hour.
+- A job that fails is marked *failed* and the queue goes on. A job interrupted by a stopped queue runs again
+  on the next start; a loss run resumes from its checkpoint.
+- Jobs added while the queue runs are taken too.
+- At the end, `Reports\queue_<date>.txt` and `.csv` hold the main numbers of every job: copper and parts loss,
+  hottest point, hottest part, memory, time. *Open the last summary* shows it.
+
+Command line: `python -m app.run_queue <project>\queue.json`.
 
 ### 6.5b PyPEEC or FastHenry? When to use which
 
@@ -1171,6 +1277,13 @@ resistance rise from skin effect (×4 here); the uniform RC line (`U`) has no in
   need a manual fix there (which layer number is "1" and which is outermost is folder-specific, so this
   wasn't hard-coded).
 * **ODB++ and IPC-2581** input are not supported (Gerber + drill + IPC-356 only).
+* **Board temperature (§6.5e):** part bodies are boxes with one conductance to their pads; a body's own
+  internal hot spot is estimated (1.5 × its mean rise), not solved. Forced air is a clean stream along the
+  board: wakes behind tall parts, enclosures and fan swirl are not modelled. Other heat sources have the
+  power you give; their own losses are not computed.
+* **Electro-thermal loop:** each step solves the losses at the temperature of the step before (a fixed-point
+  iteration). Thermal runaway, where the loss grows faster with temperature than the cooling, would show as
+  steps that do not settle; the loop stops after the steps you allow and says so.
 
 ---
 

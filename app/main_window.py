@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from html import escape
 import sys
 import os
 import subprocess
@@ -218,6 +219,10 @@ class MainWindow(QMainWindow):
         extract_menu.addSeparator()
         act_op = extract_menu.addAction("Operating Point from Current Waveforms (losses, J, voltage drop)...")
         act_op.triggered.connect(self._run_operating_point)
+        act_resume = extract_menu.addAction("Resume an Interrupted Extraction...")
+        act_resume.setToolTip("Every solved frequency is kept until a run has finished: a run stopped by hand, "
+                              "by the memory limit, a crash or a reboot goes on from there.")
+        act_resume.triggered.connect(self._resume_extraction)
         act_anim = extract_menu.addAction("Remake Operating-Point Animation (other number of frames)...")
         act_anim.triggered.connect(self._remake_op_animation)
         act_report = extract_menu.addAction("Operating-Point Report (PDF)...")
@@ -226,6 +231,10 @@ class MainWindow(QMainWindow):
         act_thermal.triggered.connect(self._run_thermal)
         act_thermal_open = extract_menu.addAction("Open a Board-Temperature Result (maps, ParaView)...")
         act_thermal_open.triggered.connect(self._open_thermal_result)
+        act_et = extract_menu.addAction("Electro-thermal: Losses Again at the Board Temperature...")
+        act_et.triggered.connect(self._run_electrothermal)
+        act_queue = extract_menu.addAction("Run Queue (runs one after the other, e.g. overnight)...")
+        act_queue.triggered.connect(self._show_queue)
         fh_menu = extract_menu.addMenu("FastHenry (manual cross-check)")
         act_fasthenry = fh_menu.addAction("Generate FastHenry Deck (R, L)...")
         act_fasthenry.triggered.connect(self._generate_fasthenry_deck)
@@ -1339,6 +1348,20 @@ class MainWindow(QMainWindow):
             except OSError:
                 pass
         meta["n_jobs_auto"] = True                         # chosen from memory; may rise after the grid crop
+        from .queue_dialog import ask_queue, queue_path
+        try:
+            later = ask_queue(self, "Operating point", self.project_root)
+        except KeyboardInterrupt:
+            return
+        if later:
+            from . import run_queue as rq
+            with open(os.path.join(out_dir, "case.json"), "w") as fh:
+                json.dump({"case": case.to_json(), "n_jobs": dlg.n_jobs(), "export_fields": False, "field_drives": "",
+                           **meta}, fh)
+            rq.add_job(queue_path(self.project_root), "op", os.path.basename(out_dir), dir=out_dir,
+                       max_gb=dlg.max_gb_value(), need_gb=round(0.7 * dlg.max_gb_value(), 1))
+            self.statusBar().showMessage(f"Queued: {out_dir} (Extract > Run Queue...)")
+            return
         run = PeecRunDialog(case, out_dir, n_jobs=dlg.n_jobs(), max_gb=dlg.max_gb_value(), parent=self,
                             extra_meta=meta)
         ok = run.exec() == QDialog.Accepted
@@ -1348,6 +1371,9 @@ class MainWindow(QMainWindow):
                 QMessageBox.critical(self, "Operating-point solve did not finish",
                                      f"{res.get('status')}: {res.get('message', '')}")
             return
+        self._show_op_finished(out_dir)
+
+    def _show_op_finished(self, out_dir: str):
         from .layout import op_results_dir
         op_dir = op_results_dir(out_dir)
         try:
@@ -1372,6 +1398,57 @@ class MainWindow(QMainWindow):
             self._open_paraview(op_dir)
         elif an_btn is not None and box.clickedButton() is an_btn:
             self._open_paraview(op_dir, "open_animation.py")
+
+    def _resume_extraction(self):
+        """Go on with a PyPEEC run (operating point or R/L) that stopped before the end."""
+        import json
+        from . import layout
+        from .peec_dialog import PeecRunDialog
+        from .pypeec_gen import PeecCase
+        from .pypeec_run import checkpoint_status
+        start = os.path.join(self.project_root, layout.FOLDERS["losses"]) if self.project_root else ""
+        folder = QFileDialog.getExistingDirectory(self, "Folder of the interrupted run", start)
+        if not folder:
+            return
+        st = checkpoint_status(folder)
+        if st is None:
+            QMessageBox.information(self, "Nothing to resume",
+                                    f"{folder} holds no checkpoint that belongs to its case.json: either the run "
+                                    f"finished (the checkpoint is removed then), it was made before this version, "
+                                    f"or the case was changed. Start it again from the Extract menu.")
+            return
+        kept, total, mesh = st
+        try:
+            with open(os.path.join(folder, "case.json")) as fh:
+                meta = json.load(fh)
+            case = PeecCase.from_json(meta["case"])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            QMessageBox.critical(self, "Cannot read the run", str(exc))
+            return
+        try:
+            import psutil
+            gb = max(4.0, round(psutil.virtual_memory().available / 2 ** 30 * 0.9))
+        except ImportError:
+            gb = 12.0
+        gb, ok = QInputDialog.getDouble(
+            self, "Resume the run",
+            f"{os.path.basename(folder)}: {kept} of {total} frequencies solved"
+            + (", mesh kept" if mesh else "") + f".\nThe other {total - kept} will be solved.\n\n"
+            "Stop above this memory (GB):", gb, 1, 512, 0)
+        if not ok:
+            return
+        run = PeecRunDialog(case, folder, n_jobs=int(meta.get("n_jobs", 0)), max_gb=gb, parent=self, resume=True)
+        ok = run.exec() == QDialog.Accepted
+        res = run.result or {}
+        if not ok:
+            if res.get("status") not in (None, "cancelled"):
+                QMessageBox.critical(self, "The run did not finish", f"{res.get('status')}: {res.get('message', '')}")
+            return
+        if case.mode == "op":
+            self._show_op_finished(folder)
+        else:
+            QMessageBox.information(self, "Extraction finished",
+                                    f"Results in {folder} (Zc.mat). Next: SPICE > Generate SPICE Subcircuit.")
 
     def _remake_op_animation(self):
         """Redo the operating-point maps with another number of animation frames, from the solution kept
@@ -1479,6 +1556,16 @@ class MainWindow(QMainWindow):
         cfg_path = os.path.join(out_dir, "config.json")
         with open(cfg_path, "w") as fh:
             json.dump(cfg, fh, indent=1)
+        from .queue_dialog import ask_queue, queue_path
+        try:
+            later = ask_queue(self, "Board temperature", self.project_root)
+        except KeyboardInterrupt:
+            return
+        if later:
+            from . import run_queue as rq
+            rq.add_job(queue_path(self.project_root), "thermal", os.path.basename(out_dir), config=cfg_path, need_gb=6)
+            self.statusBar().showMessage(f"Queued: {out_dir} (Extract > Run Queue...)")
+            return
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.MergedChannels)
         proc.setWorkingDirectory(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -1527,6 +1614,133 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Thermal run failed", text[-2500:] or "no output")
             return
         self._show_thermal_result(out_dir, fallback=text[-2000:])
+
+    def _show_queue(self):
+        if not self.project_root:
+            QMessageBox.information(self, "Run queue", "The run queue belongs to a project: open or make one first "
+                                                       "(File > Open Project...).")
+            return
+        from .queue_dialog import QueueDialog
+        QueueDialog(self.project_root, self).exec()
+
+    def _pick_thermal_case(self, title: str):
+        """A thermal case folder: from the open project's Thermal folder, or chosen by hand."""
+        from . import layout
+        folder = self.project_root
+        cases = layout.find_thermal_cases(folder) if folder else []
+        if not cases:
+            start = getattr(self, "_last_thermal_dir", "") or getattr(self, "_last_op_dir", "") or ""
+            folder = QFileDialog.getExistingDirectory(
+                self, f"{title} (a Thermal case, a project, or an operating-point run)", start)
+            if not folder:
+                return None
+            cases = layout.find_thermal_cases(folder)
+        if not cases:
+            QMessageBox.warning(self, "No board-temperature result",
+                                f"No thermal case with a thermal_report.txt in {folder}.\n"
+                                f"Cases are written by Extract > Board Temperature from the Losses (Elmer).")
+            return None
+        if len(cases) == 1:
+            return cases[0][1]
+        labels = [c[0] for c in cases]
+        pick, ok = QInputDialog.getItem(self, title, "Case:", labels, len(labels) - 1, False)
+        return cases[labels.index(pick)][1] if ok else None
+
+    def _run_electrothermal(self):
+        """python -m app.electrothermal: the losses solved again with every copper voxel at the board
+        temperature of a thermal case, then the thermal case again; repeated until it settles."""
+        from PySide6.QtWidgets import QApplication
+        case_dir = self._pick_thermal_case("Electro-thermal: start from")
+        if not case_dir:
+            return
+        try:
+            with open(os.path.join(case_dir, "thermal_settings.json")) as fh:
+                op_dir = json.load(fh)["op_dir"]
+            with open(os.path.join(op_dir, "result.json")) as fh:
+                r0 = json.load(fh)
+        except (OSError, ValueError, KeyError) as exc:
+            QMessageBox.critical(self, "Cannot start", f"{case_dir}: {exc}")
+            return
+        mins = (float(r0.get("mesh_s", 0)) + float(r0.get("solve_s", 0)) + float(r0.get("post_s", 0))) / 60
+        try:
+            import psutil
+            gb = max(4.0, round(psutil.virtual_memory().available / 2 ** 30 * 0.9))
+        except ImportError:
+            gb = 12.0
+        steps, ok = QInputDialog.getInt(
+            self, "Electro-thermal",
+            f"Start: {os.path.basename(case_dir)}\n(losses {os.path.basename(op_dir)}: {mins:.0f} min, "
+            f"{r0.get('peak_gb', 0):.1f} GB)\n\nEach step solves the losses again with the copper resistivity of every "
+            f"voxel at this board temperature (parts with measured curves at their own temperature), then the board "
+            f"temperature again with the same settings, in new folders ..._ET1, ..._ET2. It stops earlier when the "
+            f"hottest point moves less than 1 K and the copper loss less than 1 %.\n\nOne step takes about "
+            f"{mins:.0f} min + the thermal run. Number of steps:", 2, 1, 5)
+        if not ok:
+            return
+        gb, ok = QInputDialog.getDouble(self, "Electro-thermal", "Stop a loss run above this memory (GB):", gb, 1, 512, 0)
+        if not ok:
+            return
+        from .queue_dialog import ask_queue, queue_path
+        try:
+            later = ask_queue(self, "Electro-thermal", self.project_root)
+        except KeyboardInterrupt:
+            return
+        if later:
+            from . import run_queue as rq
+            rq.add_job(queue_path(self.project_root), "electrothermal", os.path.basename(case_dir) + " (electro-thermal)",
+                       thermal=case_dir, steps=steps, max_gb=gb, need_gb=round(0.7 * gb, 1))
+            self.statusBar().showMessage("Queued: electro-thermal loop (Extract > Run Queue...)")
+            return
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.MergedChannels)
+        proc.setWorkingDirectory(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from .busy import BusyDialog
+        wait = BusyDialog("Electro-thermal loop ...", "Stop", self, "Electro-thermal")
+        wait.show()
+        log, pending = [], ""
+
+        def take(chunk: str, final: bool = False):
+            nonlocal pending
+            pending += chunk
+            lines = pending.split("\n")
+            pending = "" if final else lines.pop()
+            for ln in lines:
+                ln = ln.rstrip("\r")
+                if ln.startswith("PROGRESS "):
+                    parts = ln.split(" ", 2)
+                    try:
+                        wait.set_progress(float(parts[1]), parts[2] if len(parts) > 2 else "")
+                    except ValueError:
+                        pass
+                elif ln.startswith("ET : "):
+                    log.append(ln[5:] + "\n")
+                    wait.setLabelText(ln[5:160])
+
+        proc.start(sys.executable, ["-W", "ignore", "-m", "app.electrothermal", case_dir, "--steps", str(steps),
+                                    "--max-gb", f"{gb:g}"])
+        wait.attach(proc.processId())
+        while not proc.waitForFinished(200):
+            QApplication.processEvents()
+            chunk = bytes(proc.readAll()).decode("utf-8", "replace")
+            if chunk:
+                wait.output_seen()
+                take(chunk)
+            if wait.wasCanceled():
+                _kill_tree(proc)
+                wait.close()
+                self.statusBar().showMessage("Electro-thermal loop stopped: start it again from the same case to go on")
+                return
+        take(bytes(proc.readAll()).decode("utf-8", "replace"), final=True)
+        wait.close()
+        text = "".join(log)
+        box = QMessageBox(self)
+        box.setWindowTitle("Electro-thermal")
+        box.setIcon(QMessageBox.Information if proc.exitCode() == 0 else QMessageBox.Warning)
+        box.setText("Electro-thermal steps (the losses at the board temperature of the step before)"
+                    if proc.exitCode() == 0 else "The electro-thermal loop stopped")
+        box.setInformativeText(f"<pre>{escape(text[-6000:] or 'no output')}</pre>")
+        box.addButton(QMessageBox.Close)
+        box.exec()
 
     def _open_thermal_result(self):
         """Show a thermal case: picked from the project's Thermal folder, or from a folder chosen by hand

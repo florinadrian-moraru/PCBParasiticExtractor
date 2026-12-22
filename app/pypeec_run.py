@@ -11,6 +11,10 @@ writes next to it
 An operating-point case (case.mode == "op") writes Results/ (op/ in runs made before projects) instead of Zc.mat: combined losses and maps,
 per-harmonic maps, optional one-period animation ("op_frames": N in case.json), op_report.txt
 (app.peec_op).
+Resuming: every solved frequency is kept in <case_dir>/checkpoint/ (with the mesh) until the run has
+finished. Started again on the same folder with the same case.json, the run skips the mesh and the
+frequencies already there (a run stopped by hand, by the memory limit, a crash or a reboot). A changed
+case.json starts afresh (the checkpoint of the other case is removed); --fresh forces that.
 PyPEEC's own log goes to stdout (lines 'sweep / fNNN_eK : exit' mark progress); the application shows
 it and can stop the run by killing this process. A watchdog ends the run if it passes --max-gb of
 memory (a fine grid can need more RAM than the machine has)."""
@@ -32,6 +36,8 @@ def main() -> int:
     ap.add_argument("--max-gb", type=float, default=12.0)
     ap.add_argument("--post-only", action="store_true",
                     help="operating point: redo the combination / maps from the kept solution (no solve)")
+    ap.add_argument("--fresh", action="store_true",
+                    help="ignore (and remove) the checkpoint of an earlier, interrupted run of this case")
     ap.add_argument("--frames", type=int, default=None,
                     help="with --post-only: number of animation frames over one period (stored in case.json)")
     a = ap.parse_args()
@@ -85,9 +91,24 @@ def main() -> int:
         case = PeecCase.from_json(meta["case"])
         n_jobs = int(meta.get("n_jobs", 0))
         save()
+        ck = checkpoint_dir(a.case_dir, meta["case"], fresh=a.fresh)
         t0 = time.time()
-        print("PEEC-RUN : meshing", flush=True)
-        vox = mesh_case(case)
+        vox = None
+        mesh_ck = os.path.join(ck, "mesh.pkl.gz")
+        if os.path.exists(mesh_ck):
+            try:
+                import gzip
+                import pickle
+                with gzip.open(mesh_ck, "rb") as fh:
+                    k = pickle.load(fh)
+                case, vox = PeecCase.from_json(k["case"]), k["vox"]
+                print("PEEC-RUN : mesh from the checkpoint (an earlier run of this case was interrupted)", flush=True)
+            except Exception:                                             # noqa: BLE001
+                vox = None
+        if vox is None:
+            print("PEEC-RUN : meshing", flush=True)
+            vox = mesh_case(case)
+            _dump(mesh_ck, {"case": case.to_json(), "vox": vox})
         t_mesh = time.time() - t0
         result.update(grid=case.grid, notes=case.notes, mesh_s=round(t_mesh, 1))
         save()
@@ -102,7 +123,7 @@ def main() -> int:
                       flush=True)
                 n_jobs = nj
         t0 = time.time()
-        sol = solve_case(case, vox, n_jobs)
+        sol = solve_case(case, vox, n_jobs, checkpoint_dir=ck, log=lambda m: print(m, flush=True))
         if case.mode == "op":
             from .peec_op import op_results
             if meta.get("keep_solution", True):
@@ -113,6 +134,7 @@ def main() -> int:
                               frames=int(meta.get("op_frames", 0)), waveform=meta.get("op_waveform"))
             bad = [r["f"] for r in summ["harmonics"] if not r["ok"]]
             iters = [int(sw["solver_status"]["n_sys_eval"]) for sw in sol["data_sweep"].values()]
+            _drop_checkpoint(ck)
             result.update(status="finished", solve_s=round(t1 - t0, 1), post_s=round(time.time() - t1, 1),
                           peak_gb=round(peak[0], 2), n_sweeps=len(iters), max_iterations=max(iters),
                           finished=time.strftime("%Y-%m-%d %H:%M:%S"), not_converged_hz=bad,
@@ -131,6 +153,7 @@ def main() -> int:
             pvd = export_fields(case, vox["domain_def"], sol, os.path.join(a.case_dir, "fields"), drives)
             result.update(fields=[os.path.relpath(p, a.case_dir) for p in pvd],
                           fields_s=round(time.time() - t1, 1))
+        _drop_checkpoint(ck)
         iters = [int(sw["solver_status"]["n_iter"]) for sw in sol["data_sweep"].values()]
         result.update(status="finished", solve_s=round(time.time() - t0, 1), peak_gb=round(peak[0], 2),
                       n_sweeps=len(iters), max_iterations=max(iters),
@@ -152,6 +175,62 @@ def main() -> int:
         save()
         print(f"PEEC-RUN : FAILED : {type(exc).__name__}: {exc}", flush=True)
         return 1
+
+
+def _case_key(case_json) -> str:
+    import hashlib
+    return hashlib.sha256(json.dumps(case_json, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def checkpoint_dir(case_dir: str, case_json, fresh: bool = False) -> str:
+    """<case_dir>/checkpoint, emptied when it belongs to another case (or with fresh=True)."""
+    import shutil
+    ck = os.path.join(case_dir, "checkpoint")
+    key = _case_key(case_json)
+    key_path = os.path.join(ck, "case_key.txt")
+    old = None
+    try:
+        with open(key_path) as fh:
+            old = fh.read().strip()
+    except OSError:
+        pass
+    if os.path.isdir(ck) and (fresh or old != key):
+        shutil.rmtree(ck, ignore_errors=True)
+    os.makedirs(ck, exist_ok=True)
+    with open(key_path, "w") as fh:
+        fh.write(key)
+    return ck
+
+
+def checkpoint_status(case_dir: str):
+    """(frequencies kept, frequencies in the case, mesh kept) of an interrupted run, or None when its
+    checkpoint does not match the folder's case.json."""
+    ck = os.path.join(case_dir, "checkpoint")
+    try:
+        with open(os.path.join(case_dir, "case.json")) as fh:
+            meta = json.load(fh)
+        with open(os.path.join(ck, "case_key.txt")) as fh:
+            if fh.read().strip() != _case_key(meta["case"]):
+                return None
+    except (OSError, ValueError, KeyError):
+        return None
+    tags = list(meta["case"]["problem"]["sweep_solver"])
+    kept = sum(os.path.exists(os.path.join(ck, f"sweep_{t}.pkl.gz")) for t in tags)
+    return kept, len(tags), os.path.exists(os.path.join(ck, "mesh.pkl.gz"))
+
+
+def _dump(path, obj):
+    import gzip
+    import pickle
+    tmp = path + ".part"
+    with gzip.open(tmp, "wb", compresslevel=1) as fh:
+        pickle.dump(obj, fh, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(tmp, path)
+
+
+def _drop_checkpoint(ck):
+    import shutil
+    shutil.rmtree(ck, ignore_errors=True)
 
 
 def _keep(case_dir, case, vox, sol):

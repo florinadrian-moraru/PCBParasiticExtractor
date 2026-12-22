@@ -171,6 +171,10 @@ def load_thermal(folder: str, stale: bool = False) -> list:
             continue
         t["dir"] = res
         t["case"] = case
+        try:                                          # an electro-thermal loop ran through this case
+            t["electrothermal"] = json.load(open(os.path.join(res, "electrothermal.json")))
+        except (OSError, ValueError):
+            pass
         out.append(t)
     if stale:
         return old
@@ -310,6 +314,24 @@ def _lname(n):
     return "via barrels between layers" if n == "via columns" else n
 
 
+def _cu_text(d: dict) -> str:
+    """The copper temperature line of the setup table: one temperature, or the board's (electro-thermal)."""
+    tm = d["s"].get("temp_map")
+    if tm:
+        return (f"at the board temperature of an earlier thermal result, per voxel: {tm['t_min_c']:.0f} .. "
+                f"{tm['t_max_c']:.0f} &deg;C, mean {tm['t_mean_c']:.0f} &deg;C (&rho; = &rho;<sub>20</sub> "
+                f"(1 + 0.00393 (T &minus; 20)))")
+    return (f"{d['temp']:g} &deg;C: &rho; = {d['rho'] * 1e8:.4g}&times;10<sup>&minus;8</sup> &Omega;m "
+            f"({d['rho'] / RHO20:.3f} &times; the 20 &deg;C value)")
+
+
+def _cu_short(d: dict) -> str:
+    tm = d["s"].get("temp_map")
+    if tm:
+        return f"copper at the board temperature ({tm['t_min_c']:.0f} .. {tm['t_max_c']:.0f} &deg;C)"
+    return f"copper at {d['temp']:g} &deg;C"
+
+
 def _pct(a, b):
     return f"{100 * (a / b - 1):+.1f} %" if b else ""
 
@@ -352,7 +374,7 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
     nets = ", ".join(d["nets"])
     title = title or f"{nets}: copper loss at the operating point"
     out.append(f"<h1>{_e(title)}</h1><div class='sub'>PCB Parasitic Extractor, PyPEEC operating-point mode &middot; "
-               f"result folder <code>{_e(d['name'])}</code> &middot; copper at {d['temp']:g} &deg;C &middot; "
+               f"result folder <code>{_e(d['name'])}</code> &middot; {_cu_short(d)} &middot; "
                f"report {time.strftime('%Y-%m-%d %H:%M')}</div>")
     if notes.strip():
         out.append("<div class='box'>" + "<br>".join(_e(x) for x in notes.strip().splitlines()) + "</div>")
@@ -421,8 +443,7 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
                    f"per frequency, losses summed over the harmonics</td></tr>"
                    f"<tr><td>Grid</td><td>{d['cell']:g} &times; {d['cell']:g} mm in the board plane, {d['dz'] * 1e3:.3g} &micro;m "
                    f"through the thickness ({d['cells'] / 1e6:.2f} million cells)</td></tr>"
-                   f"<tr><td>Copper</td><td>{d['temp']:g} &deg;C: &rho; = {d['rho'] * 1e8:.4g}&times;10<sup>&minus;8</sup> &Omega;m "
-                   f"({d['rho'] / RHO20:.3f} &times; the 20 &deg;C value)</td></tr>"
+                   f"<tr><td>Copper</td><td>{_cu_text(d)}</td></tr>"
                    f"<tr><td>Frequencies</td><td>{', '.join(_fname(r) for r in rows)}</td></tr>"
                    "</table>"
                    "<h3>Terminals</h3><table><tr><th>Name</th><th>Role</th><th>Net</th><th>Points (mm)</th><th>Pad</th></tr>"
@@ -470,9 +491,7 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
                                f"{env['copper_loss_max_W'] * 1e3:.4g} mW ({ratio:.3g} x). Analysing only the crest "
                                f"periods would overstate the average loss, and the temperature rise, by that factor. "
                                f"Numbers in envelope_loss.csv."
-                               + (f" The terminal currents do not keep one ratio over the envelope (coherence "
-                                  f"{env['coherence_min']:.3f}): approximate." if env.get("coherence_min", 1) < 0.99
-                                  else "")))
+                               + coherence_note(env)))
             out.append(fig(os.path.join(build, "excitation_spectrum.png"),
                            "Harmonic amplitudes, log scale. Coloured: the harmonics solved, "
                            + ("in the crest period (the solve used each one divided by its crest factor: its rms over "
@@ -610,7 +629,9 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
         def cooling(t):
             st = t["settings"]
             sides = [n for n, k in (("top", "cool_top"), ("bottom", "cool_bottom"), ("edges", "cool_edges")) if st.get(k)]
-            c = f"still air ({', '.join(sides) or 'none'}), {st['orientation']}, &epsilon; {st['emissivity']:g}"
+            air = (f"air {st['air_speed_m_s']:g} m/s towards {st.get('air_dir', '+x')}" if st.get("air_speed_m_s")
+                   else "still air")
+            c = f"{air} ({', '.join(sides) or 'none'}), {st['orientation']}, &epsilon; {st['emissivity']:g}"
             if st.get("heatsink"):
                 reg = st.get("hs_region_mm") or []
                 c += (f"; heatsink on the {st['hs_side']}"
@@ -622,6 +643,9 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
         def parts(t):
             if not t.get("parts_loss_W"):
                 return "&mdash;"
+            if t.get("parts"):
+                return (f"{t['parts_loss_W']:.2f} W in {len(t['parts'])} part bodies on their pads "
+                        f"({t['q_out_by'].get('bodies', 0) * 1e3:.0f} mW from the bodies to the air)")
             return (f"{t['parts_loss_W']:.2f} W, " + ("into the board under the leads" if t.get("parts_heat_W")
                                                      else "left out"))
         th = d["thermal"]
@@ -646,6 +670,10 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
                            f"{t['t_net_mean_c']:.0f} &deg;C for a consistent loss.</p>")
             out.append(fig(os.path.join(t["dir"], "temperature_layers.png"),
                            f"Temperature of every copper layer around the net, case <code>{_e(t['case'])}</code>."))
+            if t.get("parts"):
+                out.append(part_table(t))
+            if t.get("electrothermal"):
+                out.append(et_table(t))
     # ---- checks
     if "checks" in on:
         bad = [r for r in rows if not r["ok"]]
@@ -667,6 +695,7 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
                    + (f"<li><b>Not converged:</b> {', '.join(_hname(r) for r in bad)}.</li>" if bad else "")
                    + (f"<li>Ill-conditioned matrix (converged; trust it if the balance is about 0 %): "
                       f"{', '.join(_hname(r) for r in cw)}.</li>" if cw else "")
+                   + omitted_note(d["s"])
                    + "".join(f"<li>{_e(n)}</li>" for n in d["notes"])
                    + "<li>A finer grid (smaller cell) is the check on the grid: run it and compare (Comparison section).</li></ul>")
     # ---- limitations
@@ -674,9 +703,13 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
         out.append("<h2>Limitations</h2><ul>"
                    f"<li>Only the nets {_e(nets)} are meshed. Eddy currents in other copper and the field of a return "
                    "conductor that is not meshed are not included.</li>"
-                   f"<li>The losses are solved with all copper at one temperature ({d['temp']:g} &deg;C)"
-                   + ("; the thermal cases scale them with the local copper temperature.</li>" if d.get("thermal")
-                      else "; the loss is not coupled to a thermal solution.</li>")
+                   + (f"<li>The losses are solved with every copper voxel at the board temperature of an earlier "
+                      f"thermal result ({d['s']['temp_map']['t_min_c']:.0f} .. {d['s']['temp_map']['t_max_c']:.0f} "
+                      f"&deg;C, electro-thermal step).</li>" if d["s"].get("temp_map") else
+                      f"<li>The losses are solved with all copper at one temperature ({d['temp']:g} &deg;C)"
+                      + ("; the thermal cases scale them with the local copper temperature (Extract &gt; "
+                         "Electro-thermal solves them again at the board temperature).</li>" if d.get("thermal")
+                         else "; the loss is not coupled to a thermal solution.</li>"))
                    + "<li>Inductance is partial inductance: voltages depend on the return path.</li>"
                    "<li>Current crowding at copper edges is resolved only up to the frequency given in the solver notes; "
                    "above it the loss is underestimated.</li>"
@@ -699,6 +732,100 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
                    + "</table></div>")
     return ("<!DOCTYPE html><html><head><meta charset='utf-8'><title>" + _e(title) + "</title><style>" + CSS
             + "</style></head><body>" + "\n".join(out) + "</body></html>")
+
+
+def omitted_note(s: dict) -> str:
+    """<li> with the estimated loss of the harmonics that were not solved (runs from this version on)."""
+    om = s.get("omitted_harmonics")
+    if not om:
+        return ""
+    tot = s["copper_loss_W"] + s["component_loss_W"]
+    ins = om.get("copper_inside_W", 0.0) + om.get("components_inside_W", 0.0)
+    abv = om.get("copper_above_W", 0.0) + om.get("components_above_W", 0.0)
+    return (f"<li>Harmonics not solved: {om['n']} ({om['f_min'] / 1e3:.4g} kHz to {om['f_max'] / 1e6:.4g} MHz). "
+            f"From the loss per A&sup2; of the solved harmonics: about {ins * 1e3:.3g} mW between the solved ones"
+            + (f" and {abv * 1e3:.3g} mW above the highest solved ({om['f_solved_max'] / 1e6:.4g} MHz; rough, "
+               f"resonances there are not known)" if om.get("n_above") else "")
+            + f", together {100 * (ins + abv) / tot if tot > 0 else 0:.2g} % of the loss, not included in it.</li>")
+
+
+def coherence_note(env: dict) -> str:
+    """One sentence on the currents that do not keep one ratio over the envelope (loss-weighted)."""
+    if env.get("coherence_min", 1) >= 0.99:
+        return ""
+    sh = env.get("incoherent_share")
+    if sh is None:
+        return (f" The terminal currents do not keep one ratio over the envelope (coherence "
+                f"{env['coherence_min']:.3f}): approximate.")
+    return (f" The terminal currents do not keep one ratio over the envelope (lowest coherence "
+            f"{env['coherence_min']:.3f}, harmonic {env.get('coherence_worst_k')}); weighted by each harmonic's loss "
+            f"the part left out is about {env['incoherent_loss_W'] * 1e3:.3g} mW ({100 * sh:.2g} %)"
+            + (": approximate." if sh > 0.02 else ", negligible."))
+
+
+def et_table(t: dict) -> str:
+    """The steps of the electro-thermal loop recorded in a thermal case."""
+    e = t["electrothermal"]
+    rows = "".join(
+        f"<tr><td>{k}</td><td><code>{_e(os.path.basename(r.get('op', '')))}</code></td>"
+        f"<td>{(r.get('copper_W') or 0):.3f}</td><td>{(r.get('parts_W') or 0):.3f}</td><td>{r['t_max_c']:.1f}</td>"
+        f"<td>{r['t_net_mean_c']:.1f}</td><td>"
+        + (f"{_e(r.get('part_max') or '')} {r['part_max_c']:.1f}" if r.get("part_max_c") is not None else "&mdash;")
+        + "</td></tr>" for k, r in enumerate(e["steps"]))
+    return ("<div class='keep'><p><b>Electro-thermal steps</b> (step 0: the losses at one copper temperature; each "
+            "next step: the losses solved again with every copper voxel at the board temperature of the step "
+            "before, the parts at their own temperature). " + _e(e.get("status", "")) + "</p>"
+            "<table><tr><th>Step</th><th>Loss run</th><th>Copper (W)</th><th>Parts (W)</th><th>Hottest (&deg;C)</th>"
+            "<th>Copper mean (&deg;C)</th><th>Hottest part (&deg;C)</th></tr>" + rows + "</table></div>")
+
+
+def part_table(t: dict) -> str:
+    """Temperatures of the part bodies of one thermal case, hottest first, with their limits."""
+    rows = sorted(t["parts"], key=lambda r: -r["t_body_c"])
+    over = [r for r in rows if r.get("limit_c") is not None and r["margin_k"] < 0]
+    lims = [r for r in rows if r.get("limit_c") is not None]
+    st = t["settings"]
+    head = (f"<p><b>Part temperatures, case <code>{_e(t['case'])}</code>.</b> "
+            + (f"<b style='color:#b00'>{len(over)} of {len(rows)} parts are above their limit</b> (hottest "
+               f"{rows[0]['name']} {rows[0]['t_body_c']:.1f} &deg;C)." if over else
+               (f"All {len(rows)} parts are within their limits." if lims else "No limits were given."))
+            + "</p>")
+    cells = []
+    for r in rows:
+        lim = f"{r['limit_c']:g}" if r.get("limit_c") is not None else "&mdash;"
+        if r.get("margin_k") is None:
+            mar = "<td>&mdash;</td>"
+        elif r["margin_k"] < 0:
+            mar = f"<td style='color:#b00'><b>{r['margin_k']:+.1f}</b></td>"
+        else:
+            mar = f"<td>{r['margin_k']:+.1f}</td>"
+        size = f"{r['size_mm'][0]:.1f} &times; {r['size_mm'][1]:.1f} &times; {r['size_mm'][2]:.1f}"
+        if r.get("size_from") == "pads":
+            size += " (from the pads)"
+        nm = r["name"] + (f" ({r['designator']})" if r.get("designator") and r["designator"] != r["name"] else "")
+        if r.get("source") == "given":
+            nm += " *"
+        cells.append(f"<tr><td>{_e(nm)}</td><td>{r['side']}</td><td>{r['loss_mW']:.0f}</td>"
+                     f"<td>{r['t_pads_c']:.1f}</td><td><b>{r['t_body_c']:.1f}</b></td><td>{lim}</td>{mar}"
+                     f"<td>{r['to_board_mW']:.0f} / {r['to_air_mW']:.0f}</td><td>{size}</td></tr>")
+    body = "".join(cells)
+    note = (f"<p class='small'>Each part is a box on its pads: its own loss (ESR) heats it; heat flows to the pads "
+            f"through the body (k = {st.get('part_k', 0):g} W/m/K along its length"
+            + (f", {st.get('part_r_lead'):g} K/W per lead" if st.get("part_r_lead") else "")
+            + f": {rows[0]['r_body_k_w']:.1f} K/W for {_e(rows[0]['name'])}) and to the air from its top and exposed "
+            f"sides (a side facing a neighbour closer than the part's height counts in proportion; convection with "
+            f"the board's correlations, radiation with &epsilon; {st.get('part_emissivity', 0.9):g}). The board under "
+            f"a body does not see the air. Body = the body's mean temperature; the core of a part with a large loss "
+            f"is a little hotter (a uniformly heated body: centre rise 1.5 &times; the mean rise). <i>To board / "
+            f"to air</i>: where the part's heat goes; a negative value to the board means that the body cools "
+            f"the pads (hot board, cold part). Sizes taken from the pads cover the pads' outer edges: give the "
+            f"real sizes in the thermal settings for a better estimate.</p>")
+    if any(r.get("source") == "given" for r in rows):
+        note += ("<p class='small'>* other heat source: its power given in the thermal settings (not from the "
+                 "operating point), placed on its pads from the netlist.</p>")
+    return (head + "<table><tr><th>Part</th><th>Side</th><th>Loss (mW)</th><th>Pads (&deg;C)</th><th>Body (&deg;C)</th>"
+            "<th>Limit (&deg;C)</th><th>Margin (K)</th><th>To board / to air (mW)</th><th>Size L &times; W &times; H (mm)</th>"
+            "</tr>" + body + "</table>" + note)
 
 
 def find_browsers() -> list:

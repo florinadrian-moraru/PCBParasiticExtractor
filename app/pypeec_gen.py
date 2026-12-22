@@ -44,6 +44,7 @@ What a uniform grid cannot do (stated, not hidden)
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import asdict, dataclass, field
 from typing import Optional
 
@@ -121,6 +122,7 @@ class PeecCase:
     harmonics: list = field(default_factory=list)    # op: [{"f": Hz, "I": {terminal name: [re, im]}}] (peak)
     copper_temp_c: float = 20.0
     rho_cu: float = RHO_CU           # copper resistivity used for this case (ohm*m), at copper_temp_c
+    temp_map: Optional[dict] = None  # electro-thermal: copper resistivity per voxel from a thermal result (app.temp_map)
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -1071,6 +1073,9 @@ def mesh_case(case: PeecCase):
                                                                         k_geom, l_blk, f)
     n_used = int(sum(len(v) for v in dom.values()))
     case.grid.update(nx=nx, ny=ny, nz=nz, cells=nx * ny * nz, used=n_used)
+    if getattr(case, "temp_map", None):
+        from .temp_map import apply
+        apply(case, vox, vox["domain_def"], log=lambda m: print(m, flush=True))
     return vox
 
 
@@ -1109,9 +1114,90 @@ def default_tolerance(n_jobs: int = 0) -> dict:
     }
 
 
-def solve_case(case: PeecCase, vox, n_jobs: int = 0):
+def solve_case(case: PeecCase, vox, n_jobs: int = 0, checkpoint_dir: str = None, log=print):
+    """Solve every sweep. With checkpoint_dir, each sweep is written there (sweep_<tag>.pkl.gz) the moment
+    it finishes, and sweeps already there are not solved again: a run that was stopped, ran out of memory
+    or crashed resumes where it was. The caller makes sure the directory belongs to the same case."""
     import pypeec
-    return pypeec.run_solver_data(vox, case.problem, default_tolerance(n_jobs))
+    tol = default_tolerance(n_jobs)
+
+    def plain():                                      # PyPEEC's own entry: per-voxel values as lists
+        from .temp_map import inject
+        tm = vox.get("_tmap")
+        v = {k: x for k, x in vox.items() if k != "_tmap"}
+        if not tm:
+            return pypeec.run_solver_data(v, case.problem, tol)
+        import copy
+        return pypeec.run_solver_data(v, inject(copy.deepcopy(case.problem), {k: a.tolist() for k, a in tm.items()}), tol)
+    if not checkpoint_dir:
+        return plain()
+    try:
+        from pypeec.run import solver as S
+        needed = (S._run_solver_init, S._run_solver_sweep, S._run_assemble_solution, S.check_data_format)
+    except (ImportError, AttributeError):
+        log("PEEC-RUN : this PyPEEC version has no per-sweep hook: solving without checkpoints")
+        return plain()
+    if any(sw.get("init") for sw in case.problem["sweep_solver"].values()):
+        return plain()                                                # chained sweeps: no checkpoints
+    import copy
+    import gzip
+    import pickle
+    os.makedirs(checkpoint_dir, exist_ok=True)
+
+    def path(tag):
+        return os.path.join(checkpoint_dir, f"sweep_{tag}.pkl.gz")
+    from .temp_map import inject
+    tmap = vox.get("_tmap")
+    vox = {k: v for k, v in vox.items() if k != "_tmap"}
+    problem = copy.deepcopy(case.problem)
+    S.check_data_format.check_data_problem(problem)
+    S.check_data_format.check_data_tolerance(tol)
+    problem = inject(problem, tmap)                  # per-voxel resistivity (electro-thermal), after the check
+    data_solver = {**copy.deepcopy(tol), **copy.deepcopy(vox), **problem}
+    data_init, data_internal, sweep_solver, parallel_sweep = S._run_solver_init(data_solver)
+    done = {}
+    for tag in sweep_solver:
+        if os.path.exists(path(tag)):
+            try:
+                with gzip.open(path(tag), "rb") as fh:
+                    done[tag] = pickle.load(fh)
+                log(f"PEEC-RUN : sweep / {tag} : exit (from the checkpoint)")
+            except Exception:                                          # noqa: BLE001  half-written: solve again
+                done.pop(tag, None)
+    todo = [t for t in sweep_solver if t not in done]
+    if done:
+        log(f"PEEC-RUN : resuming: {len(done)} of {len(sweep_solver)} frequencies already solved, {len(todo)} to go")
+
+    def keep(tag, data):
+        tmp = path(tag) + ".part"
+        with gzip.open(tmp, "wb", compresslevel=1) as fh:
+            pickle.dump(data, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, path(tag))                     # whole file or none
+        done[tag] = data
+
+    def one(tag, param):
+        with S.LOGGER.BlockTimer("sweep / %s" % tag):
+            data_sweep, _sol = S._run_solver_sweep(data_solver, data_internal, param, None)
+        return tag, data_sweep
+
+    params = {t: sweep_solver[t]["param"] for t in todo}
+    nj = parallel_sweep["n_jobs"]
+    if todo and nj == 0:
+        for t in todo:
+            keep(*one(t, params[t]))
+    elif todo:
+        import joblib
+        import scilogger
+        g_ts, g_lv = scilogger.get_global()
+
+        def one_job(tag, param):
+            scilogger.set_global(g_ts, g_lv)
+            return one(tag, param)
+        with joblib.parallel_config(backend="loky", n_jobs=nj, inner_max_num_threads=parallel_sweep["n_threads"]):
+            for tag, data in joblib.Parallel(return_as="generator_unordered")(
+                    joblib.delayed(one_job)(t, params[t]) for t in todo):
+                keep(tag, data)
+    return S._run_assemble_solution(data_init, {t: done[t] for t in sweep_solver})
 
 
 def impedance_matrices(case: PeecCase, solution):
