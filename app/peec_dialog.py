@@ -31,7 +31,8 @@ class PeecSettingsDialog(QDialog):
         self.setWindowTitle("PyPEEC extraction settings (R, L)")
         self.resize(760, 640)
         self._model = model
-        self._sugg = suggest_settings(model)                 # raises PeecBuildError to the caller
+        self._sugg = suggest_settings(                       # raises PeecBuildError to the caller
+            model, board={"group": self._group} if getattr(self, "_group", None) else None)
         self._case = None
         s = self._sugg
         root = QVBoxLayout(self)
@@ -180,13 +181,16 @@ class PeecSettingsDialog(QDialog):
         """The case for the current settings (built by the last review)."""
         return self._case
 
+    def _build(self, s: PeecSettings):
+        return build_case(self._model, s)
+
     def _review(self):
         ok = self.buttons.button(QDialogButtonBox.Ok)
         try:
             s = self.settings()
             if s.fmax < s.fmin:
                 raise PeecBuildError("The highest frequency is below the lowest.")
-            case = build_case(self._model, s)
+            case = self._build(s)
         except PeecBuildError as exc:
             self._case = None
             self.info.setPlainText(f"Cannot build the model:\n{exc}")
@@ -230,6 +234,95 @@ class PeecSettingsDialog(QDialog):
                          f"would be stopped. Use a larger cell or fewer voxels through the copper.")
         self.info.setPlainText("\n".join(lines))
         ok.setEnabled(True)
+
+
+BOARD_CHOICE_TEXT = (
+    "<b>Board model for QSpice</b>: the copper of the operating point as a subcircuit, with pins at the "
+    "current terminals and at the parts' pads. The parts are left out: the schematic keeps its own models "
+    "and connects them to the pins.<br><br>"
+    "<b>One port per capacitor bank</b> (recommended to start): the parts across the same two nets are one "
+    "bank; the bank's pads on each net are tied to one pin. In the schematic, one lumped capacitor per bank "
+    "(all its parts in parallel) goes between the bank's two pins. Brings the loop inductance and resistance "
+    "of the board into the simulation; the sharing of the current between the parts of a bank is not in it "
+    "(the operating-point run gives that).<br>{bank}<br><br>"
+    "<b>One port per capacitor</b>: every pad is its own pin, every part its own capacitor in the schematic "
+    "(give it the board's designator). The simulation then shows how the parts share the current, but the "
+    "extraction takes about as many times longer as there are more ports, and the subcircuit grows with the "
+    "square of the ports (weak couplings are dropped).<br>{part}")
+
+
+def ask_board_grouping(parent, model) -> str:
+    """The message window with the two groupings; returns "bank", "part" or "" (cancelled)."""
+    from PySide6.QtWidgets import QMessageBox
+    from .pypeec_gen import board_port_counts
+    k = board_port_counts(model)
+    if not k["parts"]:
+        QMessageBox.information(parent, "Board model", "Place the parts first (mode 'Place component'): the board "
+                                "model has its pins at their pads.")
+        return ""
+    banks = "; ".join(f"{len(v)} part(s) across {' / '.join(n)}" for n, v in k["banks"])
+    text = BOARD_CHOICE_TEXT.format(
+        bank=f"Here: {len(k['banks'])} bank(s) ({banks}): <b>{k['bank']} port(s)</b>.",
+        part=f"Here: {k['parts']} parts: <b>{k['part']} port(s)</b>, about {k['part'] / max(1, k['bank']):.0f} "
+             f"times the solves of the bank model.")
+    box = QMessageBox(parent)
+    box.setWindowTitle("Board model: ports")
+    box.setIcon(QMessageBox.Question)
+    box.setText(text)
+    b_bank = box.addButton("One port per bank", QMessageBox.AcceptRole)
+    b_part = box.addButton("One port per capacitor", QMessageBox.AcceptRole)
+    box.addButton(QMessageBox.Cancel)
+    box.setDefaultButton(b_bank)
+    box.exec()
+    return "bank" if box.clickedButton() is b_bank else "part" if box.clickedButton() is b_part else ""
+
+
+class BoardModelDialog(PeecSettingsDialog):
+    """The PyPEEC settings for a board model (build_case(board=...)), started from an operating-point run's grid
+    and copper temperature (or its temperature map) when one is given."""
+
+    def __init__(self, model: BoardModel, group: str, op_case: dict = None, parent=None):
+        self._group = group
+        self._op = op_case or {}
+        super().__init__(model, parent)
+        self.setWindowTitle("Board model for QSpice: settings")
+        self.buttons.button(QDialogButtonBox.Ok).setText("Run extraction")
+        self.fields.setChecked(False)
+        self.fmin.setValue(100 / _MHZ)
+        self.fmax.setValue(10.0)
+        self.ndec.setValue(3)
+        g = self._op.get("grid") or {}
+        if g:
+            self.cell.setValue(float(g.get("dx_mm", self.cell.value())))
+            try:
+                dz, cu = float(g["dz_mm"]), [L for L in g["layers"] if L[0].startswith("cu")]
+                self.nz.setValue(max(1, int(round(min(L[3] for L in cu) / dz))))
+            except (KeyError, ValueError, TypeError):
+                pass
+            self.temp.setValue(float(self._op.get("copper_temp_c", self.temp.value())))
+        lay = self.layout()
+        what = QLabel(("<b>One port per bank</b>" if group == "bank" else "<b>One port per capacitor</b>")
+                      + (f" &mdash; grid and copper temperature from the loss run <i>{self._op.get('_run', '')}</i>"
+                         if g else "") + ". The fit of the subcircuit takes its DC resistance from the lowest "
+                      "frequency: keep it at or below the lowest frequency of the simulation that matters.")
+        what.setWordWrap(True)
+        lay.insertWidget(1, what)
+        self.tmap = QCheckBox("Copper at the board temperature of that run (electro-thermal temperature map)")
+        tm = self._op.get("temp_map")
+        self.tmap.setVisible(bool(tm))
+        self.tmap.setChecked(bool(tm))
+        self.tmap.toggled.connect(self._changed)
+        lay.insertWidget(2, self.tmap)
+        self._changed()
+
+    def _build(self, s: PeecSettings):
+        case = build_case(self._model, s, board={"group": getattr(self, "_group", "bank")})
+        tm = (getattr(self, "_op", None) or {}).get("temp_map")
+        if tm and getattr(self, "tmap", None) is not None and self.tmap.isChecked():
+            case.temp_map = dict(tm)
+            case.notes.insert(0, "Copper resistivity per voxel from the temperature map of the loss run (the "
+                                 "copper temperature above is the report's reference only).")
+        return case
 
 
 def _fmt_time(t: float) -> str:

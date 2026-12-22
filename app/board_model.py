@@ -1,0 +1,73 @@
+"""Board model for the circuit simulator: the copper of the operating point as a multi-port subcircuit.
+
+The extraction is a PyPEEC ports run (pypeec_gen.build_case(board=...)): terminals at the drive pads and at the
+parts' pads, the parts left out. Every net is a star of ports from its reference terminal; the SPICE writer
+(spice_gen.build_spice_subcircuit) turns the impedance matrix into Foster ladders with mutual helpers, one
+pin per terminal. In the schematic, the parts (or one lumped capacitor per bank) are connected between the
+subcircuit's pins and the circuit is wired to the drive pins, in place of the ideal connections."""
+import os
+
+GROUP_TEXT = {"bank": "one port per bank (the parts across the same two nets share a pin per net)",
+              "part": "one port per part pad (every part is its own capacitor in the schematic)"}
+
+
+def subckt_name(run_name: str) -> str:
+    from .spice_gen import _sanitize
+    n = "BOARD_" + _sanitize(run_name).upper()
+    return n if not n[6:7].isdigit() else "BOARD_" + n[6:]
+
+
+def write(case, freqs, mats, out_dir: str, run_name: str, prune_below: float = None) -> dict:
+    """Writes <out_dir>/<run>.lib and board_pins.txt; returns {"lib", "pins_txt", "report", "warnings"}."""
+    from .spice_gen import DEFAULT_PRUNE_BELOW, build_spice_subcircuit
+    info = case.grid["board"]
+    t = case.terminals
+    port_defs = [(t[a]["label"], t[a]["net"]) for a, _b in case.ports]
+    pin_names = [(t[a]["label"], t[b]["label"]) for a, b in case.ports]
+    name = subckt_name(run_name)
+    text, warns, report = build_spice_subcircuit(
+        port_defs, freqs, mats, {}, subckt_name=name,
+        prune_below=DEFAULT_PRUNE_BELOW if prune_below is None else prune_below, pin_names=pin_names)
+    pins = list(dict.fromkeys(p for ab in pin_names for p in ab))
+    head = [f"* Board model {name}: {GROUP_TEXT[info['group']]}.",
+            f"* From the PyPEEC run {run_name}: {len(case.ports)} port(s), {len(freqs)} frequencies "
+            f"{min(freqs):.4g} .. {max(freqs):.4g} Hz, copper at "
+            + (f"the board temperature of {case.temp_map.get('thermal', '')}" if getattr(case, 'temp_map', None)
+               else f"{case.copper_temp_c:g} degC") + ".",
+            "* Pins (net; what to connect):"]
+    for p in pins:
+        d = info["pins"].get(p, {})
+        what = (", ".join(d["parts"]) if d.get("parts") else "the circuit (drive / reference terminal)")
+        head.append(f"*   {p}  (net {d.get('net', '?')}): {what}")
+    if info["group"] == "bank":
+        head.append("* Banks (one lumped part between its two pins):")
+        for b in info["banks"]:
+            head.append(f"*   {b['name']}: between {b['name']}_{b['nets'][0]} and {b['name']}_{b['nets'][1]}: "
+                        f"{len(b['parts'])} part(s) {', '.join(b['parts'])}")
+    head.append("* Nets are not connected to each other inside: the parts and the circuit close the paths.")
+    lib = os.path.join(out_dir, run_name + ".lib")
+    with open(lib, "w") as fh:
+        fh.write("\n".join(head) + "\n" + text + "\n")
+    lines = [f"Board model {name}  ({GROUP_TEXT[info['group']]})", "",
+             "Use in QSpice: add  .lib <this folder>\\" + os.path.basename(lib) + "  and an X element",
+             f"  X1 {' '.join(pins)} {name}",
+             "with the pins in this order, then connect:", ""]
+    for p in pins:
+        d = info["pins"].get(p, {})
+        lines.append(f"  {p:24s} net {d.get('net', '?'):14s} "
+                     + (", ".join(d["parts"]) if d.get("parts") else "drive / reference terminal of the circuit"))
+    if info["group"] == "bank":
+        lines += ["", "Banks: put the bank's lumped capacitor (all its parts in parallel) between its two pins:"]
+        for b in info["banks"]:
+            lines.append(f"  {b['name']}: {b['name']}_{b['nets'][0]} -- {b['name']}_{b['nets'][1]}   "
+                         f"({len(b['parts'])} parts: {', '.join(b['parts'])})")
+    else:
+        lines += ["", "Every part: its own capacitor between its two pins <part>_1 and <part>_2. Give the parts in the "
+                      "schematic the board's designators so the currents map back without a table."]
+    lines += ["", "Fit report:"] + [f"  {r}" for r in report] + (["", "Warnings:"] + [f"  {w.message}" for w in warns]
+                                                                 if warns else [])
+    txt = os.path.join(out_dir, "board_pins.txt")
+    with open(txt, "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return {"lib": lib, "pins_txt": txt, "report": report, "warnings": [w.message for w in warns], "pins": pins,
+            "subckt": name}

@@ -32,6 +32,7 @@ This guide assumes you have never used a field solver. Read section 1–3 once, 
    - 6.7 Extract C (Elmer)
    - 6.8 Generate the SPICE subcircuit: every setting
    - 6.9 Use the subcircuit in QSpice
+   - 6.10 Board model for QSpice: the operating point's copper as a subcircuit
 7. [Recipes](#7-recipes)
 8. [Checking that the numbers make sense](#8-checking-that-the-numbers-make-sense)
 9. [Troubleshooting](#9-troubleshooting)
@@ -1172,6 +1173,43 @@ elements are used, so it runs in any SPICE.
    represents from the schematic.
 
 ---
+
+### 6.10 Board model for QSpice: the operating point's copper as a subcircuit
+
+The operating point (6.5d) feeds simulated currents into the board. The board model goes the other way: it
+puts the board into the simulation, so the simulated waveforms include the board's resistance and loop
+inductance. *SPICE > Board Model for QSpice* uses the same set-up as the operating point (parts placed on
+their pads, current terminals, reference) and asks how to cut it into ports:
+
+- **One port per capacitor bank** (default). The parts across the same two nets form a bank; the bank's pads
+  on each net are tied to one pin. In the schematic, one lumped capacitor per bank (its parts in parallel)
+  goes between the bank's two pins. Few ports, so the extraction is short (XR800 board: 4 ports, 64 solves
+  for 16 frequencies, about 1.5 h at 0.33 mm). The current sharing between the parts of a bank is not in it:
+  the operating-point run shows that.
+- **One port per capacitor.** Every pad is a pin and every part its own capacitor in the schematic (with the
+  board's designator). The simulation then shares the current between the parts itself, at the price of
+  many ports (XR800: 48 ports, 768 solves, about 12 times longer) and a subcircuit that grows with the square
+  of the ports (pairs coupling less than 1 % are dropped).
+
+The settings start from the last loss run: the same grid, the same copper temperature, and its temperature
+map when the run is an electro-thermal step (the copper then has the hot board's resistance). The lowest
+frequency sets the subcircuit's DC resistance; 100 Hz to 10 MHz at 3 points per decade is the default.
+
+Each net becomes a star of ports from its reference terminal (the drive terminal on that net, REF on the
+reference net) to each of its other pins. The parts are left out of the copper: the circuit's own models go
+between the pins. The run folder (in `SPICE\`) holds:
+- `<run>.lib`: the subcircuit `BOARD_<RUN>`, a pin list and the banks in its header;
+- `board_pins.txt`: the pins in order, what to connect to each, and the fit report;
+- `Zc.mat`: the impedance matrix it was fitted to.
+
+In QSpice: `.lib <folder>\<run>.lib`, an `X` element with the pins in the listed order, the circuit's drive
+points wired to the drive pins (IC9, IC29, REF ...), and the bank capacitors between their pins. Nets are
+not connected to each other inside the model: the capacitors and the circuit close every path.
+
+Checked on the XR800 board (bank model, coarse 0.66 mm grid): QSpice's AC impedances of the subcircuit
+match the extracted matrix within 0.5 % for the self and the strong mutual terms from 1 kHz to 10 MHz
+(worst 4.7 % of the self-impedance on a weak cross-net coupling), and a 200 µs transient with 10 A at 125 kHz
+stays stable although a few mutual helper ladders need negative values.
 
 ## 7. Recipes
 

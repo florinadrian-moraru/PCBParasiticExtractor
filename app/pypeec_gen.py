@@ -278,19 +278,36 @@ def _pad_shape(model: BoardModel, x: float, y: float, layer_key: str):
     return unary_union([core] + more), net
 
 
-def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional[dict] = None) -> PeecCase:
+def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional[dict] = None,
+               board: Optional[dict] = None) -> PeecCase:
     """Ports mode (op None): impedance extraction of model.ports. Operating-point mode: op =
     {"harmonics": [{"f": Hz, "I": {drive terminal name: [re, im]}}]} with peak current phasors for the
-    non-reference model.drive_terminals; model.components are placed on the board."""
+    non-reference model.drive_terminals; model.components are placed on the board.
+
+    Board model (board = {"group": "bank" | "part"}, op None): the copper of the operating point as a
+    multi-port for the circuit simulator. Terminals: the drive terminals and the parts' pads, the parts
+    themselves left out (the simulator has its own models). "bank": the parts across the same two nets
+    are one bank and the pads of a bank on one net are one terminal (one lumped capacitor per bank in the
+    schematic); "part": every pad is its own terminal. Each net's ports run from its reference terminal
+    (a drive terminal where there is one) to each of its other terminals."""
     s = s or PeecSettings()
+    if board is not None and op is not None:
+        raise PeecBuildError("A board model is not an operating point (internal: board and op given).")
     notes: list[str] = []
     if model.stackup_mismatch():
         raise PeecBuildError(model.stackup_mismatch())
     coppers = _copper_layers(model)
     n_cu = len(coppers)
     mode = "op" if op is not None else "ports"
-    edge_ports = [p for p in model.ports if p.kind == "edge" and len(p.points) == 2] if mode == "ports" else []
-    if mode == "ports" and not edge_ports:
+    edge_ports = [p for p in model.ports if p.kind == "edge" and len(p.points) == 2] if (mode == "ports" and
+                                                                                         not board) else []
+    if board is not None:
+        if not model.drive_terminals and not model.components:
+            raise PeecBuildError("A board model needs the parts (Place component) and the terminals where the "
+                                 "current enters and leaves (Place current terminal), as for an operating point.")
+        if board.get("group") not in ("bank", "part"):
+            raise PeecBuildError(f"Board model: unknown grouping '{board.get('group')}'.")
+    elif mode == "ports" and not edge_ports:
         raise PeecBuildError("No edge ports defined: click the two ends of each piece of copper you want "
                              "R and L for (mode 'Define edge port').")
     if mode == "op":
@@ -301,7 +318,7 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
                                  "0 V reference.")
         if not op.get("harmonics"):
             raise PeecBuildError("No frequencies / harmonics to solve.")
-    comps_in = list(model.components) if mode == "op" else []
+    comps_in = list(model.components) if (mode == "op" or board) else []
 
     layer_keys = sorted({f.layer for f in model.features}, key=lambda k: _copper_index(k, n_cu))
 
@@ -359,7 +376,7 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
         if a == b:
             raise PeecBuildError(f"Port '{p.name}': both points are on the same pad.")
         ports.append((a, b))
-    for d in (model.drive_terminals if mode == "op" else []):
+    for d in (model.drive_terminals if (mode == "op" or board) else []):
         pts = []
         for (x, y) in d.points:
             net = model.net_at_point(x, y)
@@ -549,6 +566,12 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
                                 for v in group) * MM * MM
             via_count[dom] = len(group)
 
+    # ---- board model: the parts' pads become terminals (one per pad, or one per bank and net)
+    board_info = None
+    if board:
+        board_info = _board_terminals(board["group"], comps_in, comp_pads, terminals, geometry_shape, net_domains)
+        comps_in, comp_pads = [], []
+
     # ---- components: solder over both pads (copper of the pad's net) + the block between them
     components = []
     block_polys: dict = {}
@@ -635,7 +658,10 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
     }
 
     # ---- sources and sweeps
-    if mode == "ports":
+    if board:
+        ports = _board_ports(terminals, nets, notes)
+        port_names = [terminals[a]["label"] for a, _b in ports]
+    elif mode == "ports":
         for n in nets:                                    # first terminal of each net is its reference
             next(t for t in terminals if t["net"] == n)["reference"] = True
     excitations = [k for k, t in enumerate(terminals) if not t["reference"]] if mode == "ports" else []
@@ -727,11 +753,98 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
     if cells > VOXEL_BUDGET:
         notes.append(f"{nx} x {ny} x {nz} = {cells / 1e6:.1f} million grid cells: expect a long run and several GB of "
                      f"memory. A larger cell, fewer nz_copper or fewer nets (ports) reduce it.")
-    return PeecCase(geometry=geometry, problem=problem, freqs=freqs, port_names=[p.name for p in edge_ports],
+    if board_info is not None:
+        grid["board"] = board_info
+    return PeecCase(geometry=geometry, problem=problem, freqs=freqs,
+                    port_names=port_names if board else [p.name for p in edge_ports],
                     ports=ports, terminals=terminals, excitations=excitations, net_domains=net_domains,
                     via_domains=via_domains, via_barrel_area_m2=via_area, via_count=via_count, grid=grid, notes=notes,
                     mode=mode, components=components, harmonics=list(op["harmonics"]) if op else [],
                     copper_temp_c=float(s.copper_temp_c), rho_cu=rho_cu)
+
+
+def _pin(text: str) -> str:
+    """A SPICE-safe piece of a pin name."""
+    import re
+    return re.sub(r"[^A-Za-z0-9_]", "_", str(text)).strip("_") or "X"
+
+
+def _board_terminals(group, comps, comp_pads, terminals, geometry_shape, net_domains) -> dict:
+    """Terminals at the parts' pads for the board model (see build_case). Appends to terminals,
+    geometry_shape and net_domains; returns the record kept in case.grid["board"]."""
+    banks = []                                         # [{"name", "nets", "parts"}], parts across the same two nets
+    for c, pads in zip(comps, comp_pads):
+        key = sorted({pads[0][1], pads[1][1]})
+        b = next((b for b in banks if b["nets"] == key), None)
+        if b is None:
+            b = {"name": f"BANK{len(banks) + 1}", "nets": key, "parts": []}
+            banks.append(b)
+        b["parts"].append(c.name)
+    groups: dict = {}                                  # terminal label -> [(component, pad index)]
+    for c, pads in zip(comps, comp_pads):
+        bank = next(b for b in banks if c.name in b["parts"])
+        for k, (_g, net) in enumerate(pads):
+            if group == "bank":
+                label = f"{bank['name']}_{_pin(net)}"
+            else:
+                label = f"{_pin(c.name)}_{k + 1}"
+            groups.setdefault(label, []).append((c, k))
+    for label, members in groups.items():
+        entries, pts, net = [], [], None
+        for c, k in members:
+            g, net = comp_pads[comps.index(c)][k]
+            tag = "cmpT" if c.side == "top" else "cmpB"
+            entries += _shape_entries(g, [tag, tag + "2"])          # the solder on the pad: the part's terminal
+            pts.append(list(c.pads[k]))
+        name = f"term{len(terminals)}"
+        terminals.append(dict(name=name, label=label, net=net, x=pts[0][0], y=pts[0][1], points=pts, layer=None,
+                              reference=False, parts=[f"{c.name}.{k + 1}" for c, k in members]))
+        geometry_shape[name] = entries
+        net_domains[net].append(name)
+    return {"group": group, "banks": banks,
+            "pins": {t["label"]: {"net": t["net"], "parts": t.get("parts", [])} for t in terminals}}
+
+
+def board_port_counts(model: BoardModel) -> dict:
+    """Quick count for the choice of the board model's grouping, without building it:
+    {"banks": [(nets, [part names])], "bank": ports, "part": ports, "parts": n}."""
+    drive_nets = []
+    for d in model.drive_terminals:
+        n = next((model.net_at_point(x, y) for x, y in d.points if model.net_at_point(x, y)), None)
+        if n:
+            drive_nets.append(n)
+    banks: dict = {}
+    pad_nets = []
+    for c in model.components:
+        nn = [model.net_at_point(x, y) or f"?{c.name}{k}" for k, (x, y) in enumerate(c.pads)]
+        pad_nets += nn
+        banks.setdefault(tuple(sorted(set(nn))), []).append(c.name)
+
+    def ports(terms: list) -> int:                   # every net: its terminals minus its reference
+        return sum(terms.count(n) - 1 for n in set(terms))
+    bank_terms = drive_nets + [n for key in banks for n in key]
+    return {"banks": [(list(k), v) for k, v in banks.items()], "bank": ports(bank_terms),
+            "part": ports(drive_nets + pad_nets), "parts": len(model.components)}
+
+
+def _board_ports(terminals, nets, notes) -> list:
+    """Reference per net (a reference drive terminal, else a drive terminal, else the first) and one port from
+    each other terminal of the net to it: [(terminal, reference)]."""
+    ports = []
+    for n in nets:
+        on = [k for k, t in enumerate(terminals) if t["net"] == n]
+        drive = [k for k in on if "parts" not in terminals[k]]
+        ref = next((k for k in drive if terminals[k]["reference"]), None)
+        ref = ref if ref is not None else (drive[0] if drive else on[0])
+        for k in on:
+            terminals[k]["reference"] = k == ref
+        if len(on) == 1:
+            notes.append(f"Net '{n}' has one terminal only ({terminals[ref]['label']}): no port on it, its copper "
+                         f"still couples to the others.")
+        ports += [(k, ref) for k in on if k != ref]
+    if not ports:
+        raise PeecBuildError("Board model: no net has two terminals, so there is no port to extract.")
+    return ports
 
 
 def json_copy(d):
@@ -740,7 +853,8 @@ def json_copy(d):
 
 
 def suggest_settings(model: BoardModel, fmin: float = DEFAULT_FMIN, fmax: float = DEFAULT_FMAX,
-                     ndec: float = DEFAULT_NDEC, op: Optional[dict] = None) -> PeecSettings:
+                     ndec: float = DEFAULT_NDEC, op: Optional[dict] = None,
+                     board: Optional[dict] = None) -> PeecSettings:
     """Recommended starting values for this board: 5 voxels across the narrowest trace of the nets in
     the model (measured: 2-3 voxels gave +27 % DC resistance, 5 voxels +0.4 %), then coarsened until the
     grid fits the size that solves in minutes -- but never beyond the two HARD limits: 0.7 x the smallest
@@ -748,7 +862,7 @@ def suggest_settings(model: BoardModel, fmin: float = DEFAULT_FMIN, fmax: float 
     terminal pad. If the budget forced the cell above the 5-voxel rule, `s.note` says so."""
     s = PeecSettings(fmin=fmin, fmax=fmax, ndec=ndec)
     probe = build_case(model, PeecSettings(fmin=fmin, fmax=fmin, ndec=1, cell_mm=0.5),
-                       op=None if op is None else {"harmonics": op["harmonics"][:1]})
+                       op=None if op is None else {"harmonics": op["harmonics"][:1]}, board=board)
     nets = list(probe.net_domains)
     widths = [f.geom[4] for f in model.features if f.kind == "line" and not f.is_zone and f.net_name in nets
               and f.geom[4] > 0]

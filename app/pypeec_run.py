@@ -145,6 +145,15 @@ def main() -> int:
             return 0
         freqs, mats = impedance_matrices(case, sol)
         write_zc_mat(os.path.join(a.case_dir, "Zc.mat"), case.port_names, freqs, mats)
+        if case.grid.get("board"):                                       # board model: the QSpice subcircuit
+            from .board_model import write as write_board
+            try:
+                bm = write_board(case, freqs, mats, a.case_dir, os.path.basename(os.path.normpath(a.case_dir)))
+                result.update(board_lib=os.path.basename(bm["lib"]), board_warnings=bm["warnings"])
+                print(f"PEEC-RUN : board model {bm['lib']}", flush=True)
+            except Exception as exc:                                      # noqa: BLE001 - Zc.mat is kept
+                result.update(board_error=f"{type(exc).__name__}: {exc}")
+                print(f"PEEC-RUN : board model not written: {exc}", flush=True)
         if meta.get("export_fields"):
             from .peec_fields import export_fields, parse_drives
             print("PEEC-RUN : writing current-density maps for ParaView", flush=True)

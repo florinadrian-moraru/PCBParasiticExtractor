@@ -262,6 +262,8 @@ class MainWindow(QMainWindow):
         spice_menu = m.addMenu("&SPICE")
         act_spice = spice_menu.addAction("Generate SPICE Subcircuit (R+L+C)...")
         act_spice.triggered.connect(self._generate_spice_subcircuit)
+        act_board = spice_menu.addAction("Board Model for QSpice (pins at the parts and terminals)...")
+        act_board.triggered.connect(self._board_model)
 
         help_menu = m.addMenu("&Help")
         act_guide = help_menu.addAction("User Guide")
@@ -1298,6 +1300,73 @@ class MainWindow(QMainWindow):
                                                dlg.side.currentText(), dlg.model()))
         self._refresh_op_tables()
         self.statusBar().showMessage(f"Placed {dlg.name.text().strip()} ({len(self.model.components)} components)")
+
+    def _board_model(self):
+        """The copper of the operating point as a subcircuit for QSpice (app.board_model)."""
+        from .peec_dialog import BoardModelDialog, ask_board_grouping
+        if not self.model.stackup:
+            QMessageBox.information(self, "Stackup first", "Set the board stackup (Edit > Board Stackup) first.")
+            return
+        group = ask_board_grouping(self, self.model)
+        if not group:
+            return
+        op_case, run = {}, self._default_op_run()
+        if run:
+            try:
+                with open(os.path.join(run, "case.json")) as fh:
+                    op_case = dict(json.load(fh)["case"], _run=os.path.basename(run))
+            except (OSError, ValueError, KeyError):
+                op_case = {}
+        try:
+            dlg = BoardModelDialog(self.model, group, op_case, self)
+        except PeecBuildError as exc:
+            QMessageBox.critical(self, "Cannot set up the board model", str(exc))
+            return
+        if dlg.exec() != QDialog.Accepted or dlg.case() is None:
+            return
+        case = dlg.case()
+        out_dir = self._run_folder("spice", f"board_{group}_{'_'.join(case.net_domains)}"[:48],
+                                   "Board model for QSpice")
+        if not out_dir:
+            return
+        from .queue_dialog import ask_queue, queue_path
+        try:
+            later = ask_queue(self, "Board model", self.project_root)
+        except KeyboardInterrupt:
+            return
+        if later:
+            from . import run_queue as rq
+            with open(os.path.join(out_dir, "case.json"), "w") as fh:
+                json.dump({"case": case.to_json(), "n_jobs": dlg.n_jobs(), "export_fields": dlg.export_fields(),
+                           "field_drives": dlg.field_drives(), "n_jobs_auto": dlg.jobs.value() == 0}, fh)
+            rq.add_job(queue_path(self.project_root), "op", os.path.basename(out_dir), dir=out_dir,
+                       max_gb=dlg.max_gb_value(), need_gb=round(0.7 * dlg.max_gb_value(), 1))
+            self.statusBar().showMessage(f"Queued: {out_dir} (Extract > Run Queue...)")
+            return
+        run = PeecRunDialog(case, out_dir, n_jobs=dlg.n_jobs(), max_gb=dlg.max_gb_value(),
+                            export_fields=dlg.export_fields(), field_drives=dlg.field_drives(), parent=self,
+                            extra_meta={"n_jobs_auto": dlg.jobs.value() == 0})
+        ok = run.exec() == QDialog.Accepted
+        res = run.result or {}
+        if not ok:
+            if res.get("status") not in (None, "cancelled"):
+                QMessageBox.critical(self, "Board model did not finish", f"{res.get('status')}: {res.get('message', '')}")
+            return
+        try:
+            with open(os.path.join(out_dir, "board_pins.txt")) as fh:
+                pins = fh.read()
+        except OSError:
+            pins = res.get("board_error", "(no board_pins.txt written)")
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Information if res.get("board_lib") else QMessageBox.Warning)
+        box.setWindowTitle("Board model finished")
+        box.setText(f"Subcircuit: {os.path.join(out_dir, res.get('board_lib', '?'))}\n\n"
+                    + "\n".join(pins.splitlines()[:24]))
+        box.setDetailedText(pins)
+        font = box.font()
+        font.setFamily("Consolas")
+        box.setFont(font)
+        box.exec()
 
     def _designator(self, p0, p1, side) -> str:
         """The IPC-356 designator both pads belong to ("" without a netlist or a unique match)."""

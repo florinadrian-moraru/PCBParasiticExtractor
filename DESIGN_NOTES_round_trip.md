@@ -1,6 +1,9 @@
 # Design notes: port model of the operating-point copper (item 11) and the QSpice round trip (item 8)
 
-Status: design only, nothing implemented. Written 2026-12-22 for a decision on scope.
+Status (2026-12-22): item 11 implemented as *SPICE > Board Model for QSpice* (app/board_model.py,
+pypeec_gen.build_case(board=...)), with the user's choice of one port per bank (default) or per capacitor;
+Foster + E/F mutual helpers (no state-space writer yet). Item 8 (netlist rewriting, automatic loop) still
+design only; the user wires the subcircuit into the schematic by hand.
 
 ## What exists already
 
