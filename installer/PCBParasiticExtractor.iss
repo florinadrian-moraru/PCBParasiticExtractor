@@ -60,6 +60,7 @@ Filename: "{app}\.venv\Scripts\pythonw.exe"; Parameters: """{app}\main.py"""; Wo
 Type: filesandordirs; Name: "{app}\.venv"
 Type: filesandordirs; Name: "{app}\app\__pycache__"
 Type: filesandordirs; Name: "{app}\tools\__pycache__"
+Type: files; Name: "{app}\installer\setup_env.log"
 
 [Code]
 var
@@ -144,8 +145,8 @@ begin
   if not AnyDir(ExpandConstant('{commonpf64}\ParaView*')) then
     Missing := Missing + '  - ParaView (3-D field maps): https://www.paraview.org/download/' + #13#10;
   if Missing <> '' then
-    Result := MsgBox('Python found: ' + PyExe + #13#10#13#10 + 'Not found (needed for some features, install them any time):' +
-                     #13#10 + Missing + #13#10 + 'Continue the installation?', mbConfirmation, MB_YESNO) = IDYES;
+    Result := MsgBox('Python found: ' + PyExe + #13#10#13#10 + 'Not found (needed for some features, install them any time):' + #13#10 +
+                     Missing + #13#10 + 'Continue the installation?', mbConfirmation, MB_YESNO) = IDYES;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
