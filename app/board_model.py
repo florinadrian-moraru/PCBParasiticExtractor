@@ -13,8 +13,8 @@ GROUP_TEXT = {"bank": "one port per bank (the parts across the same two nets sha
 
 def subckt_name(run_name: str) -> str:
     from .spice_gen import _sanitize
-    n = "BOARD_" + _sanitize(run_name).upper()
-    return n if not n[6:7].isdigit() else "BOARD_" + n[6:]
+    n = _sanitize(run_name).upper()
+    return n if n.startswith("BOARD_") else "BOARD_" + n     # no BOARD_BOARD_ for runs named board_...
 
 
 def write(case, freqs, mats, out_dir: str, run_name: str, prune_below: float = None) -> dict:
