@@ -706,20 +706,41 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
                       + f" to {st['hs_temp_c'] if st['hs_temp_c'] is not None else st['t_amb_c']:g} &deg;C")
             return c
 
+        def _w(x):
+            return f"{x * 1e3:.3g} mW" if x < 1.0 else f"{x:.3g} W"
+
         def parts(t):
-            if not t.get("parts_loss_W"):
+            p_op, p_other = t.get("parts_loss_W") or 0.0, t.get("other_sources_W") or 0.0
+            if not p_op and not p_other:
                 return "&mdash;"
             if t.get("parts"):
-                return (f"{t['parts_loss_W']:.2f} W in {len(t['parts'])} part bodies on their pads "
-                        f"({t['q_out_by'].get('bodies', 0) * 1e3:.0f} mW from the bodies to the air)")
-            return (f"{t['parts_loss_W']:.2f} W, " + ("into the board under the leads" if t.get("parts_heat_W")
-                                                     else "left out"))
+                n_other = sum(1 for p in t["parts"] if p.get("source") == "given")
+                bits = []
+                if p_op:
+                    bits.append(f"{_w(p_op)} of the operating point in {len(t['parts']) - n_other} part bodies")
+                if p_other:
+                    bits.append(f"{_w(p_other)} of other heat sources in {n_other} bodies")
+                return (" + ".join(bits) + f" on their pads ({t['q_out_by'].get('bodies', 0) * 1e3:.0f} mW from "
+                        f"the bodies to the air)")
+            return (_w(p_op + p_other) + ", " + ("into the board under the leads" if t.get("parts_heat_W")
+                                                 else "left out"))
+
+        def scope(th):
+            other = [t for t in th if t.get("other_sources_W")]
+            if not other:
+                return ("from this operating point's loss alone (Elmer HeatSolver over the whole board: copper of "
+                        "all nets, plated holes, natural convection and radiation on the surfaces). Other heat "
+                        "sources on the board are not included.")
+            src = "; ".join(f"<code>{_e(t['case'])}</code>: {_e(t['settings'].get('other_sources', ''))} (W)"
+                            for t in other)
+            return ("from this operating point's loss plus the other heat sources given in the thermal settings ("
+                    + src + ": e.g. switches and magnetics, each placed as a body on its pads from the netlist), "
+                    "with Elmer HeatSolver over the whole board: copper of all nets, plated holes, natural "
+                    "convection and radiation on the surfaces.")
         th = d["thermal"]
-        out.append("<div class='keep'><h2>Board temperature</h2><p>Steady state, from this operating point's loss alone "
-                   "(Elmer HeatSolver over the whole board: copper of all nets, plated holes, natural convection and "
-                   "radiation on the surfaces). Other heat sources on the board are not included. <i>Parts</i>: the loss of the "
-                   "parts placed in the operating point (component blocks with their leads, e.g. capacitor ESR) and "
-                   "where it went in the thermal model.</p>"
+        out.append("<div class='keep'><h2>Board temperature</h2><p>Steady state, " + scope(th) + " <i>Parts</i>: the loss of the "
+                   "parts placed in the operating point (component blocks with their leads, e.g. capacitor ESR), the "
+                   "other heat sources, and where it went in the thermal model.</p>"
                    "<table><tr><th>Case</th><th>Cooling</th><th>Parts</th><th>Ambient</th><th>Hottest</th><th>Net copper mean</th>"
                    "<th>Board mean</th><th>Heat out: air / heatsink</th><th>Balance</th></tr>"
                    + "".join(

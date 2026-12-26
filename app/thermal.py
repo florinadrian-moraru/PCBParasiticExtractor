@@ -148,7 +148,8 @@ def board_outline(fab_dir: str):
                     objs = gn.ExcellonFile.open(str(f.path)).objects
                     objs = [o for o in objs if type(o).__name__ in ("Line", "Arc")
                             and getattr(o.aperture, "plated", None) is not True]
-                elif f.kind == "gerber" and "outline" in (f.how or "").lower():
+                elif f.kind == "gerber" and ("outline" in (f.how or "").lower()       # name rules / words
+                                             or "filefunction 'profile" in (f.how or "").lower()):   # X2 (KiCad)
                     objs = [o for o in gn.GerberFile.open(str(f.path)).objects
                             if type(o).__name__ in ("Line", "Arc")]
                 else:
@@ -202,7 +203,7 @@ def graded_edges(lo: float, hi: float, f0: float, f1: float, h: float, hmax: flo
 def _raster_fraction(geoms, xe, ye, res):
     """Area fraction of each (x, y) cell covered by the polygons (cells defined by edges xe, ye), from a
     raster of pixel size res; returns array (nx, ny)."""
-    from PIL import Image, ImageDraw
+    from PIL import Image, ImageChops, ImageDraw
     W = int(math.ceil((xe[-1] - xe[0]) / res))
     H = int(math.ceil((ye[-1] - ye[0]) / res))
     img = Image.new("1", (W, H), 0)
@@ -214,9 +215,29 @@ def _raster_fraction(geoms, xe, ye, res):
         for p in getattr(g, "geoms", [g]):
             if p.is_empty or p.geom_type != "Polygon":
                 continue
-            dr.polygon(px(p.exterior.coords), fill=1)
+            if not p.interiors:
+                dr.polygon(px(p.exterior.coords), fill=1)
+                continue
+            # a polygon with holes (a pour with cut-outs) is drawn on its own and OR-ed in: clearing its holes
+            # on the shared image would also erase the copper of other features drawn there before (the
+            # traces and pads that sit inside the pour's cut-outs)
+            x0, y0, x1, y1 = p.bounds
+            c0 = max(int(math.floor((x0 - xe[0]) / res)) - 1, 0)
+            r0 = max(int(math.floor((y0 - ye[0]) / res)) - 1, 0)
+            c1 = min(int(math.ceil((x1 - xe[0]) / res)) + 2, W)
+            r1 = min(int(math.ceil((y1 - ye[0]) / res)) + 2, H)
+            if c1 <= c0 or r1 <= r0:
+                continue
+            sub = Image.new("1", (c1 - c0, r1 - r0), 0)
+            ds = ImageDraw.Draw(sub)
+
+            def pxs(coords):
+                return [(u - c0, v - r0) for u, v in px(coords)]
+            ds.polygon(pxs(p.exterior.coords), fill=1)
             for r in p.interiors:
-                dr.polygon(px(r.coords), fill=0)
+                ds.polygon(pxs(r.coords), fill=0)
+            box = (c0, r0, c1, r1)
+            img.paste(ImageChops.logical_or(img.crop(box), sub), box)
     a = np.asarray(img, dtype=np.float32)                       # (H, W): row = y
     xc = xe[0] + (np.arange(W) + 0.5) * res
     yc = ye[0] + (np.arange(H) + 0.5) * res
@@ -1635,8 +1656,10 @@ def figures(m, Tc, summary, out_dir):
                          "xtick.color": "#666666", "ytick.color": "#666666", "axes.edgecolor": "#c2c2c2"})
     xe, ye = m["xe"], m["ye"]
     fx0, fy0, fx1, fy1 = m["fine"]
-    i0, i1 = np.searchsorted(xe, fx0), np.searchsorted(xe, fx1)
-    j0, j1 = np.searchsorted(ye, fy0), np.searchsorted(ye, fy1)
+    # cell index window of the fine region, clipped to the grid (on a small board the region reaches past it)
+    nxc, nyc = len(xe) - 1, len(ye) - 1
+    i0, i1 = int(np.clip(np.searchsorted(xe, fx0), 0, nxc - 1)), int(np.clip(np.searchsorted(xe, fx1), 1, nxc))
+    j0, j1 = int(np.clip(np.searchsorted(ye, fy0), 0, nyc - 1)), int(np.clip(np.searchsorted(ye, fy1), 1, nyc))
     cu_z = [(m["cu_of_stack"][j] + 1, iz) for iz, (j, kind, _t) in enumerate(m["zcells"]) if kind == "cu"]
     cu_z.sort()
     vals = np.concatenate([Tc[i0:i1, j0:j1, iz].ravel() for _, iz in cu_z])
