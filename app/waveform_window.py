@@ -137,8 +137,8 @@ class WaveformWindow(QDialog):
         ax.set_ylabel("current (A)")
         ax.grid(True, alpha=0.3)
         ax.axhline(0, color="0.6", lw=0.6)
-        if d["series"]:
-            ax.legend(fontsize=8, loc="upper right")
+        if d["series"]:                                # the colours are named once, outside the plot
+            ax.legend(fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1.0), borderaxespad=0.0)
         ax.callbacks.connect("xlim_changed", self._rezoom)
 
         if one:
@@ -148,8 +148,9 @@ class WaveformWindow(QDialog):
             for i, (label, col, k, _term) in enumerate(d["series"]):
                 col_c = COLORS[i % len(COLORS)]
                 xin = np.interp(t0 + tp, t, np.asarray(w.columns[col], float)) * k
-                ax2.plot(tp * s2, xin, color=col_c, lw=1.6, label=f"{label}: input")
+                ax2.plot(tp * s2, xin, color=col_c, lw=1.6)
             harm = d.get("harm")
+            solved_drawn = False
             if harm and self.show_solved.isChecked():
                 rms_txt = []
                 for i, (label, col, k, term) in enumerate(d["series"]):
@@ -159,8 +160,8 @@ class WaveformWindow(QDialog):
                     for h in harm:
                         z = complex(*h["I"][term]) * (float(h.get("crest", 1.0)) if d.get("whole") else 1.0)
                         rec += z.real if h.get("dc") else (z * np.exp(2j * np.pi * h["f"] * tp)).real
-                    ax2.plot(tp * s2, rec, color=COLORS[i % len(COLORS)], lw=1.4, ls="--",
-                             label=f"{term}: solved harmonics" + (" (x crest factors)" if d.get("whole") else ""))
+                    ax2.plot(tp * s2, rec, color=COLORS[i % len(COLORS)], lw=1.4, ls="--")
+                    solved_drawn = True
                     xin = np.interp(t0 + tp, t, np.asarray(w.columns[col], float)) * k
                     rms_txt.append(f"{term}: this period {np.sqrt(np.mean(xin[:-1] ** 2)):.4g} A rms input, "
                                    f"{np.sqrt(np.mean(rec[:-1] ** 2)):.4g} A rms solved")
@@ -172,7 +173,12 @@ class WaveformWindow(QDialog):
             ax2.set_ylabel("current (A)")
             ax2.grid(True, alpha=0.3)
             ax2.axhline(0, color="0.6", lw=0.6)
-            ax2.legend(fontsize=8, loc="upper right")
+            from matplotlib.lines import Line2D
+            hs = [Line2D([], [], color="0.35", lw=1.6, label="solid: the input current")]
+            if solved_drawn:
+                hs.append(Line2D([], [], color="0.35", lw=1.4, ls="--", label="dashed: the sum of the solved harmonics"
+                                 + (" (x crest factors)" if d.get("whole") else "")))
+            ax2.legend(handles=hs, fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1.0), borderaxespad=0.0)
         self.note.setText("\n".join(notes) + ("\nZoom with the toolbar (magnifier): the record is redrawn at full "
                                              "detail for the visible range." if len(t) > 2 * BUCKETS else ""))
         self.canvas.draw_idle()

@@ -181,6 +181,30 @@ class DriveTerminalDialog(QDialog):
 
 # ------------------------------------------------------------------------- operating-point dialog
 
+
+def _fmt_scale(c: str, s: float) -> str:
+    return c if s == 1 else f"{c} x {s:g}".replace("x -", "x \u2212")
+
+
+def paired_terminals(mp: dict) -> list:
+    """The mapped terminals with each pair that carries one current with opposite signs (the two pins of a part:
+    same column, scales s and -s) merged into one entry, for the plots: [(label, first terminal, column, scale)].
+    The label reads 'J1_VIN = \u2212J1_GND: I(V1) x \u22121'; a terminal without a partner keeps 'L1_IN: I(L1)'."""
+    items = list(mp.items())
+    used, out = set(), []
+    for i, (t, (c, s)) in enumerate(items):
+        if t in used:
+            continue
+        mate = next((u for u, (cu, su) in items[i + 1:] if u not in used and cu == c and su == -s and s != 0), None)
+        used.add(t)
+        if mate is not None:
+            used.add(mate)
+            out.append((f"{t} = \u2212{mate}: {_fmt_scale(c, s)}", t, c, s))
+        else:
+            out.append((f"{t}: {_fmt_scale(c, s)}", t, c, s))
+    return out
+
+
 class SpectrumWindow(QDialog):
     """FFT of the current waveforms as bars over frequency (solved harmonics solid, the rest faded), and
     below it the share of the loss-weighted spectrum that the N strongest harmonics cover. Follows the
@@ -264,7 +288,7 @@ class SpectrumWindow(QDialog):
             ax3.set_xlabel("time in the record (ms)")
             ax3.set_ylabel("A rms\n(each period)", fontsize=8)
             ax3.grid(True, alpha=0.3)
-            ax3.legend(fontsize=8, loc="lower right")
+            ax3.legend(fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1.0), borderaxespad=0.0)
         else:
             ax, ax2 = self.fig.subplots(2, 1, height_ratios=[3, 1.3])
         K = min(self.upto.value(), len(sp.harmonics) - 1)
@@ -297,16 +321,17 @@ class SpectrumWindow(QDialog):
                 base = 0.0
             floor = base if floor is None else min(floor, base)
             yy = np.maximum(y, base)
+            show_dc = dc and abs(ph[0]) > 0 and mode != 2 and not self.log_f.isChecked()
+            lab = f"{label} (DC {ph[0].real:.4g} A)" if show_dc else label
             if self.log_f.isChecked():                      # on a log axis, equal-width stems instead of bars
-                ax.vlines(xs[solved], base, yy[solved], colors=col, lw=3, label=f"{label}: solved")
-                ax.vlines(xs[~solved], base, yy[~solved], colors=col, lw=3, alpha=0.25, label=f"{label}: left out")
+                ax.vlines(xs[solved], base, yy[solved], colors=col, lw=3, label=lab)
+                ax.vlines(xs[~solved], base, yy[~solved], colors=col, lw=3, alpha=0.25)
             else:
-                ax.bar(xs[solved], (yy - base)[solved], bottom=base, width=width, color=col, label=f"{label}: solved")
-                ax.bar(xs[~solved], (yy - base)[~solved], bottom=base, width=width, color=col, alpha=0.25,
-                       label=f"{label}: left out")
-            if dc and abs(ph[0]) > 0 and mode != 2 and not self.log_f.isChecked():
+                ax.bar(xs[solved], (yy - base)[solved], bottom=base, width=width, color=col, label=lab)
+                ax.bar(xs[~solved], (yy - base)[~solved], bottom=base, width=width, color=col, alpha=0.25)
+            if show_dc:
                 ax.bar([0.0 + off], [max(abs(ph[0].real), base) - base], bottom=base, width=width, color=col,
-                       hatch="//", edgecolor="white", label=f"{label}: DC {ph[0].real:.4g} A")
+                       hatch="//", edgecolor="white")
         ax.set_xscale("log" if self.log_f.isChecked() else "linear")
         if mode != 2:
             ax.set_yscale("log" if self.log_a.isChecked() else "linear")
@@ -320,7 +345,12 @@ class SpectrumWindow(QDialog):
         if not self.log_f.isChecked():
             ax.set_xlim(-0.8 * sp.f0, (K + 0.8) * sp.f0)
         ax.grid(True, which="both", alpha=0.3)
-        ax.legend(fontsize=8, loc="upper right")
+        from matplotlib.patches import Patch
+        hs, ls = ax.get_legend_handles_labels()
+        hs += [Patch(facecolor="0.35", label="solid: solved"), Patch(facecolor="0.35", alpha=0.25, label="faded: left out")]
+        if dc and mode != 2 and not self.log_f.isChecked():
+            hs.append(Patch(facecolor="0.35", hatch="//", edgecolor="white", label="hatched: DC"))
+        ax.legend(handles=hs, fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1.0), borderaxespad=0.0)
         f0 = sp.f0
         top = ax.secondary_xaxis("top", functions=(lambda x: x / f0, lambda h: h * f0))
         top.set_xlabel("harmonic number", fontsize=8)
@@ -796,7 +826,7 @@ class OperatingPointDialog(QDialog):
             self._push_wave()
             return
         if mp:
-            series = [(f"{t} ({c} x {s:g})" if s != 1 else f"{t} ({c})", c, s, t) for t, (c, s) in mp.items()]
+            series = [(lab, c, s, t) for lab, t, c, s in paired_terminals(mp)]
         else:
             series = [(c, c, 1.0, None) for c in self._w.columns]
         window = crest = None
@@ -1030,7 +1060,7 @@ class OperatingPointDialog(QDialog):
             return
         keep, rep = choose_harmonics(sp, self.keep.value() / 100.0, self.maxh.value())
         if mp:                                              # what each terminal gets (column x scale)
-            series = [(f"{t} ({c} x {s:g})" if s != 1 else f"{t} ({c})", sp.phasors[c] * s) for t, (c, s) in mp.items()]
+            series = [(lab, sp.phasors[c] * s) for lab, t, c, s in paired_terminals(mp)]
             note = ""
         else:
             series = [(c, sp.phasors[c]) for c in cols]
@@ -1042,7 +1072,7 @@ class OperatingPointDialog(QDialog):
         if whole:
             note += (" Whole record: the bars are the rms of each harmonic over the record (the amplitudes solved); "
                      "the bottom plot is the rms current of every switching period over the record (crest marked).")
-            env_series = [(f"{t}" if s == 1 else f"{t} (x {s:g})", c, s) for t, (c, s) in mp.items()] if mp else \
+            env_series = [(lab, c, s) for lab, t, c, s in paired_terminals(mp)] if mp else \
                 [(c, c, 1.0) for c in cols]
         else:
             env_series = None
