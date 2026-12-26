@@ -16,6 +16,7 @@ This guide assumes you have never used a field solver. Read section 1–3 once, 
    - 3a The project folder: where every result goes
 4. [Ideas you need (plain-language)](#4-ideas-you-need-plain-language)
 5. [The window](#5-the-window)
+   - 5.1 The menus
 6. [Step by step, with every setting explained](#6-step-by-step-with-every-setting-explained)
    - 6.1 Import the fabrication files (and the layer-mapping dialog)
    - 6.2 Net names: netlist and pours
@@ -204,31 +205,58 @@ ladder `R0 + L∞ + Σ(Rk‖Lk)` — passive and valid in any SPICE. It reports 
 
 ## 5. The window
 
-```
-+-----------------+------------------------------------+-------------------+
-| Mode            |                                    | Tabs:             |
-|  Select         |            canvas (the board)      |  Selection (info) |
-|  Point port     |  wheel = zoom, drag = pan          |  Ports (table)    |
-|  Edge port      |                                    |                   |
-| Layers          |                                    |                   |
-| Nets            |                                    |                   |
-| Assign net      |                                    |                   |
-+-----------------+------------------------------------+-------------------+
-```
+![Main window with the buck example loaded; the switch-node net is selected in the net list and highlighted on the board](docs/images/main_window.png)
 
-* **Mode** — *Select / inspect*: click a feature to see its net/uid on the right. *Define point port*: one
-  click makes a point port (for capacitance). *Define edge port*: two clicks make an edge port (for R and L).
-* **Layers** — tick to show/hide; selecting a row brings that layer to the front.
-* **Nets** — click a net to highlight it.
-* **Assign net to selection** — give the selected pour (or any feature) a net (§6.2).
-* **Ports tab** — every port with its net, kind and coordinates; *Remove selected port*.
-* **Status bar, bottom right** — the cursor position in board coordinates (mm, as in the Gerber files) and
-  what is under the cursor (pad / track with its width / zone / via with its drill, the layer, the net). The
-  number of decimals follows the zoom (one screen pixel). While placing a component or an edge port, after
-  the first click it also shows the distance from the first point (dX, dY, d).
+*The buck example (12 V to 5 V, 2 A, 100 kHz, two-layer board from KiCad) right after import: Gerbers, drill
+files and the IPC-356 netlist. The switch node `Net-(J3-Pin_2)` is selected in the net list, so it is
+highlighted on the board.*
 
-Menus: **File** (import, layer mapping, netlist, annotations), **Edit** (stackup), **Extract**
-(FastHenry, Elmer), **SPICE**.
+* **Mode**:
+  * *Select / inspect*: click a feature to see its net and uid on the right.
+  * *Define point port*: one click makes a point port (for capacitance).
+  * *Define edge port*: two clicks make an edge port (for R and L).
+  * *Place component*: click its two pads; capacitor, resistor or inductor ([§6.5d](#65d-operating-point-losses-current-density-and-voltage-drop-from-current-waveforms)).
+  * *Place current terminal*: click a pad where a current enters or leaves the board ([§6.5d](#65d-operating-point-losses-current-density-and-voltage-drop-from-current-waveforms)).
+* **Layers**: tick to show or hide a layer; selecting a row brings that layer to the front.
+* **Nets**: click a net to highlight it.
+* **Nets from copper connectivity**: for boards without a netlist ([§6.2](#62-net-names-netlist-and-pours)).
+* **Assign net to selection**: give the selected pour (or any feature) a net ([§6.2](#62-net-names-netlist-and-pours)).
+* **Tabs on the right**:
+  * *Selection*: what you clicked.
+  * *Ports*: every port with its net, kind and coordinates, and *Remove selected port*.
+  * *Operating point*: the placed parts and current terminals.
+* **Status bar, bottom right**: the cursor position in board coordinates (mm, as in the Gerber files) and
+  what is under the cursor: pad, track with its width, zone, or via with its drill, plus the layer and the
+  net. The number of decimals follows the zoom (one screen pixel). While placing a component or an edge port,
+  after the first click it also shows the distance from the first point (dX, dY, d).
+
+### 5.1 The menus
+
+![File menu](docs/images/menu_file.png)
+
+**File**: the project folder that holds every result of a board ([§3a](#3a-the-project-folder-where-every-result-goes)), the import of the fabrication files and the layer mapping ([§6.1](#61-import-the-fabrication-files)), the IPC-356 netlist ([§6.2](#62-net-names-netlist-and-pours)), and annotations (stackup, ports, pour nets, parts and terminals) saved to or loaded from a `.json`.
+
+![Edit menu](docs/images/menu_edit.png)
+
+**Edit**: the board stackup ([§6.3](#63-board-stackup)). *Name Components by Their Board Designators* renames placed parts to the designators in the IPC-356 netlist (C1 → the board's C1133), so the schematic can use the same names ([§6.5d](#65d-operating-point-losses-current-density-and-voltage-drop-from-current-waveforms)).
+
+![Extract menu with the FastHenry submenu](docs/images/menu_extract_fasthenry.png)
+
+**Extract**, top to bottom:
+- R and L with PyPEEC ([§6.5](#65-extract-r-and-l-with-pypeec-automatic-default-every-setting)), and the current density in ParaView ([§6.5a](#65a-current-density-and-voltage-drop-in-paraview));
+- the operating point from current waveforms: losses, current density and voltage drop ([§6.5d](#65d-operating-point-losses-current-density-and-voltage-drop-from-current-waveforms)), with *Resume an Interrupted Extraction*, the animation and the PDF report;
+- the board temperature from the losses (Elmer) and the electro-thermal loop ([§6.5e](#65e-board-temperature-from-the-losses-elmer));
+- the run queue ([§6.5f](#65f-run-queue-several-runs-one-after-the-other));
+- FastHenry, the manual cross-check ([§6.5c](#65c-extract-r-and-l-with-fasthenry-manual-cross-check-every-setting), [§6.6](#66-run-fasthenry));
+- capacitance with Elmer ([§6.7](#67-extract-c-elmer)).
+
+![SPICE menu](docs/images/menu_spice.png)
+
+**SPICE**: the R+L+C subcircuit between your ports ([§6.8](#68-generate-the-spice-subcircuit-every-setting), [§6.9](#69-use-the-subcircuit-in-qspice)), and the board model with pins at the parts and terminals of the operating point ([§6.10](#610-board-model-for-qspice-the-operating-points-copper-as-a-subcircuit)).
+
+![Help menu](docs/images/menu_help.png)
+
+**Help**: this guide, *Check for Updates* (new releases on GitHub, [§2](#2-installing-and-the-four-external-tools)) and the version.
 
 ---
 

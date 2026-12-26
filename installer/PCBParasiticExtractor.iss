@@ -40,6 +40,7 @@ Name: "desktopicon"; Description: "Create a desktop icon"; GroupDescription: "Ic
 Source: "..\main.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\requirements.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\USER_GUIDE.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\docs\images\*.png"; DestDir: "{app}\docs\images"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\version.json"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
