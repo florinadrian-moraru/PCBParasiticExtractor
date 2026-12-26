@@ -210,10 +210,8 @@ def excitation_figures(d: dict, out_dir: str) -> dict:
     T = 1.0 / f0
     t_us = np.asarray(wav.get("t_us") or np.linspace(0, T * 1e6, 601))
     tt = t_us * 1e-6
-    info = {}
-    fig, ax = plt.subplots(figsize=(9, 3.4), facecolor=SURFACE)
-    for i, nm in enumerate(names[:len(SERIES)]):
-        col = SERIES[i]
+    info, recs, inps = {}, {}, {}
+    for nm in names:
         rec = np.zeros_like(tt)
         solved, dc = {}, 0.0
         for h in harm:
@@ -228,18 +226,43 @@ def excitation_figures(d: dict, out_dir: str) -> dict:
                 rec += (z * np.exp(1j * 2 * math.pi * h["f"] * tt)).real
                 solved[k] = abs(z)
         inp = (wav.get("terminals") or {}).get(nm)
-        if inp is not None:
-            ax.plot(t_us, inp, lw=2, color=MUTED, label=f"{nm}: input waveform" if len(names) > 1 else
-                    "input waveform (one period, as imported)")
-        ax.plot(t_us, rec, lw=2, color=col, label=f"{nm}: solved harmonics" if len(names) > 1 else
-                "solved harmonics" + (" (x crest factors)" if wav.get("envelope") else ""))
         x = np.asarray(inp[:-1]) if inp is not None else rec[:-1]
         X = np.fft.rfft(x) / len(x)
         amp = np.abs(X) * 2
+        recs[nm], inps[nm] = rec, inp
         info[nm] = dict(solved=solved, dc=dc, amp=amp, rms_in=float(np.sqrt(np.mean(x ** 2))),
                         peak_in=float(np.abs(x).max()), peak_solved=float(np.abs(rec).max()),
                         rms_solved=math.sqrt(dc ** 2 + 0.5 * sum(v ** 2 for v in solved.values())),
+                        ac_solved=math.sqrt(0.5 * sum(v ** 2 for v in solved.values())),
                         has_input=inp is not None)
+    # Terminals that carry the same current, or its negative (the two ends of one part), are drawn once.
+    groups = []                                    # [(shown name, [(name, sign), ...]), ...]
+    for nm in names:
+        r = recs[nm]
+        scale = max(float(np.abs(r).max()), 1e-12)
+        for g in groups:
+            r0 = recs[g[0]]
+            if np.abs(r - r0).max() < 1e-3 * scale:
+                g[1].append((nm, 1)); break
+            if np.abs(r + r0).max() < 1e-3 * scale:
+                g[1].append((nm, -1)); break
+        else:
+            groups.append((nm, [(nm, 1)]))
+
+    def glabel(g):
+        same = [n for n, s in g[1][1:] if s > 0]
+        neg = [n for n, s in g[1][1:] if s < 0]
+        return g[0] + "".join(f" = {n}" for n in same) + "".join(f" = \u2212{n}" for n in neg)
+
+    fig, ax = plt.subplots(figsize=(9, 3.4), facecolor=SURFACE)
+    multi = len(groups) > 1
+    for i, g in enumerate(groups[:len(SERIES)]):
+        nm = g[0]
+        if inps[nm] is not None:
+            ax.plot(t_us, inps[nm], lw=2, color=MUTED, label="input waveforms (grey)" if i == 0 and multi else
+                    None if multi else "input waveform (one period, as imported)")
+        ax.plot(t_us, recs[nm], lw=2, color=SERIES[i], label=glabel(g) if multi else
+                "solved harmonics" + (" (x crest factors)" if wav.get("envelope") else ""))
     ax.axhline(0, color="#c2c2c2", lw=0.8)
     ax.set_xlim(0, T * 1e6)
     ax.set_xlabel("time (\u00b5s)")
@@ -248,7 +271,10 @@ def excitation_figures(d: dict, out_dir: str) -> dict:
                  + (" (the crest period of the record)" if wav.get("envelope") else ""), loc="left", fontsize=10,
                  color=INK)
     _clean(ax)
-    ax.legend(frameon=False, fontsize=8, loc="lower left")
+    if multi:
+        ax.legend(frameon=False, fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1.0))
+    else:
+        ax.legend(frameon=False, fontsize=8, loc="lower left")
     fig.tight_layout()
     fig.savefig(os.path.join(out_dir, "excitation_waveform.png"), dpi=150, facecolor=SURFACE)
     plt.close(fig)
@@ -256,21 +282,25 @@ def excitation_figures(d: dict, out_dir: str) -> dict:
     kmax = 25
     ks = np.arange(1, kmax + 1)
     fig, ax = plt.subplots(figsize=(9, 3.4), facecolor=SURFACE)
-    nn = min(len(names), 4)
+    # the (up to) four distinct currents with the most AC content, in their legend colours
+    shown = sorted(range(min(len(groups), len(SERIES))), key=lambda i: -info[groups[i][0]]["ac_solved"])[:4]
+    shown.sort()
+    nn = max(len(shown), 1)
     w = 0.7 / nn
-    for i, nm in enumerate(names[:nn]):
+    for j, i in enumerate(shown):
+        nm = groups[i][0]
         e = info[nm]
-        off = (i - (nn - 1) / 2) * w
+        off = (j - (nn - 1) / 2) * w
         amp = np.array([e["solved"].get(k, e["amp"][k] if k < len(e["amp"]) else 0.0) for k in ks])
         sol = np.array([k in e["solved"] for k in ks])
-        ax.bar(ks[~sol] + off, amp[~sol], width=w * 0.9, color=MUTED, label="not solved" if i == 0 else None)
+        ax.bar(ks[~sol] + off, amp[~sol], width=w * 0.9, color=MUTED, label="not solved" if j == 0 else None)
         ax.bar(ks[sol] + off, amp[sol], width=w * 0.9, color=SERIES[i],
-               label=f"{nm}: solved" if nn > 1 else "solved (amplitude used in the field solve)")
+               label=glabel(groups[i]) + ": solved" if nn > 1 else "solved (amplitude used in the field solve)")
         if nn == 1:
             for k in ks[sol]:
                 ax.annotate(f"{e['solved'][k]:.3g} A", (k, e["solved"][k]), textcoords="offset points",
                             xytext=(0, 3), ha="center", fontsize=8, color=INK)
-    top = max((max(e["solved"].values(), default=1.0) for e in info.values()), default=1.0)
+    top = max((max(info[groups[i][0]]["solved"].values(), default=1.0) for i in shown), default=1.0)
     ax.set_yscale("log")
     ax.set_ylim(top * 3e-4, top * 2.5)
     ax.set_xlim(0.3, kmax + 0.7)
@@ -281,11 +311,15 @@ def excitation_figures(d: dict, out_dir: str) -> dict:
     ax.set_title("Spectrum of the excitation current (log scale)", loc="left", fontsize=10, color=INK)
     _clean(ax)
     ax.grid(False, axis="x")
-    ax.legend(frameon=False, fontsize=8, loc="upper right")
+    if nn > 1:
+        ax.legend(frameon=False, fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1.0))
+    else:
+        ax.legend(frameon=False, fontsize=8, loc="upper right")
     fig.tight_layout()
     fig.savefig(os.path.join(out_dir, "excitation_spectrum.png"), dpi=150, facecolor=SURFACE)
     plt.close(fig)
-    return info
+    # the caption lists each distinct current once, under its merged label
+    return {glabel(g): info[g[0]] for g in groups}
 
 
 # ------------------------------------------------------------------ html
@@ -322,7 +356,9 @@ def _e(t) -> str:
 
 
 def _ord(k):
-    return f"{k}{'st' if k == 1 else 'nd' if k == 2 else 'rd' if k == 3 else 'th'}"
+    if 10 <= k % 100 <= 13:
+        return f"{k}th"
+    return f"{k}{ {1: 'st', 2: 'nd', 3: 'rd'}.get(k % 10, 'th')}"
 
 
 def _hname(r):
@@ -421,7 +457,8 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
         if d["comp_total"] > 1e-6:
             kp.append((f"{d['comp_total'] / 1e3:.3g} W", "loss in the components"))
         if lay:
-            top2 = sorted((n for n in lay if n != "via columns"), key=lambda n: -lay[n])[:2]
+            cu = [n for n in lay if n != "via columns"]
+            top2 = sorted(cu, key=lambda n: -lay[n])[:1 if len(cu) <= 2 else 2]
             kp.append((f"{100 * sum(lay[n] for n in top2) / d['total']:.0f} %", f"of the loss in {' + '.join(top2)}"))
         env = s.get("envelope")
         if env:
