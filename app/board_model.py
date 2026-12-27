@@ -18,8 +18,9 @@ def subckt_name(run_name: str) -> str:
 
 
 def write(case, freqs, mats, out_dir: str, run_name: str, prune_below: float = None) -> dict:
-    """Writes <out_dir>/<run>.lib, <run>.qsym (the QSpice symbol) and board_pins.txt; returns {"lib", "qsym",
-    "pins_txt", "report", "warnings"}."""
+    """Writes <out_dir>/<run>.lib, <run>.qsym (the QSpice symbol), the compact version <run>_compact.lib/.qsym
+    (app.board_compact) and board_pins.txt; returns {"lib", "qsym", "compact_lib", "pins_txt", "report",
+    "warnings"}."""
     from .spice_gen import DEFAULT_PRUNE_BELOW, build_spice_subcircuit
     info = case.grid["board"]
     t = case.terminals
@@ -58,7 +59,21 @@ def write(case, freqs, mats, out_dir: str, run_name: str, prune_below: float = N
             fh.write(board_symbol(name, sym_pins, os.path.abspath(lib)))
     except Exception:                                                    # noqa: BLE001 - the .lib is what counts
         qsym_path = None
+    compact = None                                   # the fast version for converter simulation (app.board_compact)
+    try:
+        from .board_compact import write_from_lib
+        if os.path.exists(os.path.splitext(lib)[0] + "_compact.lib"):
+            os.remove(os.path.splitext(lib)[0] + "_compact.lib")      # this run's own, from an earlier attempt
+        compact = write_from_lib(lib, freqs, mats)
+    except Exception as exc:                                             # noqa: BLE001 - the full model is there
+        warns_compact = f"compact model not written: {exc}"
+    else:
+        warns_compact = None
     lines = [f"Board model {name}  ({GROUP_TEXT[info['group']]})", ""]
+    if compact:
+        lines += [f"Two versions, same pins: {os.path.basename(lib)} follows the extracted impedance over the sweep; "
+                  f"{os.path.basename(compact['lib'])} (with its own symbol) keeps the DC resistance and the "
+                  "high-frequency inductance only and runs many times faster in a converter simulation.", ""]
     if qsym_path:
         lines += ["QSpice symbol: " + os.path.basename(qsym_path) + "  (place it in the schematic: it names the .lib, "
                   "so no .lib line is needed; the circuit's terminals are on its left, grouped by net, the parts' pins "
@@ -83,5 +98,6 @@ def write(case, freqs, mats, out_dir: str, run_name: str, prune_below: float = N
     txt = os.path.join(out_dir, "board_pins.txt")
     with open(txt, "w") as fh:
         fh.write("\n".join(lines) + "\n")
-    return {"lib": lib, "qsym": qsym_path, "pins_txt": txt, "report": report, "warnings": [w.message for w in warns], "pins": pins,
-            "subckt": name}
+    return {"lib": lib, "qsym": qsym_path, "pins_txt": txt, "report": report,
+            "warnings": [w.message for w in warns] + ([warns_compact] if warns_compact else []), "pins": pins,
+            "subckt": name, "compact_lib": compact["lib"] if compact else None}

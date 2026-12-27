@@ -1230,8 +1230,25 @@ between the pins. The run folder (in `SPICE\`) holds:
 - `<run>.lib`: the subcircuit `BOARD_<RUN>`, a pin list and the banks in its header;
 - `<run>.qsym`: a QSpice symbol for it: the circuit's terminals on the left, grouped by net, the parts' pins
   on the right, the two pins of each bank next to each other with the bank's parts noted beside them;
+- `<run>_compact.lib` and `<run>_compact.qsym`: the compact version of the same subcircuit (same name, same
+  pins, see below);
 - `board_pins.txt`: the pins in order, what to connect to each, and the fit report;
 - `Zc.mat`: the impedance matrix it was fitted to.
+
+**Full or compact.** The full model follows the extracted impedance over the whole sweep: a ten-rung ladder per
+port and per coupled pair of ports, thousands of elements with nanosecond time constants. That is exact, but a
+converter's transient runs one to two orders of magnitude slower than without the board. The compact model
+keeps, per port, the DC resistance matrix (the shared copper's mutual resistance as a behavioural source) and the
+inductance matrix at the highest frequency (one inductor per port, `K` couplings): about 170 lines instead of
+5000. It leaves out how skin and proximity effect change R and L in between, so its impedance in the middle of the
+sweep is off by up to 30 % (the header lists the error per frequency), and the AC copper loss is a little low.
+On the buck converter of the demonstration (6 ms transient) both gave 94.12 % efficiency, the same inductor
+ripple (1.51 A), turn-on spike (3.9 A) and skipped cycles, in 3 minutes instead of 68. Only the output's
+switching-edge spikes of about 10 ns, beyond the 10 MHz the board was extracted to, came out larger (60 mV
+peak-to-peak against 27 mV; the ripple itself was 27 mV in both). Use the compact model to simulate the converter,
+the full one for impedance and loss studies over frequency. The two symbols are interchangeable. A board model
+made before this version gets its compact one when *Board-Ready QSpice Schematic* (6.11) uses it first, from the
+run's `Zc.mat`.
 
 In QSpice: place `<run>.qsym` in a copy of the schematic (it names the `.lib`, so QSpice adds the `.lib` line
 itself), wire the circuit's drive points to the pins on its left and the bank capacitors between the pins on its
@@ -1251,10 +1268,11 @@ stays stable although a few mutual helper ladders need negative values.
 
 *SPICE > Board-Ready QSpice Schematic* writes a **copy** of the circuit's schematic with the board model in it:
 the board symbol above the drawing, and every connection the board's copper now carries going through the
-board's pins. Your schematic is not changed; the copy goes next to it (`<name>_on_board.qsch`, never over an
-existing file), so its `.lib` and DLL paths still work.
+board's pins. Your schematic is not changed; the copy goes next to it (`<name>_on_board_compact.qsch` or
+`<name>_on_board.qsch`, never over an existing file), so its `.lib` and DLL paths still work.
 
-1. Choose the board model (the newest one of the project is proposed) and the circuit's `.qsch` (the schematic
+1. Choose the board model (the newest one of the project is proposed), its version (*Compact*, the default, or
+   *Full*, see 6.10) and the circuit's `.qsch` (the schematic
    the loss run's waveforms came from is proposed: the same name as the `.qraw`). *Read* checks that the
    drawing reads the way QSpice reads it (its own netlist, QUX).
 2. The table lists the board's terminals and, for each, the schematic pin it stands for (`Part.pin`):

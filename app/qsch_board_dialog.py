@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog
                                QHeaderView, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
-from . import layout, qsch_board
+from . import board_compact, layout, qsch_board
 from .msgbox import MessageBox as QMessageBox
 
 
@@ -25,7 +25,7 @@ def newest_board_lib(project_root: str) -> str:
     base = os.path.join(project_root, layout.FOLDERS["spice"])
     for r in layout.list_runs(project_root, "spice"):
         libs = [p for p in glob.glob(os.path.join(base, r, "*.lib"))
-                if os.path.isfile(os.path.join(base, r, "board_pins.txt"))]
+                if os.path.isfile(os.path.join(base, r, "board_pins.txt")) and not p.endswith("_compact.lib")]
         if libs:
             return libs[0]
     return ""
@@ -77,6 +77,15 @@ class BoardSchematicDialog(QDialog):
             b.clicked.connect(lambda _=False, w=w, f=filt: self._browse(w, f))
             h.addWidget(b)
             form.addRow(cap + ":", row)
+        self.kind = QComboBox()
+        self.kind.addItems(["Compact (fast: DC resistance + high-frequency inductance)",
+                            "Full (follows the extracted impedance over the sweep; many times slower)"])
+        self.kind.setToolTip("Both have the same pins. The compact one runs a converter simulation one to two orders "
+                             "faster with the same switching behaviour, ripple and efficiency; the full one also "
+                             "has the skin and proximity effect between the ends of the sweep. A finished run without "
+                             "the compact version gets it now, from its Zc.mat.")
+        self.kind.currentIndexChanged.connect(lambda *_: self._invalidate())
+        form.addRow("Board model version:", self.kind)
         lay.addLayout(form)
         self.read_btn = QPushButton("Read the schematic and the board model")
         self.read_btn.setAutoDefault(False)
@@ -107,12 +116,28 @@ class BoardSchematicDialog(QDialog):
                 return cand
         return last if os.path.isfile(last) else ""
 
+    def _invalidate(self):
+        self._prep = None
+        self.write_btn.setEnabled(False)
+
     def _browse(self, w: QLineEdit, filt: str):
         p, _ = QFileDialog.getOpenFileName(self, "Choose", os.path.dirname(w.text()) or "", filt)
         if p:
-            w.setText(os.path.normpath(p))
-            self._prep = None
-            self.write_btn.setEnabled(False)
+            p = os.path.normpath(p)
+            if w is self.lib and p.endswith("_compact.lib"):
+                self.kind.setCurrentIndex(0)
+                p = board_compact.full_path(p)
+            w.setText(p)
+            self._invalidate()
+
+    def _lib_to_use(self, lib: str) -> str:
+        """The chosen version's .lib; the compact one is made from the run's Zc.mat when it is missing."""
+        if self.kind.currentIndex() == 1:
+            return lib
+        c = board_compact.compact_path(lib)
+        if not os.path.isfile(c):
+            board_compact.write_from_lib(lib)
+        return c
 
     def _read(self):
         lib, qsch = self.lib.text().strip(), self.qsch.text().strip()
@@ -120,8 +145,8 @@ class BoardSchematicDialog(QDialog):
             QMessageBox.information(self, "Choose the files", "Choose the board model (.lib) and the schematic (.qsch).")
             return
         try:
-            self._prep = qsch_board.prepare(qsch, lib)
-        except (qsch_board.SchematicError, OSError, ValueError) as exc:
+            self._prep = qsch_board.prepare(qsch, self._lib_to_use(lib))
+        except (qsch_board.SchematicError, board_compact.CompactError, OSError, ValueError) as exc:
             self._prep = None
             self.write_btn.setEnabled(False)
             QMessageBox.critical(self, "Cannot read", str(exc))
@@ -149,10 +174,11 @@ class BoardSchematicDialog(QDialog):
                           "pin 2 when it is +I(X); a series 0 V sense source leads on to the part it measures.")
             self.table.setCellWidget(r, 2, cb)
         n_parts = sum(len(q["parts"]) for q in p["pins"])
+        which = f"{os.path.basename(p['lib'])} ({'compact' if p['lib'].endswith('_compact.lib') else 'full'})"
         how = ("from the currents the loss run gave the terminals" if self._mapping
                else "by name (no loss run kept its current mapping): check every row")
         self.info.setPlainText(
-            f"Board model {p['subckt']}: {len(p['pins'])} pins, {len(terms)} terminals and {n_parts} part pins.\n"
+            f"Board model {p['subckt']}, {which}: {len(p['pins'])} pins, {len(terms)} terminals and {n_parts} part pins.\n"
             f"Schematic: {len(p['d']['comps'])} parts; its drawing reads as QSpice's netlist does.\n"
             f"The part pins go to the schematic parts of the same name (pad 1 = pin 1). "
             f"The terminals' pins are proposed {how}.")
@@ -168,7 +194,8 @@ class BoardSchematicDialog(QDialog):
         if self._prep is None:
             return
         qsch = self._prep["qsch"]
-        default = qsch_board.free_name(os.path.splitext(qsch)[0] + "_on_board.qsch")
+        tag = "_on_board_compact" if self._prep["lib"].endswith("_compact.lib") else "_on_board"
+        default = qsch_board.free_name(os.path.splitext(qsch)[0] + tag + ".qsch")
         out, _ = QFileDialog.getSaveFileName(self, "Write the board-ready schematic", default,
                                              "QSpice schematic (*.qsch)")
         if not out:
