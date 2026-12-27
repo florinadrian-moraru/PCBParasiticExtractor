@@ -95,6 +95,10 @@ class ComponentDialog(QDialog):
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
         lay.addWidget(self.buttons)
+        # Enter = OK: the other buttons (Browse..., Add .csv files..., From a simulation...) must not take it
+        for b in self.findChildren(QPushButton):
+            b.setAutoDefault(False)
+        self.buttons.button(QDialogButtonBox.Ok).setDefault(True)
         self._update()
 
     @staticmethod

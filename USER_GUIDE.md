@@ -1227,12 +1227,19 @@ Each net becomes a star of ports from its reference terminal (the drive terminal
 reference net) to each of its other pins. The parts are left out of the copper: the circuit's own models go
 between the pins. The run folder (in `SPICE\`) holds:
 - `<run>.lib`: the subcircuit `BOARD_<RUN>`, a pin list and the banks in its header;
+- `<run>.qsym`: a QSpice symbol for it: the circuit's terminals on the left, grouped by net, the parts' pins
+  on the right, the two pins of each bank next to each other with the bank's parts noted beside them;
 - `board_pins.txt`: the pins in order, what to connect to each, and the fit report;
 - `Zc.mat`: the impedance matrix it was fitted to.
 
-In QSpice: `.lib <folder>\<run>.lib`, an `X` element with the pins in the listed order, the circuit's drive
-points wired to the drive pins (IC9, IC29, REF ...), and the bank capacitors between their pins. Nets are
-not connected to each other inside the model: the capacitors and the circuit close every path.
+In QSpice: place `<run>.qsym` in a copy of the schematic (it names the `.lib`, so QSpice adds the `.lib` line
+itself), wire the circuit's drive points to the pins on its left and the bank capacitors between the pins on its
+right. Net labels named like the pins keep the drawing readable: break each connection between two parts that
+the board now carries, and give each part's pin the label of its board pin. Without the symbol: `.lib
+<folder>\<run>.lib` and an `X` element with the pins in the listed order. Nets are not connected to each other
+inside the model: the capacitors and the circuit close every path. For a board model made before the symbol
+existed, `python -c "from app.qsym import write_for_lib; write_for_lib(r'<folder>\<run>.lib')"` in the program
+folder writes it from the `.lib`.
 
 Checked on the XR800 board (bank model, coarse 0.66 mm grid): QSpice's AC impedances of the subcircuit
 match the extracted matrix within 0.5 % for the self and the strong mutual terms from 1 kHz to 10 MHz

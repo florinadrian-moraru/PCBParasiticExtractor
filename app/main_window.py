@@ -1360,7 +1360,9 @@ class MainWindow(QMainWindow):
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Information if res.get("board_lib") else QMessageBox.Warning)
         box.setWindowTitle("Board model finished")
-        box.setText(f"Subcircuit: {os.path.join(out_dir, res.get('board_lib', '?'))}\n\n"
+        sym = os.path.splitext(os.path.join(out_dir, res.get("board_lib", "?")))[0] + ".qsym"
+        box.setText(f"Subcircuit: {os.path.join(out_dir, res.get('board_lib', '?'))}\n"
+                    + (f"QSpice symbol: {sym}\n" if os.path.isfile(sym) else "") + "\n"
                     + "\n".join(pins.splitlines()[:24]))
         box.setDetailedText(pins)
         font = box.font()

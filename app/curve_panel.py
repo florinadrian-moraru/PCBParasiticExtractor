@@ -180,6 +180,7 @@ class CurvePanel(QWidget):
     def load_files(self, files: list):
         """Add the curves of CSV files; a curve of the same kind and condition is replaced."""
         self._messages = []
+        part_set = False
         curves, first = list(self._curves), not self._curves
         for p in files:
             try:
@@ -188,7 +189,10 @@ class CurvePanel(QWidget):
                 self._messages.append(f"<b>Not loaded:</b> {exc}")
                 continue
             self._messages += msgs
-            if part and self.part.text().strip() not in ("", part):
+            if part and first and not part_set:
+                self.part.setText(part)                    # a fresh list: the part is the files' part
+                part_set = True
+            elif part and self.part.text().strip() not in ("", part):
                 self._messages.append(f"<b>Check:</b> {os.path.basename(p)} is for {part}, the part here is "
                                       f"{self.part.text().strip()}")
             elif part:
@@ -205,6 +209,8 @@ class CurvePanel(QWidget):
     def _remove(self):
         rows = {i.row() for i in self.list.selectedIndexes()}
         self._curves = [c for i, c in enumerate(self._curves) if i not in rows]
+        if not self._curves:
+            self.part.clear()                              # all curves gone: the next files name the part
         self._messages = []
         self._refresh()
 

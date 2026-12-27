@@ -18,7 +18,8 @@ def subckt_name(run_name: str) -> str:
 
 
 def write(case, freqs, mats, out_dir: str, run_name: str, prune_below: float = None) -> dict:
-    """Writes <out_dir>/<run>.lib and board_pins.txt; returns {"lib", "pins_txt", "report", "warnings"}."""
+    """Writes <out_dir>/<run>.lib, <run>.qsym (the QSpice symbol) and board_pins.txt; returns {"lib", "qsym",
+    "pins_txt", "report", "warnings"}."""
     from .spice_gen import DEFAULT_PRUNE_BELOW, build_spice_subcircuit
     info = case.grid["board"]
     t = case.terminals
@@ -48,10 +49,23 @@ def write(case, freqs, mats, out_dir: str, run_name: str, prune_below: float = N
     lib = os.path.join(out_dir, run_name + ".lib")
     with open(lib, "w") as fh:
         fh.write("\n".join(head) + "\n" + text + "\n")
-    lines = [f"Board model {name}  ({GROUP_TEXT[info['group']]})", "",
-             "Use in QSpice: add  .lib <this folder>\\" + os.path.basename(lib) + "  and an X element",
-             f"  X1 {' '.join(pins)} {name}",
-             "with the pins in this order, then connect:", ""]
+    qsym_path = os.path.join(out_dir, run_name + ".qsym")
+    try:
+        from .qsym import board_symbol
+        sym_pins = [{"name": p, "net": info["pins"].get(p, {}).get("net", "?"),
+                     "parts": list(info["pins"].get(p, {}).get("parts") or [])} for p in pins]
+        with open(qsym_path, "wb") as fh:
+            fh.write(board_symbol(name, sym_pins, os.path.abspath(lib)))
+    except Exception:                                                    # noqa: BLE001 - the .lib is what counts
+        qsym_path = None
+    lines = [f"Board model {name}  ({GROUP_TEXT[info['group']]})", ""]
+    if qsym_path:
+        lines += ["QSpice symbol: " + os.path.basename(qsym_path) + "  (place it in the schematic: it names the .lib, "
+                  "so no .lib line is needed; the circuit's terminals are on its left, grouped by net, the parts' pins "
+                  "on its right). Or by hand:", ""]
+    lines += ["Use in QSpice: add  .lib <this folder>\\" + os.path.basename(lib) + "  and an X element",
+              f"  X1 {' '.join(pins)} {name}",
+              "with the pins in this order, then connect:", ""]
     for p in pins:
         d = info["pins"].get(p, {})
         lines.append(f"  {p:24s} net {d.get('net', '?'):14s} "
@@ -59,8 +73,8 @@ def write(case, freqs, mats, out_dir: str, run_name: str, prune_below: float = N
     if info["group"] == "bank":
         lines += ["", "Banks: put the bank's lumped capacitor (all its parts in parallel) between its two pins:"]
         for b in info["banks"]:
-            lines.append(f"  {b['name']}: {b['name']}_{b['nets'][0]} -- {b['name']}_{b['nets'][1]}   "
-                         f"({len(b['parts'])} parts: {', '.join(b['parts'])})")
+            bp = [p for p in pins if p.startswith(b["name"] + "_")] or [f"{b['name']}_{n}" for n in b["nets"]]
+            lines.append(f"  {b['name']}: {' -- '.join(bp)}   ({len(b['parts'])} parts: {', '.join(b['parts'])})")
     else:
         lines += ["", "Every part: its own capacitor between its two pins <part>_1 and <part>_2. Give the parts in the "
                       "schematic the board's designators so the currents map back without a table."]
@@ -69,5 +83,5 @@ def write(case, freqs, mats, out_dir: str, run_name: str, prune_below: float = N
     txt = os.path.join(out_dir, "board_pins.txt")
     with open(txt, "w") as fh:
         fh.write("\n".join(lines) + "\n")
-    return {"lib": lib, "pins_txt": txt, "report": report, "warnings": [w.message for w in warns], "pins": pins,
+    return {"lib": lib, "qsym": qsym_path, "pins_txt": txt, "report": report, "warnings": [w.message for w in warns], "pins": pins,
             "subckt": name}
