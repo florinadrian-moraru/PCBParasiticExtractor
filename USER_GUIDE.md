@@ -239,7 +239,7 @@ highlighted on the board.*
 
 ![Edit menu](docs/images/menu_edit.png)
 
-**Edit**: the board stackup ([§6.3](#63-board-stackup)). *Name Components by Their Board Designators* renames placed parts to the designators in the IPC-356 netlist (C1 → the board's C1133), so the schematic can use the same names ([§6.5d](#65d-operating-point-losses-current-density-and-voltage-drop-from-current-waveforms)).
+**Edit**: the board stackup ([§6.3](#63-board-stackup)). *Name Components by Their Board Designators* renames placed parts to the designators in the IPC-356 netlist (C1 → the board's C1133), so the schematic can use the same names. *Place Parts and Terminals from the Layout* places the power path's capacitors and resistors and the terminals of its inductors, transistors and connectors in one go, with the values from the KiCad board ([§6.5d](#65d-operating-point-losses-current-density-and-voltage-drop-from-current-waveforms)).
 
 ![Extract menu with the FastHenry submenu](docs/images/menu_extract_fasthenry.png)
 
@@ -558,6 +558,29 @@ these currents flowing, how much does the copper heat, where is the current dens
 voltage is lost in the copper, and how do parallel capacitors share the current". Its inputs are the
 real parts (capacitors, resistors) placed on their pads and the current waveforms at the board's
 terminals (a CSV from QSpice, from a scope, or from anything else).
+
+**All at once from the layout.** *Edit > Place Parts and Terminals from the Layout* places the components
+and the current terminals of steps 1 and 2 in one go, from the board's IPC-356 netlist (load it first, File
+menu: where every pad is and whose it is) and, when the import folder or the netlist's folder holds one, the
+KiCad board (`.kicad_pcb`: the values, footprints and pin names; any other folder with *Browse*). The
+dialog proposes:
+- **components**: the capacitors and resistors (designators C..., R...) on the power path, i.e. on the nets
+  of the inductors' and transistors' pins, plus a series R-C branch between two of them (a snubber or a
+  damping branch). Gate resistors and the like stay off. One model per value and footprint: from the value
+  (22u: C = 22 µF with ESR 5 mΩ and ESL 0.5 nH; 1.1: R = 1.1 Ω); *Set...* gives the group measured curves or
+  a SPICE model with the usual dialog (below), once for all its parts;
+- **current terminals**: one per net of each inductor, transistor and power connector (L, Q, M, T, J, P, X,
+  CN), the part's pins on one net together (the four drain pins of a TSOP-6 MOSFET are one terminal), named
+  `<part>_<pin name>` (`Q1_D`, `Q1_S`, `L1_1`, a connector pin on a named net `J1_GND`). Gate pins are
+  unticked; a connector with a pin off the power path (a gate-drive header) stays off. Through-hole pins
+  become *pin through the hole* terminals.
+
+Change any row (*Place as*: component, current terminals or off), rename the terminals, tick the **0 V
+reference** of each network, then *Place*. Parts already placed keep their place (by name) unless *Replace the
+components and terminals placed before* is ticked. Without a KiCad board the parts have no values (set every
+group's model) and the pins keep their numbers. On the buck converter of the demonstration the proposal is the
+hand placement of the video: the same 16 components (C1-C15, R1) and 12 terminals on the same pads; only the
+terminal names differ (`L1_1` for `L1_IN`, `J1_2` for `J1_VIN`).
 
 **1. Place the components.** Mode *Place component*: click the two pads of a part. The dialog asks
 for the name, the side (top / bottom) and the impedance. With the board's IPC-356 netlist loaded, the

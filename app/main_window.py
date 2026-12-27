@@ -207,6 +207,8 @@ class MainWindow(QMainWindow):
         act_stackup.triggered.connect(self._edit_stackup)
         act_refdes = edit_menu.addAction("Name Components by Their Board Designators (IPC-356)...")
         act_refdes.triggered.connect(self._name_by_designators)
+        act_autoplace = edit_menu.addAction("Place Parts and Terminals from the Layout (IPC-356 + KiCad board)...")
+        act_autoplace.triggered.connect(self._place_from_layout)
 
         extract_menu = m.addMenu("&Extract")
         # R/L: PyPEEC runs by itself (default). FastHenry needs its own window clicked through, so it
@@ -1385,6 +1387,27 @@ class MainWindow(QMainWindow):
         from .ipc_parts import designator
         n_cu = sum(1 for L in self.model.stackup if L.kind == "copper")
         return designator(self.model.netlist_path or "", p0, p1, side, n_cu)
+
+    def _place_from_layout(self):
+        """Components and current terminals from the IPC-356 netlist and the KiCad board (app.layout_parts)."""
+        if not self.model.features:
+            QMessageBox.information(self, "Import first", "Import the board (File > Import Fab Outputs Folder) and "
+                                                          "its IPC-356 netlist first.")
+            return
+        if not self.model.stackup:
+            QMessageBox.information(self, "Stackup first", "Set the board stackup (Edit > Board Stackup) first.")
+            return
+        from .layout_parts_dialog import PlacePartsDialog
+        dlg = PlacePartsDialog(self.model, self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        self._refresh_op_tables()
+        n_c, n_t = dlg.placed
+        self.statusBar().showMessage(f"Placed {n_c} component(s) and {n_t} current terminal(s) from the layout "
+                                     f"(Operating point tab)")
+        if not any(d.reference for d in self.model.drive_terminals) and self.model.drive_terminals:
+            QMessageBox.information(self, "0 V reference", "No current terminal is a 0 V reference yet: mark one per "
+                                    "network (Operating point tab, Toggle 0 V reference) before the loss run.")
 
     def _name_by_designators(self):
         if not self.model.netlist_path or not os.path.exists(self.model.netlist_path):
