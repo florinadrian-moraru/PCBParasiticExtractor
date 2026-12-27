@@ -264,6 +264,8 @@ class MainWindow(QMainWindow):
         act_spice.triggered.connect(self._generate_spice_subcircuit)
         act_board = spice_menu.addAction("Board Model for QSpice (pins at the parts and terminals)...")
         act_board.triggered.connect(self._board_model)
+        act_bsch = spice_menu.addAction("Board-Ready QSpice Schematic (the circuit on the board model)...")
+        act_bsch.triggered.connect(self._board_schematic)
 
         help_menu = m.addMenu("&Help")
         act_guide = help_menu.addAction("User Guide")
@@ -1370,6 +1372,11 @@ class MainWindow(QMainWindow):
         box.setFont(font)
         box.exec()
 
+    def _board_schematic(self):
+        """A copy of the circuit's QSpice schematic with the board model in it (app.qsch_board)."""
+        from .qsch_board_dialog import BoardSchematicDialog
+        BoardSchematicDialog(self.project_root or "", getattr(self, "_last_op_csv", "") or "", self).exec()
+
     def _designator(self, p0, p1, side) -> str:
         """The IPC-356 designator both pads belong to ("" without a netlist or a unique match)."""
         from .ipc_parts import designator
@@ -1533,7 +1540,11 @@ class MainWindow(QMainWindow):
                                    "Operating point (losses)")
         if not out_dir:
             return
-        meta = {"op_frames": dlg.frames_value(), "op_waveform": dlg.input_waveform()}
+        meta = {"op_frames": dlg.frames_value(), "op_waveform": dlg.input_waveform(),
+                # which simulated current each terminal got: the board-ready schematic ties the terminals
+                # to the circuit's pins from it
+                "op_mapping": {t: [c, s] for t, (c, s) in dlg._mapping().items()},
+                "op_source": dlg.csv.text().strip()}
         if self._last_op_gen["active"]:              # keep the generated waveform with the results
             from .waveforms import write_csv
             meta["op_generator"] = dict(self._last_op_gen)

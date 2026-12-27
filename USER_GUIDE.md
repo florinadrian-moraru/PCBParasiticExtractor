@@ -34,6 +34,7 @@ This guide assumes you have never used a field solver. Read section 1–3 once, 
    - 6.8 Generate the SPICE subcircuit: every setting
    - 6.9 Use the subcircuit in QSpice
    - 6.10 Board model for QSpice: the operating point's copper as a subcircuit
+   - 6.11 Board-ready QSpice schematic: the circuit on the board model, written for you
 7. [Recipes](#7-recipes)
 8. [Checking that the numbers make sense](#8-checking-that-the-numbers-make-sense)
 9. [Troubleshooting](#9-troubleshooting)
@@ -252,7 +253,7 @@ highlighted on the board.*
 
 ![SPICE menu](docs/images/menu_spice.png)
 
-**SPICE**: the R+L+C subcircuit between your ports ([§6.8](#68-generate-the-spice-subcircuit-every-setting), [§6.9](#69-use-the-subcircuit-in-qspice)), and the board model with pins at the parts and terminals of the operating point ([§6.10](#610-board-model-for-qspice-the-operating-points-copper-as-a-subcircuit)).
+**SPICE**: the R+L+C subcircuit between your ports ([§6.8](#68-generate-the-spice-subcircuit-every-setting), [§6.9](#69-use-the-subcircuit-in-qspice)), and the board model with pins at the parts and terminals of the operating point ([§6.10](#610-board-model-for-qspice-the-operating-points-copper-as-a-subcircuit)), and the board-ready copy of the circuit's QSpice schematic with that model in it ([§6.11](#611-board-ready-qspice-schematic-the-circuit-on-the-board-model-written-for-you)).
 
 ![Help menu](docs/images/menu_help.png)
 
@@ -1239,12 +1240,49 @@ the board now carries, and give each part's pin the label of its board pin. With
 <folder>\<run>.lib` and an `X` element with the pins in the listed order. Nets are not connected to each other
 inside the model: the capacitors and the circuit close every path. For a board model made before the symbol
 existed, `python -c "from app.qsym import write_for_lib; write_for_lib(r'<folder>\<run>.lib')"` in the program
-folder writes it from the `.lib`.
+folder writes it from the `.lib`. *SPICE > Board-Ready QSpice Schematic* (6.11) does the schematic edit for you.
 
 Checked on the XR800 board (bank model, coarse 0.66 mm grid): QSpice's AC impedances of the subcircuit
 match the extracted matrix within 0.5 % for the self and the strong mutual terms from 1 kHz to 10 MHz
 (worst 4.7 % of the self-impedance on a weak cross-net coupling), and a 200 µs transient with 10 A at 125 kHz
 stays stable although a few mutual helper ladders need negative values.
+
+### 6.11 Board-ready QSpice schematic: the circuit on the board model, written for you
+
+*SPICE > Board-Ready QSpice Schematic* writes a **copy** of the circuit's schematic with the board model in it:
+the board symbol above the drawing, and every connection the board's copper now carries going through the
+board's pins. Your schematic is not changed; the copy goes next to it (`<name>_on_board.qsch`, never over an
+existing file), so its `.lib` and DLL paths still work.
+
+1. Choose the board model (the newest one of the project is proposed) and the circuit's `.qsch` (the schematic
+   the loss run's waveforms came from is proposed: the same name as the `.qraw`). *Read* checks that the
+   drawing reads the way QSpice reads it (its own netlist, QUX).
+2. The table lists the board's terminals and, for each, the schematic pin it stands for (`Part.pin`):
+   - from the loss run: a terminal given the current `I(X)` with the factor -1 (current into the board =
+     -I(X)) is pin 1 of X, with +1 pin 2. A node that joins only two pins is followed outward: a 0 V
+     current-sense source in series with a MOSFET drain ends at the source's outer pin, which is where the
+     board is (the loss run keeps this mapping from this version on; older runs fall back to names);
+   - by name: `Q2_D` is pin D of Q2, `L1_IN` / `L1_OUT` pins 1 / 2 of L1. A connector (J1, J2) is usually
+     not a part of the schematic: choose its source or load pins yourself (`V1.+`, `Rload.2` ...).
+
+   The board's part pins need no choice: `C4.2` is pin 2 of the schematic part C4 (pad 1 = pin 1).
+3. *Write the schematic*. On every net the board carries, the wiring is kept where it joins pins of the same
+   board pin and cut half way between pins of different board pins; each piece gets a net label named like its
+   board pin (a bank's capacitors keep one bus and one label). The other parts on such a net follow the part
+   they belong with: a gate driver's reference goes to its MOSFET's source pin, found through the nets the board
+   does not carry; anything else (a voltage-sense source, the control circuit's ground) goes to the net's home
+   pin: the pin at an independent source, else a connector's. The circuit's ground stays the ground: the ground
+   net's home pin is labelled `GND`. The control circuit is not redrawn.
+4. Before the file is written, QSpice netlists the result and the app checks it: with the board's pins of each
+   net shorted together it must be the original circuit element by element, every pin must sit on its board
+   pin, and no two board pins may share a node. When a choice is wrong (two terminals of one board net on two
+   different nets of the schematic, for example a drain terminal on the MOSFET's drain instead of the sense
+   source before it) nothing is written and the message names the pins.
+
+The result lists every choice it made, so a different one (a driver referenced to the ground plane instead of
+the source pin) is a label to change in QSpice. Add your `.save` / `.tran` changes there too: the directives are
+copied as they are. Checked on the buck converter of the demonstration: the netlist is the same, element by
+element, as the hand-edited board schematic of the video.
 
 ## 7. Recipes
 
