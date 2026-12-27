@@ -575,6 +575,17 @@ dialog proposes:
   unticked; a connector with a pin off the power path (a gate-drive header) stays off. Through-hole pins
   become *pin through the hole* terminals.
 
+**One stage of a large board.** A loss run takes every placed component and terminal, and meshes all the
+copper of their nets (every other net is left out, and the grid is cropped to what is kept). A terminal left at
+0 A still brings its net in. So on a board with several converters, place only the stage you study: name its
+parts in **Focus on the parts** (its switches and inductor, e.g. `Q1, Q2, L1`; add the input connector or an
+output part to take their nets in) and *Propose*. Those parts get their terminals, the capacitors and
+resistors between their nets become components, other connectors and inductors only when all their pins are
+on those nets; everything else is proposed off. On the demonstration board `Q1, Q2` gives the hot loop: C4-C6,
+C7 with R1, and the terminals Q1_D, Q1_S, Q2_D, Q2_S; `Q1, Q2, L1, L2` the whole converter. A net shared with
+the rest of the board (a ground plane) is still meshed whole: the return current spreads in it as it really
+does.
+
 Change any row (*Place as*: component, current terminals or off), rename the terminals, tick the **0 V
 reference** of each network, then *Place*. Parts already placed keep their place (by name) unless *Replace the
 components and terminals placed before* is ticked. Without a KiCad board the parts have no values (set every

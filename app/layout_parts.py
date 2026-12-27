@@ -171,12 +171,16 @@ def _control(q: Pin) -> bool:
     return n in CONTROL_PINS or re.sub(r"\d+$", "", n) in CONTROL_PINS
 
 
-def power_nets(parts: list) -> set:
+def power_nets(parts: list, focus=None) -> set:
     """The nets of the power path: those of the inductors' and transistors' pins (not their gates), widened
     over chains of two-pad passives whose middle net touches nothing else (an R-C snubber or damping branch
-    across two power nets). Empty when the board has no inductor or transistor."""
-    nets = {q.net for p in parts if p.prefix[:1] in ("L", "Q", "M") or p.prefix == "T"
-            for q in p.pins if q.net and not _control(q)}
+    across two power nets). Empty when the board has no inductor or transistor. With `focus` (designators),
+    the nets of those parts' pins instead: one stage of a large board."""
+    if focus:
+        nets = {q.net for p in parts if p.ref in focus for q in p.pins if q.net and not _control(q)}
+    else:
+        nets = {q.net for p in parts if p.prefix[:1] in ("L", "Q", "M") or p.prefix == "T"
+                for q in p.pins if q.net and not _control(q)}
     if not nets:
         return set()
     passive = [p for p in parts if p.prefix[:1] in COMPONENT_PREFIXES and len(p.pins) == 2]
@@ -199,15 +203,37 @@ def power_nets(parts: list) -> set:
     return nets
 
 
-def propose(parts: list) -> dict:
+def unknown_refs(parts: list, focus) -> list:
+    have = {p.ref.upper() for p in parts}
+    return [r for r in focus if r.upper() not in have]
+
+
+def parse_focus(text: str, parts: list) -> set:
+    """'Q1, Q2 L1' -> {'Q1', 'Q2', 'L1'} (the parts' own spelling; unknown names are dropped)."""
+    by = {p.ref.upper(): p.ref for p in parts}
+    return {by[t.upper()] for t in re.split(r"[\s,;]+", text or "") if t and t.upper() in by}
+
+
+def propose(parts: list, focus=None) -> dict:
     """{ref: 'component' | 'terminals' | 'skip'}: default_action, limited to the power path when the board has
-    one: a passive needs both nets on it, a connector all its pins (a gate-drive header stays off)."""
-    pw = power_nets(parts)
+    one: a passive needs both nets on it, a connector all its pins (a gate-drive header stays off).
+    With `focus` (designators of one stage's parts, e.g. its switches and inductor) the power path is that of
+    those parts only: they get their terminals, the passives between their nets become components, and other
+    terminal parts (an input connector) only when all their pins are on those nets."""
+    pw = power_nets(parts, focus)
     out = {}
     for p in parts:
         act = default_action(p)
         nets = {q.net for q in p.pins if q.net}
-        if pw and act == "component" and not nets <= pw:
+        if focus and p.ref in focus:
+            if act == "skip" and nets:
+                act = "terminals"
+        elif focus:
+            if act == "component" and not (pw and nets <= pw):
+                act = "skip"
+            elif act == "terminals" and not (pw and nets <= pw):
+                act = "skip"
+        elif pw and act == "component" and not nets <= pw:
             act = "skip"
         elif pw and act == "terminals" and p.prefix[:1] not in ("L", "Q", "M") and p.prefix != "T" \
                 and not nets <= pw:

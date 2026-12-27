@@ -3,6 +3,7 @@ and the KiCad board (app.layout_parts), in place of clicking every pad."""
 from __future__ import annotations
 
 import os
+import re
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout,
@@ -50,6 +51,24 @@ class PlacePartsDialog(QDialog):
         rd.clicked.connect(self._read)
         row.addWidget(rd)
         lay.addLayout(row)
+        frow = QHBoxLayout()
+        frow.addWidget(QLabel("Focus on the parts:"))
+        self.focus = QLineEdit()
+        self.focus.setPlaceholderText("e.g. Q1, Q2, L1 (one stage of a large board); empty: the whole board's power path")
+        self.focus.setToolTip(
+            "Only the copper of the nets with a placed part or terminal is meshed, so on a large board place one "
+            "stage only. Name that stage's parts here (its switches and inductor; add the input connector or "
+            "an output part to take their nets in): they get their terminals, the capacitors and resistors between "
+            "their nets become components, other connectors and inductors only when all their pins are on those "
+            "nets. Everything else is proposed Off.")
+        self.focus.returnPressed.connect(self._propose)
+        frow.addWidget(self.focus, 1)
+        pb = QPushButton("Propose")
+        pb.setToolTip("Propose the placement again (for the parts named, or the whole board); your changes to the "
+                      "Place as column are replaced.")
+        pb.clicked.connect(self._propose)
+        frow.addWidget(pb)
+        lay.addLayout(frow)
 
         split = QSplitter(Qt.Vertical)
         self.parts = QTableWidget(0, 6)
@@ -128,7 +147,8 @@ class PlacePartsDialog(QDialog):
         except Exception as exc:                                      # noqa: BLE001 - shown, nothing placed
             QMessageBox.critical(self, "Cannot read the parts", f"{type(exc).__name__}: {exc}")
             return
-        prop = lp.propose(self._parts)
+        focus = lp.parse_focus(self.focus.text(), self._parts)
+        prop = lp.propose(self._parts, focus or None)
         self.parts.setRowCount(len(self._parts))
         for r, p in enumerate(self._parts):
             cb = QComboBox()
@@ -151,6 +171,27 @@ class PlacePartsDialog(QDialog):
                                                          if n_val else ", no values (no KiCad board): set the "
                                                                        "component models below") + ".")
         self.place_btn.setEnabled(True)
+
+    def _propose(self):
+        if not self._parts:
+            return
+        names = [t for t in re.split(r"[\s,;]+", self.focus.text()) if t]
+        bad = lp.unknown_refs(self._parts, names)
+        if bad:
+            QMessageBox.warning(self, "Not on the board", "No part named " + ", ".join(bad) + " in the netlist.")
+            return
+        prop = lp.propose(self._parts, set(lp.parse_focus(self.focus.text(), self._parts)) or None)
+        for r, p in enumerate(self._parts):
+            cb = self.parts.cellWidget(r, 0)
+            cb.blockSignals(True)
+            cb.setCurrentIndex([k for k, _t in ACTIONS].index(prop[p.ref]))
+            cb.blockSignals(False)
+        self._refill()
+        n_c = sum(1 for a in prop.values() if a == "component")
+        n_t = sum(1 for a in prop.values() if a == "terminals")
+        self.info.setText((f"Focus on {', '.join(sorted(lp.parse_focus(self.focus.text(), self._parts)))}: "
+                           if names else "Whole board: ") + f"{n_c} components and {n_t} parts with terminals "
+                          f"proposed, {len(self._parts) - n_c - n_t} off.")
 
     def _action(self, r) -> str:
         return self.parts.cellWidget(r, 0).currentData()
