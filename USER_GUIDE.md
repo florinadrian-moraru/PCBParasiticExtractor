@@ -38,6 +38,7 @@ This guide assumes you have never used a field solver. Read section 1–3 once, 
    - 6.10b Copper capacitance: the board model up to about 200 MHz
    - 6.11 Board-ready QSpice schematic: the circuit on the board model, written for you
    - 6.12 Conducted emissions (CISPR 25): LISN, EMI receiver and limits
+   - 6.13 Compare two runs
 7. [Recipes](#7-recipes)
 8. [Checking that the numbers make sense](#8-checking-that-the-numbers-make-sense)
 9. [Troubleshooting](#9-troubleshooting)
@@ -162,6 +163,7 @@ when a project is needed), open it later with *File > Open Project…*, save wit
   SPICE\               subcircuits (.sub)
   EMI\<run>\           conducted emissions: testbench.cir (the circuit with the LISNs), testbench.qraw,
                       emi.txt, emi_spectrum.png / .csv, emi_limits.json, config.json, run.log
+  Compare\<A>_vs_<B>\  comparison of two runs: compare.txt, compare.csv, compare.png, compare.json
   Reports\             PDF reports: <run>.pdf and the files they are made of (<run>_files\)
 ```
 
@@ -253,6 +255,7 @@ highlighted on the board.*
 - the operating point from current waveforms: losses, current density and voltage drop ([§6.5d](#65d-operating-point-losses-current-density-and-voltage-drop-from-current-waveforms)), with *Resume an Interrupted Extraction*, the animation and the PDF report;
 - the board temperature from the losses (Elmer) and the electro-thermal loop ([§6.5e](#65e-board-temperature-from-the-losses-elmer));
 - the run queue ([§6.5f](#65f-run-queue-several-runs-one-after-the-other));
+- *Compare Two Runs*: two runs of the same kind side by side ([§6.13](#613-compare-two-runs));
 - FastHenry, the manual cross-check ([§6.5c](#65c-extract-r-and-l-with-fasthenry-manual-cross-check-every-setting), [§6.6](#66-run-fasthenry));
 - capacitance with Elmer ([§6.7](#67-extract-c-elmer)).
 
@@ -1617,6 +1620,49 @@ How the app was checked:
 model is lumped, for up to about 200 MHz (6.10b). The LISN is the standard's ideal circuit (a real one departs
 from it above 108 MHz). The supply wires are two lumped sections. The quasi-peak reads 1 to 2 dB low for
 repetition rates of 20 Hz and less (above). The limits must be checked against the standard you test to.
+
+### 6.13 Compare two runs
+
+*Extract > Compare Two Runs* puts two runs of the same kind side by side: two layouts of a board, the board
+before and after a change, two operating points, two cooling cases, the circuit with and without a filter. It
+reads only the results the two runs saved: nothing is computed again (a comparison takes a second or two) and
+nothing in the runs is changed.
+
+Choose run A and run B from the list of the project's runs (newest first, with their kind), or *Browse...*
+for a run elsewhere (the run folder or its `Results` folder). The window says whether the two can be compared;
+*Compare* is enabled only for two runs of the same kind.
+
+| Kind | What is compared |
+|---|---|
+| Operating point (Losses) | total losses, copper and the parts' ESR; highest J (rms, peak, in a via barrel); highest voltage drop; copper loss per net and per layer; ESR loss and rms current per part; rms current per terminal |
+| Board temperature (Thermal) | highest temperature, copper highest and mean, board mean; highest and mean per layer; heat generated and where it leaves (top, bottom, edges, heat sink, part bodies); body temperature per part and its margin to the part's limit |
+| R, L extraction and board model | R and L of every port at every frequency the two have in common; the named loops (L, R) and the common-source mutual inductance, when both have them (SPICE > Loop Inductances, [§6.10a](#610a-loop-inductances-hot-loop-gate-loops-common-source-inductance)) |
+| Conducted emissions (EMI) | per line, band and detector (peak, quasi-peak, average): the highest level and the margin to the limit |
+
+**The result.** A window with a chart and a table, and a new folder `Compare\<A>_vs_<B>\` in the project (beside
+run A's folder outside a project) with `compare.txt` (the table), `compare.csv` (the same, for a spreadsheet),
+`compare.png` (the chart) and `compare.json`.
+- *What differs in the settings*: the saved settings that are not the same in the two runs (grid, frequencies,
+  copper temperature, the current waveforms, cooling, the EMI options and limits). Read it first: it says what
+  the comparison is a comparison of.
+- The table: A, B, B - A and the change in %. Losses, currents, R and L get a change in %; temperatures and
+  dB levels only the difference (a change in % of a temperature in °C means nothing).
+- Rows are matched by name: nets, parts, terminals, ports, loops, bands. Something that exists only in one run
+  (a part added, a terminal renamed) is shown with `-` on the other side.
+- The chart: losses per net and per part (operating point); B - A of the temperatures and of the parts with the
+  largest change (board temperature: a 2 K change is invisible on bars from 0 to 130 °C); loop inductances and
+  common-source inductance, or the ports with the largest change (R, L); the two spectra (emissions: the
+  highest level within each 1/60 decade, peak and average, with the limits of A).
+
+A check of a comparison: the demonstration buck's operating point with the copper at 25 °C against another with
+the copper at 20 °C gives a copper loss 1.9 % lower, which is copper's resistance coefficient (0.39 %/K) times
+5 K. The settings list shows the other differences between those two runs (the grid, the terminal names).
+
+From the command line (in the application's folder): `python -m app.compare <run A> <run B> [output folder]`.
+
+Loops are matched by their names, which name the capacitor bank they close through: when a layout change moves
+the loop to another bank (`via BANK2` becomes `via BANK3`) the two appear as two different loops; compare them
+in `compare.csv`.
 
 ## 7. Recipes
 

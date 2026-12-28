@@ -11,6 +11,7 @@ A project is one folder per board (File > New Project):
       Losses\\<run>\\         operating point: case.json, solution.pkl.gz, waveform, Results\\ (losses, maps)
       Thermal\\<loss run>__<case>\\   board temperature: config.json, run.log, Elmer\\, Results\\
       SPICE\\                subcircuits (.sub)
+      Compare\\<A>_vs_<B>\\   comparison of two runs: compare.txt, .csv, .png
       Reports\\              PDF reports (<run>.pdf) and their figures (<run>_files\\)
 
 Results written before projects existed (an operating-point folder with op\\ and thermal_<case>\\ inside)
@@ -34,6 +35,7 @@ FOLDERS = {                       # kind -> folder name in the project
     "thermal": "Thermal",
     "spice": "SPICE",
     "emi": "EMI",
+    "compare": "Compare",
     "reports": "Reports",
 }
 RESULTS = "Results"               # inside a Losses run and a Thermal case
@@ -59,6 +61,8 @@ Thermal\\          board temperature from the losses of a Losses run, one folder
 SPICE\\            subcircuits for QSpice/LTspice (.sub)
 EMI\\              conducted emissions (CISPR 25), one folder per run: testbench.cir (the circuit with the
                   LISNs), testbench.qraw, emi.txt, emi_spectrum.png / .csv, emi_limits.json
+Compare\\          comparisons of two runs of the same kind, one folder per comparison (<A>_vs_<B>):
+                  compare.txt, compare.csv, compare.png, compare.json
 Reports\\          PDF reports of Losses runs (<run>.pdf) and the files they are made of (<run>_files\\)
 
 Runs are never overwritten: every run gets its own folder.

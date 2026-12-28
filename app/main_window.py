@@ -237,6 +237,9 @@ class MainWindow(QMainWindow):
         act_thermal_open.triggered.connect(self._open_thermal_result)
         act_et = extract_menu.addAction("Electro-thermal: Losses Again at the Board Temperature...")
         act_et.triggered.connect(self._run_electrothermal)
+        act_cmp = extract_menu.addAction("Compare Two Runs (losses, temperatures, R/L, loops, emissions)...")
+        act_cmp.setToolTip("Two runs of the same kind side by side: A, B, B - A and the change in %, with a chart")
+        act_cmp.triggered.connect(self._compare_runs)
         act_queue = extract_menu.addAction("Run Queue (runs one after the other, e.g. overnight)...")
         act_queue.triggered.connect(self._show_queue)
         fh_menu = extract_menu.addMenu("FastHenry (manual cross-check)")
@@ -1536,6 +1539,26 @@ class MainWindow(QMainWindow):
         font.setFamily("Consolas")
         box.setFont(font)
         box.exec()
+
+    def _compare_runs(self):
+        """Two runs of the same kind side by side (app.compare), written to Compare\\<A>_vs_<B>."""
+        from PySide6.QtWidgets import QApplication
+        from . import compare
+        from .compare_dialog import CompareDialog, CompareResultDialog
+        dlg = CompareDialog(self.project_root or "", self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        a, b, name = dlg.runs()
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            res = compare.compare(a, b, name=name)
+        except Exception as e:                     # noqa: BLE001 - shown to the user
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "Compare two runs", f"The comparison failed:\n\n{e}")
+            return
+        QApplication.restoreOverrideCursor()
+        self.statusBar().showMessage(f"Comparison written to {res['out_dir']}")
+        CompareResultDialog(res, self).exec()
 
     def _conducted_emissions(self):
         """CISPR 25 conducted emissions of a QSpice circuit (app.emi): the LISN test bench, QSpice and the EMI
