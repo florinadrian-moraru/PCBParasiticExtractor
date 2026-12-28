@@ -325,10 +325,29 @@ class BoardModelDialog(PeecSettingsDialog):
         self.tmap.setChecked(bool(tm))
         self.tmap.toggled.connect(self._changed)
         lay.insertWidget(2, self.tmap)
+        self.compact = QCheckBox("Compact model only (two frequencies: the lowest and the highest; no full model)")
+        self.compact.setToolTip(
+            "The compact model, the one for converter simulation, takes the DC resistance from the lowest frequency "
+            "and the inductance from the highest: this solves those two frequencies instead of the whole sweep "
+            "(several times faster) and writes <run>_compact.lib and its symbol only. Without the full model there "
+            "is no skin and proximity effect between the two ends: for impedance or loss studies over frequency, "
+            "leave this off.")
+        self.compact.toggled.connect(self._compact_toggled)
+        lay.insertWidget(3, self.compact)
         self._changed()
 
+    def _compact_toggled(self, on: bool):
+        self.ndec.setEnabled(not on)
+        self._changed()
+
+    def settings(self) -> PeecSettings:
+        s = super().settings()
+        s.compact_only = bool(getattr(self, "compact", None) is not None and self.compact.isChecked())
+        return s
+
     def _build(self, s: PeecSettings):
-        case = build_case(self._model, s, board={"group": getattr(self, "_group", "bank")})
+        case = build_case(self._model, s, board={"group": getattr(self, "_group", "bank"),
+                                                 "compact_only": getattr(s, "compact_only", False)})
         tm = (getattr(self, "_op", None) or {}).get("temp_map")
         if tm and getattr(self, "tmap", None) is not None and self.tmap.isChecked():
             case.temp_map = dict(tm)

@@ -24,10 +24,12 @@ def newest_board_lib(project_root: str) -> str:
         return ""
     base = os.path.join(project_root, layout.FOLDERS["spice"])
     for r in layout.list_runs(project_root, "spice"):
-        libs = [p for p in glob.glob(os.path.join(base, r, "*.lib"))
-                if os.path.isfile(os.path.join(base, r, "board_pins.txt")) and not p.endswith("_compact.lib")]
-        if libs:
-            return libs[0]
+        if not os.path.isfile(os.path.join(base, r, "board_pins.txt")):
+            continue
+        libs = glob.glob(os.path.join(base, r, "*.lib"))
+        full = [p for p in libs if not p.endswith("_compact.lib")]
+        if full or libs:                                   # a compact-only run has its _compact.lib alone
+            return (full or libs)[0]
     return ""
 
 
@@ -126,12 +128,19 @@ class BoardSchematicDialog(QDialog):
             p = os.path.normpath(p)
             if w is self.lib and p.endswith("_compact.lib"):
                 self.kind.setCurrentIndex(0)
-                p = board_compact.full_path(p)
+                if os.path.isfile(board_compact.full_path(p)):      # else a compact-only run: keep it
+                    p = board_compact.full_path(p)
             w.setText(p)
             self._invalidate()
 
     def _lib_to_use(self, lib: str) -> str:
         """The chosen version's .lib; the compact one is made from the run's Zc.mat when it is missing."""
+        if lib.endswith("_compact.lib") and not os.path.isfile(board_compact.full_path(lib)):
+            if self.kind.currentIndex() == 1:
+                raise board_compact.CompactError(
+                    "This board model run made the compact version only (two frequencies): there is no full "
+                    "model. Choose Compact, or run the board model again without 'Compact model only'.")
+            return lib
         if self.kind.currentIndex() == 1:
             return lib
         c = board_compact.compact_path(lib)

@@ -101,11 +101,16 @@ class PeecSettings:
     n_jobs: int = 0                 # parallel sweeps (0 = one after another; each one is multi-threaded)
     subtract_block_inductance: bool = True   # components: remove the voxel block's own partial inductance
     copper_temp_c: float = 20.0     # copper temperature: sets the resistivity of copper, vias and terminal leads
+    # board model, compact version only: the compact model (app.board_compact) takes the DC resistance from the
+    # lowest frequency and the inductance from the highest, so the sweep is those two (no full model)
+    compact_only: bool = False
     note: str = ""                  # set by suggest_settings when the suggestion had to trade accuracy for size
 
     def frequencies(self) -> list[float]:
         if self.fmax <= self.fmin:
             return [self.fmin]
+        if self.compact_only:
+            return [self.fmin, self.fmax]
         n = int(round(math.log10(self.fmax / self.fmin) * self.ndec)) + 1
         return [self.fmin * 10 ** (k / self.ndec) for k in range(n)]
 
@@ -650,6 +655,11 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
     if board:
         board_info = _board_terminals(board["group"], comps_in, comp_pads, terminals, geometry_shape, net_domains)
         comps_in, comp_pads = [], []
+        if board.get("compact_only"):
+            board_info["compact_only"] = True
+            notes.append("Compact board model only: two frequencies, the lowest (DC resistance) and the highest "
+                         "(inductance a switching edge sees). No full model is written: for impedance or loss "
+                         "studies over frequency, run the board model again without this option.")
 
     # ---- components: solder over both pads (copper of the pad's net) + the block between them
     components = []

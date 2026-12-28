@@ -1366,7 +1366,9 @@ class MainWindow(QMainWindow):
         box.setWindowTitle("Board model finished")
         sym = os.path.splitext(os.path.join(out_dir, res.get("board_lib", "?")))[0] + ".qsym"
         csym = os.path.splitext(sym)[0] + "_compact.qsym"
-        box.setText(f"Subcircuit: {os.path.join(out_dir, res.get('board_lib', '?'))}\n"
+        only = str(res.get("board_lib", "")).endswith("_compact.lib")
+        box.setText(f"Subcircuit{' (compact version only)' if only else ''}: "
+                    f"{os.path.join(out_dir, res.get('board_lib', '?'))}\n"
                     + (f"QSpice symbol: {sym}\n" if os.path.isfile(sym) else "")
                     + (f"Compact version (fast, for converter simulation): {csym}\n" if os.path.isfile(csym) else "")
                     + "\n"

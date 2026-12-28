@@ -126,13 +126,22 @@ def write_from_lib(lib_path: str, freqs=None, mats=None, out_path: str = None) -
     if np.asarray(mats).shape[1] != len(ports):
         raise CompactError(f"Zc.mat has {np.asarray(mats).shape[1]} ports, the .lib {len(ports)}")
     name, pin_list = qsym.pins_from_lib(lib_path)
+    banks = [ln for ln in text.splitlines() if re.match(r"^\*\s+(Banks|BANK\d+:)", ln)]
+    return write_compact(out_path, name, pin_list, ports, freqs, mats, banks,
+                         f"* The full model {os.path.basename(lib_path)} follows the extracted impedance over the sweep; "
+                         "this one is many times faster in a transient run.")
+
+
+def write_compact(out_path: str, name: str, pin_list: list, ports: list, freqs, mats, bank_lines=(),
+                  about: str = "") -> dict:
+    """Writes the compact model (and its .qsym) to out_path. pin_list: [{"name", "net", "parts"}] in the
+    subcircuit's pin order; ports: [(name, net, pin A, pin B)]; bank_lines: header lines naming the banks."""
+    from . import qsym
     notes = []
     R, L, f_r, f_l = matrices(freqs, mats, notes)
     rep = fit_report(freqs, mats, R, L)
     head = [f"* Compact board model {name} (for converter simulation): per port the DC resistance matrix "
-            f"({f_r:.4g} Hz) and the inductance matrix at {f_l:.4g} Hz.",
-            f"* The full model {os.path.basename(lib_path)} follows the extracted impedance over the sweep; "
-            "this one is many times faster in a transient run.",
+            f"({f_r:.4g} Hz) and the inductance matrix at {f_l:.4g} Hz."] + ([about] if about else []) + [
             "* Worst error against the extraction (self impedance / any entry, of the self terms): "
             + ", ".join(f"{rep[k][0]:.3g} Hz {100 * rep[k][1]:.0f}/{100 * rep[k][2]:.0f} %"
                         for k in sorted(set(range(0, len(rep), 2)) | {len(rep) - 1})),
@@ -140,7 +149,7 @@ def write_from_lib(lib_path: str, freqs=None, mats=None, out_path: str = None) -
     for p in pin_list:
         what = ", ".join(p["parts"]) if p["parts"] else "the circuit (drive / reference terminal)"
         head.append(f"*   {p['name']}  (net {p['net']}): {what}")
-    head += [ln for ln in text.splitlines() if re.match(r"^\*\s+(Banks|BANK\d+:)", ln)]
+    head += list(bank_lines)
     head.append("* Ports (current into pin A, out of pin B):")
     head += [f"*   port {i + 1}: {pn} on net '{net}': pin A={a}, pin B={b}" for i, (pn, net, a, b) in enumerate(ports)]
     head += [f"* Note: {nt}" for nt in notes]

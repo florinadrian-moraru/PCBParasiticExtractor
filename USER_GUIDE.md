@@ -1286,6 +1286,15 @@ the full one for impedance and loss studies over frequency. The two symbols are 
 made before this version gets its compact one when *Board-Ready QSpice Schematic* (6.11) uses it first, from the
 run's `Zc.mat`.
 
+**Compact model only.** The compact model needs two frequencies of the extraction: the lowest (its DC
+resistance) and the highest (its inductance). Tick *Compact model only* in the board model's settings and the
+run solves just those two instead of the whole sweep (the demonstration buck: 32 sweeps instead of 256, its 16
+ports at 2 frequencies instead of 16) and writes `<run>_compact.lib` and its symbol only; *Points per decade*
+is then not used. The compact model comes out the same as from a full run (checked on the demonstration buck:
+the subcircuit is identical line for line). There is no full model from such a run: for impedance or loss
+studies over frequency, leave the option off (the default). *Board-Ready QSpice Schematic* (6.11) takes a
+compact-only run as *Compact* and says so when *Full* is chosen.
+
 In QSpice: place `<run>.qsym` in a copy of the schematic (it names the `.lib`, so QSpice adds the `.lib` line
 itself), wire the circuit's drive points to the pins on its left and the bank capacitors between the pins on its
 right. Net labels named like the pins keep the drawing readable: break each connection between two parts that
