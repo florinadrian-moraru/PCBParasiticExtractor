@@ -88,6 +88,15 @@ class PeecSettings:
     ndec: float = DEFAULT_NDEC
     cell_mm: float = 0.1            # voxel size in x and y
     nz_copper: int = 1              # voxels across the (thinnest) copper thickness
+    # fast z grid: with one voxel through the copper, cells taller than the copper (up to the in-plane cell),
+    # copper resistivity scaled per layer (x k in the board plane, / k across it: the sheet resistance and
+    # the through-copper resistance stay those of the real copper) and the copper-to-copper spacings kept
+    # (see fast_z_grid). A 1.5 mm core is then ~10 cells instead of 43: 3 to 5 x faster, half the memory.
+    # Off by default here (R/L sweeps, board models); the operating-point dialog turns it on. Measured on the
+    # demo board (16-port model, 155 um cells, against 3 voxels through the 35 um copper): R +0.0 % / L -2 %
+    # at 1 kHz, R +2 % / L -4.5 % at 1 MHz, R +16 % / L -7 % at 10 MHz; OP copper loss (DC..300 kHz) -0.02 %.
+    fast_z: bool = False
+    fast_z_max_mm: float = 0.0      # tallest fast-z cell (0: the in-plane cell)
     via_plating_um: float = VIA_PLATING_DEFAULT_UM
     n_jobs: int = 0                 # parallel sweeps (0 = one after another; each one is multi-threaded)
     subtract_block_inductance: bool = True   # components: remove the voxel block's own partial inductance
@@ -278,6 +287,66 @@ def _pad_shape(model: BoardModel, x: float, y: float, layer_key: str):
     return unary_union([core] + more), net
 
 
+FAST_Z_MAX_ERR = 0.03            # copper-to-copper spacing error allowed on the fast z grid
+FAST_Z_GOOD_ERR = 0.01           # ... preferred (the tallest cell within it is taken)
+
+
+def fast_z_grid(stackup: list, dz_max: float) -> Optional[dict]:
+    """The tallest cell (<= dz_max, >= the thickest copper) for which every copper layer is one cell and every
+    dielectric n_i cells, with the copper centre-to-centre spacings ((n_i + 1) dz) within FAST_Z_MAX_ERR of the
+    real ones (dielectric + half of each copper): the tallest cell within FAST_Z_GOOD_ERR, else the one with the
+    smallest error. {"dz", "n_di": {stack index: n}, "err"} or None when no cell taller than 1.25 x the thinnest
+    copper fits (no gain)."""
+    cu = [L.thickness_mm for L in stackup if L.kind == "copper"]
+    if not cu:
+        return None
+    t_min, t_max = min(cu), max(cu)
+    gaps = []                                       # (stack index, real copper-to-copper pitch or None)
+    for i, L in enumerate(stackup):
+        if L.kind == "copper":
+            continue
+        up = next((stackup[j] for j in range(i - 1, -1, -1) if stackup[j].kind == "copper"), None)
+        dn = next((stackup[j] for j in range(i + 1, len(stackup)) if stackup[j].kind == "copper"), None)
+        if up is None or dn is None:
+            gaps.append((i, None, L.thickness_mm))   # outside the outer copper: not meshed
+            continue
+        # dielectrics stacked between the same two coppers share the pitch: split by thickness
+        j0 = stackup.index(up)
+        j1 = stackup.index(dn)
+        di_tot = sum(stackup[j].thickness_mm for j in range(j0 + 1, j1))
+        pitch = di_tot + (up.thickness_mm + dn.thickness_mm) / 2.0
+        gaps.append((i, pitch * L.thickness_mm / di_tot if di_tot > 0 else pitch, L.thickness_mm, j0, j1))
+    best = None
+    dz = dz_max
+    while dz >= 1.25 * t_min and dz >= t_max:
+        n_di, err = {}, 0.0
+        groups = {}
+        for g in gaps:
+            if g[1] is None:
+                n_di[g[0]] = max(1, int(round(g[2] / dz)))
+                continue
+            i, _share, th, j0, j1 = g
+            groups.setdefault((j0, j1), []).append((i, th))
+        ok = True
+        for (j0, j1), members in groups.items():
+            pitch = sum(th for _i, th in members) + (stackup[j0].thickness_mm + stackup[j1].thickness_mm) / 2.0
+            n_tot = max(len(members), int(round(pitch / dz)) - 1)   # cells between the two copper cells
+            err = max(err, abs((n_tot + 1) * dz - pitch) / pitch)
+            rest, left = n_tot, sum(th for _i, th in members)
+            for k, (i, th) in enumerate(members):     # cells shared by thickness, at least one each
+                n = rest if k == len(members) - 1 else max(1, int(round(n_tot * th / left)))
+                n_di[i] = n
+                rest -= n
+            if rest < 0 or any(n_di[i] < 1 for i, _t in members):
+                ok = False
+        if ok and err <= FAST_Z_GOOD_ERR:              # the tallest cell that keeps the spacings within 1 %
+            return {"dz": dz, "n_di": n_di, "err": err}
+        if ok and err <= FAST_Z_MAX_ERR and (best is None or err < best["err"] - 1e-12):
+            best = {"dz": dz, "n_di": n_di, "err": err}
+        dz *= 0.995
+    return best
+
+
 def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional[dict] = None,
                board: Optional[dict] = None) -> PeecCase:
     """Ports mode (op None): impedance extraction of model.ports. Operating-point mode: op =
@@ -324,6 +393,10 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
 
     # ---- z grid: one uniform dz for the whole stack
     dz = min(c.thickness_mm for c in coppers) / max(1, s.nz_copper)
+    fz = (fast_z_grid(model.stackup, min(s.cell_mm, getattr(s, "fast_z_max_mm", 0.0) or s.cell_mm))
+          if (getattr(s, "fast_z", False) and s.nz_copper <= 1) else None)
+    if fz:
+        dz = fz["dz"]
     stack, tag_of_cu, ci = [], {}, 0
     for li, layer in enumerate(model.stackup):                 # listed top -> bottom
         n = max(1, int(round(layer.thickness_mm / dz)))
@@ -331,9 +404,15 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
             tag = f"cu{ci}"
             tag_of_cu[ci] = tag
             ci += 1
+            if fz:
+                n = 1
         else:
             tag = f"di{li}"
+            if fz:
+                n = fz["n_di"][li]
         stack.append((tag, n, n * dz, layer.thickness_mm))
+        if fz:
+            continue
         if abs(n * dz - layer.thickness_mm) > 0.1 * layer.thickness_mm:
             notes.append(f"Stack layer '{layer.name}' is {layer.thickness_mm:g} mm but becomes {n * dz:.4g} mm on "
                          f"the {dz * 1000:.3g} um z-grid ({n} voxels). Loop inductance scales with the dielectric "
@@ -733,9 +812,30 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
     cells = nx * ny * nz
     grid = dict(dx_mm=s.cell_mm, dy_mm=s.cell_mm, dz_mm=dz, nx=nx, ny=ny, nz=nz, cells=cells,
                 layers=[list(e) for e in stack], n_sweeps=len(sweeps))
-    f_z, f_xy = skin_resolved_up_to_hz(dz, rho_cu), skin_resolved_up_to_hz(s.cell_mm, rho_cu)
+    t_cu = min(c.thickness_mm for c in coppers) / max(1, s.nz_copper)
+    if getattr(s, "fast_z", False) and not fz:
+        notes.append("Fast z grid not used: " + ("it needs 1 voxel through the copper." if s.nz_copper > 1 else
+                     f"no cell between the copper thickness and the {s.cell_mm:g} mm in-plane cell keeps every "
+                     f"copper-to-copper spacing within {100 * FAST_Z_MAX_ERR:g} %, so the uniform grid of the "
+                     f"copper thickness is used."))
+    if fz:
+        grid["fast_z"] = {"dz_mm": dz, "k": {e[0]: e[2] / e[3] for e in stack if e[0].startswith("cu")},
+                          "spacing_err": fz["err"]}
+        notes.append(f"Fast z grid: cells {dz * 1000:.3g} um high instead of the copper's {t_cu * 1000:.3g} um "
+                     f"({nz} cell layers). Each copper layer is one cell with its resistivity scaled (x "
+                     + ", ".join(f"{e[2] / e[3]:.2f}" for e in stack if e[0].startswith("cu"))
+                     + " in the board plane, divided across it), so it keeps the real copper's sheet resistance; "
+                     f"the copper-to-copper spacings are kept within {100 * fz['err']:.1f} %. Current densities in "
+                     f"the results are those of the real copper thickness.")
+        f_fz = skin_resolved_up_to_hz(dz / 2, rho_cu)
+        if max(freqs) > f_fz:
+            notes.append(f"Fast z grid above ~{f_fz / 1e6:.2g} MHz (skin depth below half the {dz * 1000:.3g} um cell): "
+                         f"the current through the copper thickness is no longer that of the real copper. On the "
+                         f"test board (155 um cells, 35 um copper) R was +2 % and L -4.5 % at 1 MHz, R +16 % and "
+                         f"L -7 % at 10 MHz. Untick the fast z grid for R/L or a board model at these frequencies.")
+    f_z, f_xy = skin_resolved_up_to_hz(t_cu, rho_cu), skin_resolved_up_to_hz(s.cell_mm, rho_cu)
     if f_z < max(freqs):
-        notes.append(f"Copper thickness: {max(1, s.nz_copper)} voxel(s) of {dz * 1000:.3g} um resolve the skin depth "
+        notes.append(f"Copper thickness: {max(1, s.nz_copper)} voxel(s) of {t_cu * 1000:.3g} um resolve the skin depth "
                      f"up to ~{f_z / 1e6:.3g} MHz (skin depth at fmax = {skin_depth_mm(max(freqs)) * math.sqrt(rho_cu / RHO_CU) * 1000:.1f} um). "
                      f"Above that the resistance is underestimated; raise nz_copper to push it up.")
     if f_xy < max(freqs):
@@ -1190,7 +1290,66 @@ def mesh_case(case: PeecCase):
     if getattr(case, "temp_map", None):
         from .temp_map import apply
         apply(case, vox, vox["domain_def"], log=lambda m: print(m, flush=True))
+    if case.grid.get("fast_z"):
+        apply_fast_z(case, vox)
     return vox
+
+
+def level_scale(case: PeecCase, nz: int):
+    """Per z level (0 = the stack bottom): the in-plane resistivity scale k of the fast z grid (1 in the
+    dielectric; the part layers take their side's outer copper)."""
+    import numpy as np
+    layers = case.grid["layers"]                       # top -> bottom: [tag, n, meshed mm, wanted mm]
+    kz = (case.grid.get("fast_z") or {}).get("k", {})
+    cu_tags = [L[0] for L in layers if L[0].startswith("cu")]
+    out = []
+    for tag, n, _m, _w in reversed(layers):
+        if tag.startswith("cu"):
+            k = kz.get(tag, 1.0)
+        elif tag.startswith("cmpT"):
+            k = kz.get(cu_tags[0], 1.0) if cu_tags else 1.0
+        elif tag.startswith("cmpB"):
+            k = kz.get(cu_tags[-1], 1.0) if cu_tags else 1.0
+        else:
+            k = 1.0
+        out += [k] * int(n)
+    out = np.asarray(out[:nz] + [1.0] * max(0, nz - len(out)), float)
+    return out
+
+
+def apply_fast_z(case: PeecCase, vox: dict) -> None:
+    """Fast z grid (PeecSettings.fast_z): copper, terminal and lead voxels get their resistivity per voxel and
+    direction, x k in the board plane and / k across it (k = cell height / copper thickness of the voxel's
+    layer), on top of the temperature map when there is one. The arrays go into vox["_tmap"] and into the
+    problem at the solve (temp_map.inject)."""
+    import numpy as np
+    md = case.problem["material_def"]
+    n = np.asarray(vox["n"], np.int64)
+    klev = level_scale(case, int(n[2]))
+    if np.allclose(klev, 1.0):
+        return
+    dom = vox["domain_def"]
+    tmap = vox.setdefault("_tmap", {})
+    sweeps = list(case.problem["sweep_solver"].values())
+    for mat in ("copper", "terminal", "lead"):
+        if mat not in md:
+            continue
+        idx = np.concatenate([np.asarray(dom[k], np.int64) for k in md[mat]["domain_list"]])
+        k = klev[idx // (n[0] * n[1])]
+        scale = np.stack([k, k, 1.0 / k], 1)
+        if mat in tmap:
+            base = np.asarray(tmap[mat], float)
+            base = base[:, 0] if base.ndim == 2 else base
+        else:
+            vals = {float(sw["param"]["material_val"][mat]["rho_re"]) for sw in sweeps}
+            if len(vals) != 1:
+                raise PeecBuildError(f"fast z grid: the '{mat}' resistivity differs between the sweeps")
+            base = np.full(len(idx), vals.pop())
+        tmap[mat] = base[:, None] * scale
+        md[mat]["var_type"] = "distributed"
+        md[mat]["orientation_type"] = "anisotropic"
+        for sw in sweeps:
+            sw["param"]["material_val"][mat] = {"rho_re": [], "rho_im": []}
 
 
 # ------------------------------------------------------------------------------------------ solve / post

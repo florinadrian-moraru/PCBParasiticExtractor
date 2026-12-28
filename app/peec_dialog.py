@@ -69,12 +69,23 @@ class PeecSettingsDialog(QDialog):
         self.nz.setToolTip("Voxels through the copper thickness. 1 = uniform current through the thickness "
                            "(no skin effect in that direction). Each step multiplies the grid height.")
         self.nz.valueChanged.connect(self._changed)
+        self.fastz = QCheckBox("Fast z grid (taller cells, scaled copper resistivity)")
+        self.fastz.setChecked(bool(getattr(s, "fast_z", False)))
+        self.fastz.setToolTip("One cell per copper layer, taller than the copper (up to the cell in the board plane), with the copper's "
+                      "resistivity scaled per direction so that each layer keeps its real sheet resistance; the "
+                      "spacing between the copper layers is kept. A 1.5 mm core takes ~10 cells instead of 43: "
+                      "3-5 x faster, half the memory. At low frequency the median port R is unchanged and L ~2 % low; "
+                      "above ~1 MHz the errors grow (test board: R +2 % / L -4.5 % at 1 MHz, R +16 % / L -7 % at "
+                      "10 MHz), so it is off by default here. Only with 1 voxel through the copper.")
+        self.fastz.toggled.connect(self._changed)
+        self.nz.valueChanged.connect(lambda v: self.fastz.setEnabled(v <= 1))
         self.plating = self._dspin(5, 100, 1, 1, s.via_plating_um,
                                    "Copper on the wall of a drilled hole (not in the fab files; typically 20-25 um). "
                                    "Sets the resistance of the via columns.")
         self.max_gb = self._dspin(1, 512, 0, 1, 12, "The run is stopped if it needs more memory than this.")
         form.addRow("Cell in the board plane (mm)", self._with_hint(self.cell, f"suggested: {s.cell_mm:g}"))
         form.addRow("Voxels through the copper", self._with_hint(self.nz, f"suggested: {s.nz_copper}"))
+        form.addRow("", self.fastz)
         form.addRow("Via barrel plating (um)", self.plating)
         self.temp = self._dspin(-55, 250, 0, 5, s.copper_temp_c,
                                 "Copper temperature. Sets the resistivity of the copper and vias: +0.393 % per K "
@@ -161,7 +172,8 @@ class PeecSettingsDialog(QDialog):
     def settings(self) -> PeecSettings:
         return PeecSettings(fmin=self.fmin.value() * _MHZ, fmax=self.fmax.value() * _MHZ, ndec=self.ndec.value(),
                             cell_mm=self.cell.value(), nz_copper=self.nz.value(),
-                            via_plating_um=self.plating.value(), copper_temp_c=self.temp.value())
+                            via_plating_um=self.plating.value(), copper_temp_c=self.temp.value(),
+                            fast_z=self.fastz.isChecked())
 
     def export_fields(self) -> bool:
         return self.fields.isChecked()

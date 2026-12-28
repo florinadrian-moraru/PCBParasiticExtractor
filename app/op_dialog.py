@@ -604,6 +604,16 @@ class OperatingPointDialog(QDialog):
         self.nz = QSpinBox()
         self.nz.setRange(1, 12)
         gl.addRow("Voxels through the copper", self.nz)
+        self.fastz = QCheckBox("Fast z grid (taller cells, scaled copper resistivity)")
+        self.fastz.setChecked(True)
+        self.fastz.setToolTip("One cell per copper layer, taller than the copper (up to the cell in the board plane), with the copper's "
+                      "resistivity scaled per direction so that each layer keeps its real sheet resistance; the "
+                      "spacing between the copper layers is kept. A 1.5 mm core takes ~10 cells instead of 43: "
+                      "3-5 x faster, half the memory; copper loss within 0.02 % on the test board (harmonics up "
+                      "to 300 kHz). Above ~1 MHz the resistance of a harmonic is a few % high (+2 % at 1 MHz). "
+                      "Only with 1 voxel through the copper; untick for the uniform grid of the copper thickness.")
+        self.nz.valueChanged.connect(lambda v: self.fastz.setEnabled(v <= 1))
+        gl.addRow("", self.fastz)
         self.temp = QDoubleSpinBox()
         self.temp.setRange(-55, 250)
         self.temp.setDecimals(0)
@@ -658,6 +668,7 @@ class OperatingPointDialog(QDialog):
             w.valueChanged.connect(self._changed)
         self.mode.currentIndexChanged.connect(self._mode_changed)
         self.sub_l.toggled.connect(self._changed)
+        self.fastz.toggled.connect(self._changed)
         self.csv.editingFinished.connect(lambda: self._load())
         self.f0.valueChanged.connect(self._update_period_max)
         self._fill_map([])
@@ -999,7 +1010,8 @@ class OperatingPointDialog(QDialog):
     # ---- review
     def settings(self) -> PeecSettings:
         return PeecSettings(cell_mm=self.cell.value(), nz_copper=self.nz.value(),
-                            subtract_block_inductance=self.sub_l.isChecked(), copper_temp_c=self.temp.value())
+                            subtract_block_inductance=self.sub_l.isChecked(), copper_temp_c=self.temp.value(),
+                            fast_z=self.fastz.isChecked())
 
     def case(self):
         return self._case

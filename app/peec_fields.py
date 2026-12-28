@@ -154,6 +154,11 @@ def base_grid(case: PeecCase, domain_def: dict, solution: dict, out_dir: str) ->
         comp_rows[comp["name"]] = rows
         part[rows] = 3
         net_id[rows] = 0
+    # fast z grid (pypeec_gen.apply_fast_z): a copper cell is k times as tall as the copper, so the real
+    # in-plane current density is k x the cell's (the vertical one is the cell's); the real volume is 1/k
+    from .pypeec_gen import level_scale
+    k_cell = np.where((part == 0) | (part == 2), level_scale(case, int(n[2]))[iz], 1.0)
+    kvec = np.stack([k_cell, k_cell, np.ones_like(k_cell)], 1)
     zc = z0 + dmm[2] / 2.0
     layer = _layer_of_voxel(case, zc)                  # via columns: their copper layer, 0 in the dielectric
     base.cell_data["net_id"] = net_id
@@ -162,7 +167,8 @@ def base_grid(case: PeecCase, domain_def: dict, solution: dict, out_dir: str) ->
     base.field_data["net_names"] = np.array(nets)
     with open(os.path.join(out_dir, "nets.txt"), "w") as fh:
         fh.write("net_id net\n" + "".join(f"{k} {nm}\n" for k, nm in enumerate(nets, 1)))
-    return dict(base=base, net_id=net_id, part=part, spot=spot, rho=rho, idx_vc=idx_vc, pos_in_vc=pos_in_vc, n=n, d=d,
+    return dict(base=base, net_id=net_id, part=part, spot=spot, rho=rho, kvec=kvec, k_cell=k_cell, idx_vc=idx_vc,
+                pos_in_vc=pos_in_vc, n=n, d=d,
                 vol_m3=float(np.prod(d)), nets=nets, comp_rows=comp_rows, layer=layer,
                 along={cmp["name"]: ((ix if cmp["axis"] == 0 else iy)[comp_rows[cmp["name"]]])
                        for cmp in (getattr(case, "components", []) or [])})
@@ -175,6 +181,7 @@ def export_fields(case: PeecCase, domain_def: dict, solution: dict, out_dir: str
     ({name: {port: complex A rms}}), e.g. a loop made of several ports in series."""
     g0 = base_grid(case, domain_def, solution, out_dir)
     base, net_id, rho, nets, vol_m3 = g0["base"], g0["net_id"], g0["rho"], g0["nets"], g0["vol_m3"]
+    kvec, k_cell = g0["kvec"], g0["k_cell"]
 
     # the states to map: each port alone, then the user's combinations
     states = [(p, {p: 1.0 + 0j}) for p in case.port_names] + [(k, dict(v)) for k, v in (drives or {}).items()]
@@ -201,7 +208,7 @@ def export_fields(case: PeecCase, domain_def: dict, solution: dict, out_dir: str
                 if b in pos:
                     target[pos[b]] -= i_p
             w = np.linalg.solve(im, target)
-            J = sum(wi * j for wi, j in zip(w, jv))
+            J = sum(wi * j for wi, j in zip(w, jv)) * kvec          # real copper thickness (fast z grid)
             V = sum(wi * v for wi, v in zip(w, vv))
             vt = {k: sum(wi * vp[k] for wi, vp in zip(w, vpad)) for k in range(len(names))}
             # potential offsets: a net with a driven port -> pin B of its first driven port; others -> reference pad
@@ -227,14 +234,14 @@ def export_fields(case: PeecCase, domain_def: dict, solution: dict, out_dir: str
             g.cell_data["V_im_mV"] = (V.imag * 1e3).astype(np.float32)
             p_dens = rho * jmag ** 2                     # W/m3
             g.cell_data["loss_W_per_mm3"] = (p_dens * 1e-9).astype(np.float32)
-            g.cell_data["loss_mW"] = (p_dens * vol_m3 * 1e3).astype(np.float32)
+            g.cell_data["loss_mW"] = (p_dens * vol_m3 / k_cell * 1e3).astype(np.float32)
             # complex power fed through the ports, per (largest port current)^2: for one port its Z, for
             # ports in series carrying the same current the loop impedance
             s_in = sum((vt[case.ports[pidx[p]][0]] - vt[case.ports[pidx[p]][1]]) * np.conj(i_p)
                        for p, i_p in cur.items())
             i_ref2 = max(abs(i_p) for i_p in cur.values()) ** 2
             zpp = s_in / i_ref2
-            loss_map = float(p_dens.sum() * vol_m3) / i_ref2
+            loss_map = float((p_dens / k_cell).sum() * vol_m3) / i_ref2
             g.field_data["frequency_Hz"] = np.array([f])
             g.field_data["state"] = np.array([state + ": " + ", ".join(f"{p}={_fmt_i(i)}" for p, i in cur.items())])
             g.field_data["Z_ohm"] = np.array([zpp.real, zpp.imag])

@@ -141,7 +141,7 @@ def load_result(folder: str) -> dict:
         temp=float(s.get("copper_temp_c", case.get("copper_temp_c", 20.0))),
         rho=float(s.get("rho_cu", case.get("rho_cu", RHO20))), cell=case["grid"]["dx_mm"],
         dz=case["grid"]["dz_mm"], cells=case["grid"]["cells"], stack=case["grid"]["layers"],
-        cu_thick={f"L{i + 1}": L[2] for i, L in enumerate(cu_layers)}, n_cu=len(cu_layers),
+        cu_thick={f"L{i + 1}": L[3] for i, L in enumerate(cu_layers)}, n_cu=len(cu_layers),
         nets=list(case["net_domains"]), notes=s.get("notes", []),
         thermal=load_thermal(folder),
         thermal_stale=load_thermal(folder, stale=True),
@@ -502,7 +502,11 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
                    f"<tr><td>Solver</td><td>PyPEEC magneto-quasi-static PEEC (resistance and partial inductance), one solve "
                    f"per frequency, losses summed over the harmonics</td></tr>"
                    f"<tr><td>Grid</td><td>{d['cell']:g} &times; {d['cell']:g} mm in the board plane, {d['dz'] * 1e3:.3g} &micro;m "
-                   f"through the thickness ({d['cells'] / 1e6:.2f} million cells)</td></tr>"
+                   f"through the thickness ({d['cells'] / 1e6:.2f} million cells)"
+                   + (" &mdash; fast z grid: each copper layer is one cell taller than the copper, its resistivity "
+                      "scaled per direction so that it keeps the real copper's sheet resistance; current densities "
+                      "are those of the real copper" if case.get("grid", {}).get("fast_z") else "")
+                   + "</td></tr>"
                    f"<tr><td>Copper</td><td>{_cu_text(d)}</td></tr>"
                    f"<tr><td>Frequencies</td><td>{', '.join(_fname(r) for r in rows)}</td></tr>"
                    "</table>"

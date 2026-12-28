@@ -178,6 +178,8 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
     g0 = base_grid(case, domain_def, solution, out_dir)
     base, net_id, part, layer = g0["base"], g0["net_id"], g0["part"], g0["layer"]
     d, vol = g0["d"], g0["vol_m3"]
+    k_cell = g0["k_cell"]
+    kvec = g0["kvec"] if not np.allclose(k_cell, 1.0) else None
     nv = len(g0["idx_vc"])
     names = [t["name"] for t in case.terminals]
     labels = [t.get("label", t["name"]) for t in case.terminals]
@@ -229,10 +231,13 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
         if dc:                                         # 1 Hz proxy: keep the in-phase (resistive) part
             J, V = J.real.astype(complex), V.real.astype(complex)
         loss += P * wp
-        j2 += wr * (np.abs(J) ** 2).sum(1)
+        # J of the real copper (fast z grid: a copper cell k x as tall as the copper carries the in-plane
+        # current over k x the area); the current integrals below (pads, parts) use the cell's J
+        Jr = J * kvec if kvec is not None else J
+        j2 += wr * (np.abs(Jr) ** 2).sum(1)
         if env:
             loss_c += P * wp * crest[hi] ** 2
-            j2c += wr * crest[hi] ** 2 * (np.abs(J) ** 2).sum(1)
+            j2c += wr * crest[hi] ** 2 * (np.abs(Jr) ** 2).sum(1)
         v2 += wr * np.abs(V) ** 2
         sv0 = sw["source_values"]
         offs = np.zeros(len(g0["nets"]) + 1, complex)
@@ -244,7 +249,7 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
         Vd[part == 3] = 0.0
         vd2 += wr * np.abs(Vd) ** 2
         if f0:                                         # for peaks / frames: the crest period (envelope)
-            keepJ.append((J * crest[hi]).astype(np.complex64))
+            keepJ.append((Jr * crest[hi]).astype(np.complex64))
             keepV.append((V * crest[hi]).astype(np.complex64))
             keepVd.append((Vd * crest[hi]).astype(np.complex64))
             ks.append(0 if dc else int(round(h["f"] / f0)))
@@ -301,14 +306,14 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
                            n_sys_eval=int(sw["solver_status"].get("n_sys_eval", 0))))
         if write_harmonics:
             g = base.copy()
-            g.cell_data["J_A_per_mm2"] = (np.sqrt((np.abs(J) ** 2).sum(1)) * 1e-6).astype(np.float32)
-            g.cell_data["J_re"] = (J.real * 1e-6).astype(np.float32)
-            g.cell_data["J_im"] = (J.imag * 1e-6).astype(np.float32)
+            g.cell_data["J_A_per_mm2"] = (np.sqrt((np.abs(Jr) ** 2).sum(1)) * 1e-6).astype(np.float32)
+            g.cell_data["J_re"] = (Jr.real * 1e-6).astype(np.float32)
+            g.cell_data["J_im"] = (Jr.imag * 1e-6).astype(np.float32)
             g.cell_data["V_mV"] = (np.abs(V) * 1e3).astype(np.float32)
             g.cell_data["Vdrop_mV"] = (np.abs(Vd) * 1e3).astype(np.float32)
             g.cell_data["V_re_mV"] = (V.real * 1e3).astype(np.float32)
             g.cell_data["V_im_mV"] = (V.imag * 1e3).astype(np.float32)
-            g.cell_data["loss_W_per_mm3"] = (P * wp * 1e-9).astype(np.float32)
+            g.cell_data["loss_W_per_mm3"] = (P * wp * k_cell * 1e-9).astype(np.float32)
             fname = f"harm_{hi:03d}.vtu"
             g.field_data["frequency_Hz"] = np.array([h["f"]])
             g.save(os.path.join(out_dir, fname), binary=True)
@@ -360,13 +365,13 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
     g = base.copy()
     g.cell_data["J_rms_A_per_mm2"] = (np.sqrt(j2) * 1e-6).astype(np.float32)
     g.cell_data["J_rms_real_A_per_mm2"] = (np.sqrt(j2) * to_real * 1e-6).astype(np.float32)
-    g.cell_data["loss_W_per_mm3"] = (loss * 1e-9).astype(np.float32)
+    g.cell_data["loss_W_per_mm3"] = (loss * k_cell * 1e-9).astype(np.float32)   # per mm3 of real copper
     g.cell_data["loss_mW"] = (loss * vol * 1e3).astype(np.float32)
     g.cell_data["V_rms_mV"] = (np.sqrt(v2) * 1e3).astype(np.float32)
     g.cell_data["Vdrop_rms_mV"] = (np.sqrt(vd2) * 1e3).astype(np.float32)
     if env:
         g.cell_data["J_rms_crest_A_per_mm2"] = (np.sqrt(j2c) * 1e-6).astype(np.float32)
-        g.cell_data["loss_crest_W_per_mm3"] = (loss_c * 1e-9).astype(np.float32)
+        g.cell_data["loss_crest_W_per_mm3"] = (loss_c * k_cell * 1e-9).astype(np.float32)
     if j_peak is not None:
         g.cell_data["J_peak_A_per_mm2"] = (j_peak * 1e-6).astype(np.float32)
         g.cell_data["J_peak_real_A_per_mm2"] = (j_peak * to_real * 1e-6).astype(np.float32)
