@@ -1326,7 +1326,11 @@ board's pins. Your schematic is not changed; the copy goes next to it (`<name>_o
    they belong with: a gate driver's reference goes to its MOSFET's source pin, found through the nets the board
    does not carry; anything else (a voltage-sense source, the control circuit's ground) goes to the net's home
    pin: the pin at an independent source, else a connector's. The circuit's ground stays the ground: the ground
-   net's home pin is labelled `GND`. The control circuit is not redrawn.
+   net's home pin is labelled `GND`. The control circuit is not redrawn. The labels carry the board pins' long
+   names, so a label whose text would land on a part's text, a part, another label or a wire is moved to the
+   end of a short stub (with a bend where needed) that leads its text into free space. QSpice places a net
+   label's text by the wires at its point, not by its justification, so the stub decides where the text goes.
+   In a crowded spot the stub can be long (up to about 1700 units on the demonstration buck, around C7 and R1).
 4. Before the file is written, QSpice netlists the result and the app checks it: with the board's pins of each
    net shorted together it must be the original circuit element by element, every pin must sit on its board
    pin, and no two board pins may share a node. When a choice is wrong (two terminals of one board net on two

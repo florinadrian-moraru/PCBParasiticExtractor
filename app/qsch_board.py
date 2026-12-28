@@ -724,7 +724,7 @@ def build(s: str, d: dict, conn: dict, a: dict, subckt: str, sym_bytes: bytes) -
             problems.append(f"no free place for the label {lb} near {comp[0]}")
     # labels of the same name on one line with nothing between them: one bus wire and one label
     keep_pts |= {pl[1] for pl in places}
-    rows = {}
+    rows, placed = {}, []
     for pl in places:
         rows.setdefault((pl[0], pl[1][1]), []).append(pl)
     for (lb, y), row in rows.items():
@@ -743,7 +743,14 @@ def build(s: str, d: dict, conn: dict, a: dict, subckt: str, sym_bytes: bytes) -
                 for pl in g[1:-1]:
                     new_items.append(f"  \xabjunction ({pl[1][0]},{y})\xbb")
             pl = g[(len(g) - 1) // 2]
-            new_items.append(f'  \xabnet ({pl[1][0]},{y}) 1 {pl[2] if len(g) == 1 else 13} 0 "{lb}"\xbb')
+            placed.append([lb, (pl[1][0], y), pl[2] if len(g) == 1 else 13])
+    # the labels are long (the board pins' names): move the ones that land on a part's text, another label,
+    # a part or a wire (another side of the point, else a short stub to a free place)
+    tidy_wires, tidy_juncs = tidy_labels(s, drop, new_items, placed, keep_segs + new_segs, keep_pts)
+    new_items += tidy_wires + tidy_juncs
+    for lb, q, j in placed:
+        new_items.append(f'  \xabnet ({q[0]},{q[1]}) 1 {j} 0 "{lb}"\xbb')
+        keep_pts.add(q)
     # the board symbol, above everything drawn
     xs = [q[0] for q in keep_pts] or [0]
     ys = [q[1] for q in keep_pts] or [0]
@@ -773,6 +780,244 @@ def build(s: str, d: dict, conn: dict, a: dict, subckt: str, sym_bytes: bytes) -
     i = t.index("\n  \xab") + 1
     t = t[:i] + comp + "\n" + "\n".join(new_items) + "\n" + t[i:]
     return t, xname, problems
+
+
+# ---------------------------------------------------------------- label placement
+CHAR_W = 90                      # text size 1: width per character and height (QSpice units, measured on
+TEXT_H = 140                     # QSpice's drawing of long upper-case net labels)
+_PRIM = re.compile(r"\xab(?:line|rect|coil|ellipse|arc|triangle|polygon|polyline|zigzag|arrow) ([^\xbb\n]*)")
+_PT = re.compile(r"\((-?\d+),(-?\d+)\)")
+_TEXT = re.compile(r'\xabtext \((-?\d+),(-?\d+)\) (\S+) (\d+) (\d+)[^"\n]*"([^"\n]*)"')
+
+
+def text_box(x, y, size, just, n, rot=0):
+    """(x0, y0, x1, y1) of a text: anchored at (x, y); the justification's bits name the side the text grows
+    to (bit 3 clear: +x, bit 2 clear: -x, bit 1 clear: -y, bit 0 clear: +y; both set: centred). In the drawing's
+    frame (+y up) for part texts as well: QSpice keeps the justification of a rotated part's texts as shown."""
+    w, h = CHAR_W * size * max(n, 1), TEXT_H * size
+    if rot in (2, 6):
+        w, h = h, w
+    j = just & 15
+    x0, x1 = (x, x + w) if not j & 8 else (x - w, x) if not j & 4 else (x - w / 2, x + w / 2)
+    y0, y1 = (y - h, y) if not j & 2 else (y, y + h) if not j & 1 else (y - h / 2, y + h / 2)
+    return (x0, y0, x1, y1)
+
+
+def label_box(p, n: int, wires, size: float = 1.0):
+    """The box of a net label's text. QSpice ignores the label's justification and places the text by the
+    wires at its point (seen in QSpice 2025): one wire -> on the far side of it (a wire from the left: text to
+    the right, centred on the wire; a wire from below: text above, centred); a wire going down or up without
+    its opposite decides first (a corner down + right: above); left + right: above; up + down: to the right;
+    no wire (a label on a pin): above, centred."""
+    x, y = p
+    dirs = set()
+    for a, b in wires:
+        for e, o in ((a, b), (b, a)):
+            if e == p:
+                dirs.add(((o[0] > x) - (o[0] < x), (o[1] > y) - (o[1] < y)))
+        if p not in (a, b) and _on_seg(p, a, b):
+            dirs |= {((a[0] > x) - (a[0] < x), (a[1] > y) - (a[1] < y)), ((b[0] > x) - (b[0] < x), (b[1] > y) - (b[1] < y))}
+    w, h, g = CHAR_W * size * max(n, 1), TEXT_H * size, 20
+    up, dn, lf, rt = (0, 1) in dirs, (0, -1) in dirs, (-1, 0) in dirs, (1, 0) in dirs
+    if dn != up:
+        return (x - w / 2, y + g, x + w / 2, y + g + h) if dn else (x - w / 2, y - g - h, x + w / 2, y - g)
+    if lf != rt:
+        return (x + g, y - h / 2, x + g + w, y + h / 2) if lf else (x - g - w, y - h / 2, x - g, y + h / 2)
+    if up and dn:
+        return (x + g, y - h / 2, x + g + w, y + h / 2)
+    return (x - w / 2, y + g, x + w / 2, y + g + h)
+
+
+def drawing_boxes(s: str, skip=()) -> dict:
+    """What a new label must not cover: the parts' texts and bodies, the free texts and the net labels of a
+    schematic text (spans in skip are left out), as boxes; the wires as segments."""
+    cut = sorted(skip)
+
+    def gone(i):
+        return any(a <= i < b for a, b in cut)
+    texts, bodies, labels, wires = [], [], [], []
+    for m in re.finditer(r"\n  \xabcomponent \((-?\d+),(-?\d+)\) (\d+) (\d+)\n", s):
+        st = m.start() + 1
+        if gone(st):
+            continue
+        blk = s[st:s.index("\n  \xbb\n", st)]
+        x, y, code = int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+        def tf(px, py):
+            rx, ry = ROT[code & 6](px, py)
+            return (x - rx if code & 8 else x + rx), y + ry
+        for t in _TEXT.finditer(blk):
+            if _u(t.group(6)).strip():
+                tx, ty = tf(int(t.group(1)), int(t.group(2)))
+                texts.append(text_box(tx, ty, float(t.group(3)), int(t.group(4)), len(_u(t.group(6))),
+                                      int(t.group(5))))
+        pts = [tf(int(a), int(b)) for pm in _PRIM.finditer(blk) for a, b in _PT.findall(pm.group(1))[:3]]
+        if pts:
+            bodies.append((min(q[0] for q in pts), min(q[1] for q in pts),
+                           max(q[0] for q in pts), max(q[1] for q in pts)))
+    for t in re.finditer(r'\n  \xabtext \((-?\d+),(-?\d+)\) (\S+) (\d+) (\d+)[^"\n]*"([^"\n]*)"', s):
+        if not gone(t.start() + 1):
+            texts.append(text_box(int(t.group(1)), int(t.group(2)), float(t.group(3)), int(t.group(4)),
+                                  len(_u(t.group(6)).lstrip("\ufeff")), int(t.group(5))))
+    for m in re.finditer(r'\n  \xabwire \((-?\d+),(-?\d+)\) \((-?\d+),(-?\d+)\)', s):
+        if not gone(m.start() + 1):
+            wires.append(((int(m.group(1)), int(m.group(2))), (int(m.group(3)), int(m.group(4)))))
+    for m in re.finditer(r'\n  \xabnet \((-?\d+),(-?\d+)\) (\S+) \d+ \d+[^"\n]*"([^"]*)"\xbb', s):
+        if not gone(m.start() + 1):
+            labels.append(((int(m.group(1)), int(m.group(2))), len(_u(m.group(4))), float(m.group(3))))
+    return {"texts": texts, "bodies": bodies, "labels": labels, "wires": wires}
+
+
+def _overlap(a, b, m=12) -> float:
+    """Area two boxes share once a is shrunk by m on every side (touching does not count)."""
+    w = min(a[2] - m, b[2]) - max(a[0] + m, b[0])
+    h = min(a[3] - m, b[3]) - max(a[1] + m, b[1])
+    return w * h if w > 0 and h > 0 else 0.0
+
+
+def _seg_box(p, q, half=30):
+    """A wire as a box: thickened across, not past its ends (a label at a wire's end does not cover it)."""
+    hx, hy = (0, half) if p[1] == q[1] else (half, 0) if p[0] == q[0] else (half, half)
+    return (min(p[0], q[0]) - hx, min(p[1], q[1]) - hy, max(p[0], q[0]) + hx, max(p[1], q[1]) + hy)
+
+
+def crowded_labels(s: str) -> list:
+    """[(name, point)] of the net labels whose text lands on a part's text or body, another label or a wire
+    (as QSpice draws it): the check the label placement works to."""
+    o = drawing_boxes(s)
+    names = [_u(m.group(1)) for m in re.finditer(r'\n  \xabnet \([^)]*\) [^"\n]*"([^"]*)"\xbb', s)]
+    boxes = [label_box(q, n, o["wires"], sz) for q, n, sz in o["labels"]]
+    out = []
+    for i, (q, _n, _sz) in enumerate(o["labels"]):
+        c = sum(_overlap(boxes[i], b) for b in o["texts"] + o["bodies"] + boxes[:i] + boxes[i + 1:])
+        c += sum(_overlap(boxes[i], _seg_box(a2, b2)) for a2, b2 in o["wires"])
+        if c > 0:
+            out.append((names[i], q))
+    return out
+
+
+CLEAR = 20                       # free space kept around a label's text
+STUB_REACH = 1600                # how far a label may move on its stub
+
+
+def tidy_labels(s, drop, new_items, placed, segs, pts) -> tuple:
+    """Moves the labels in placed ([name, (x, y), justification], changed in place) whose text lands on a part's
+    text or body, another label or a wire. QSpice puts a label's text by the wires at its point, so a label moves
+    to the end of a stub from its point and its text continues the way the stub's last piece points: a straight
+    stub, else one with a bend; the shortest that leaves the text free (else the one that covers least).
+    Returns the stub wires and the junctions they need, as schematic items."""
+    obst = drawing_boxes(s, drop)
+    for it in new_items:                                  # the wires written so far take part
+        m = re.match(r'  \xabwire \((-?\d+),(-?\d+)\) \((-?\d+),(-?\d+)\)', it)
+        if m:
+            obst["wires"].append(((int(m.group(1)), int(m.group(2))), (int(m.group(3)), int(m.group(4)))))
+    wires = obst["wires"]
+    static = obst["texts"] + obst["bodies"] + [label_box(q, n, wires, sz) for q, n, sz in obst["labels"]]
+    segs = list(segs)
+    pts = set(pts) | {pl[1] for pl in placed}
+    pins = {(p["x"], p["y"]) for c in parse(s)["comps"] for p in c["pins"] if not p["implicit"]}
+    wires_out, juncs = [], []
+
+    def seg_ok(p0, p1, extra=()):
+        if p0 == p1:
+            return False
+        for q in pts:
+            if q != p0 and _on_seg(q, p0, p1):
+                return False
+        for a2, b2 in list(segs) + list(extra):
+            if (_on_seg(p1, a2, b2) or (_on_seg(a2, p0, p1) and a2 != p0) or (_on_seg(b2, p0, p1) and b2 != p0)
+                    or _crosses(p0, p1, a2, b2)):
+                return False
+        return True
+
+    def text_cost(box, at, others):
+        c = sum(_overlap(box, o, -CLEAR) for o in static + others)
+        return c + sum(_overlap(box, _seg_box(a2, b2), -CLEAR) for a2, b2 in wires
+                       if not (at in (a2, b2) or _on_seg(at, a2, b2)))
+
+    def path_cost(path, others):
+        return sum(_overlap(_seg_box(u, v, 20), o, 0) for u, v in path for o in static + others)
+    for i, (lb, q, j) in [(i, pl) for _pass in range(2) for i, pl in enumerate(placed)]:  # twice: a label a
+        lb, q = placed[i][0], placed[i][1]                 # later stub runs over moves again
+        bx = [label_box(q2, len(l2), wires) for l2, q2, _j in placed]
+        others = bx[:i] + bx[i + 1:]
+        here = text_cost(bx[i], q, others)
+        if here == 0:
+            continue
+        best = (here, 0, None)
+        cands = []
+        # anywhere on the label's own wiring: the label right there, or on a straight stub from there
+        for o, d0 in _wiring_points(q, segs, STUB_REACH):
+            if o != q:
+                cands.append((d0, [], o))
+            for t in ((-1, 0), (1, 0), (0, 1), (0, -1)):
+                for ln in range(100, STUB_REACH + 1, 100):
+                    cands.append((d0 + ln, [(o, (o[0] + t[0] * ln, o[1] + t[1] * ln))], None))
+        for dx in range(-STUB_REACH, STUB_REACH + 1, 100):
+            for dy in range(-STUB_REACH, STUB_REACH + 1, 100):
+                if dx == 0 and dy == 0:
+                    continue
+                e = (q[0] + dx, q[1] + dy)
+                if dx != 0 and dy != 0:                    # one bend, either way round (from the label's point)
+                    cands.append((abs(dx) + abs(dy) + 50, [(q, (e[0], q[1])), ((e[0], q[1]), e)], None))
+                    cands.append((abs(dx) + abs(dy) + 50, [(q, (q[0], e[1])), ((q[0], e[1]), e)], None))
+        cands.sort(key=lambda c: c[0])
+        for ln, path, at in cands:
+            if best[0] < 1 and ln >= best[1]:
+                break                                      # a free place found; the rest are longer
+            e = path[-1][1] if path else at
+            c = text_cost(label_box(e, len(lb), [path[-1]] if path else wires), e, others)
+            if c >= best[0] and not (c < 1 and best[0] < 1 and ln < best[1]):
+                continue
+            c += path_cost(path, others)
+            if c >= best[0]:
+                continue
+            if path and (not seg_ok(*path[0]) or (len(path) > 1 and not seg_ok(*path[1], extra=[path[0]]))):
+                continue
+            best = (c, ln, (path, e))
+        if best[2] is None:
+            continue
+        path, e = best[2]
+        if path:
+            p0 = path[0][0]
+            n = sum(1 for a2, b2 in segs if p0 in (a2, b2)) + 2 * sum(
+                1 for a2, b2 in segs if _on_seg(p0, a2, b2) and p0 not in (a2, b2)) + (p0 in pins) + 1
+            if n >= 3:
+                juncs.append(f"  \xabjunction ({p0[0]},{p0[1]})\xbb")
+            for u, v in path:
+                wires_out.append(f'  \xabwire ({u[0]},{u[1]}) ({v[0]},{v[1]}) ""\xbb')
+                segs.append((u, v))
+                wires.append((u, v))
+                pts.add(v)
+            u, v = path[-1]
+            placed[i][2] = JUST[((v[0] > u[0]) - (v[0] < u[0]), (v[1] > u[1]) - (v[1] < u[1]))]
+        pts.add(e)
+        placed[i][1] = e
+    return wires_out, juncs
+
+
+def _wiring_points(q, segs, reach: int) -> list:
+    """[(point, distance along the wires)]: the grid points (100 apart) of the wiring joined to q, up to reach."""
+    import heapq
+    near = [(a2, b2) for a2, b2 in segs if abs(a2[0] - q[0]) + abs(a2[1] - q[1]) <= 2 * reach + 2000
+            or abs(b2[0] - q[0]) + abs(b2[1] - q[1]) <= 2 * reach + 2000]
+    dist, heap = {q: 0}, [(0, q)]
+    while heap:
+        d, u = heapq.heappop(heap)
+        if d > dist[u] or d >= reach:
+            continue
+        for a2, b2 in near:
+            if not _on_seg(u, a2, b2) or a2 == b2:
+                continue
+            for end in (a2, b2):                           # step 100 toward each end of a wire through u
+                sx, sy = (end[0] > u[0]) - (end[0] < u[0]), (end[1] > u[1]) - (end[1] < u[1])
+                if (sx, sy) == (0, 0):
+                    continue
+                v = (u[0] + 100 * sx, u[1] + 100 * sy)
+                if _on_seg(v, a2, b2) and d + 100 < dist.get(v, 1e18):
+                    dist[v] = d + 100
+                    heapq.heappush(heap, (d + 100, v))
+    return sorted(dist.items(), key=lambda kv: kv[1])
 
 
 # ---------------------------------------------------------------- checking the result
@@ -864,7 +1109,12 @@ def write(prep: dict, terminal_refs: dict, out_path: str) -> dict:
     if os.path.exists(out_path):
         raise SchematicError(f"{out_path} exists already: it is not overwritten.")
     save(out_path, text)
-    return {"ok": True, "path": out_path, "problems": [], "notes": a["notes"], "ground_pin": a["ground_pin"],
+    notes = list(a["notes"])
+    left = crowded_labels(text)
+    if left:
+        notes.append("no free place for the text of " + ", ".join(f"{n} at {q}" for n, q in left[:8])
+                     + ": move it in QSpice")
+    return {"ok": True, "path": out_path, "problems": [], "notes": notes, "ground_pin": a["ground_pin"],
             "x": xname}
 
 
