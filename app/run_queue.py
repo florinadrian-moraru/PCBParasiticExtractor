@@ -7,6 +7,7 @@ queue.json (in the project folder; the application adds the jobs):
     {"jobs": [{"id": "...", "kind": "op" | "thermal" | "electrothermal", "label": "...",
                "dir": <loss run folder> (op) | "config": <thermal config.json> (thermal) |
                "thermal": <thermal case folder> (electrothermal), "steps": 2,
+               "sweep": <Sweeps\\name folder> (a run of a parameter sweep: its summary is written at the end),
                "max_gb": 16, "need_gb": 8, "status": "queued" | "running" | "done" | "failed" | "skipped",
                "started": ..., "finished": ..., "result": {...}}]}
 The file is read again before every job, so jobs added while the queue runs are taken too. Jobs run one at a
@@ -219,8 +220,17 @@ def run(path: str) -> int:
                     result=dict(res, exit=rc))
             _log(f"{'done' if ok else 'FAILED'}: {job['label']} {json.dumps(res)}")
         if n:
-            txt = summary(path, load(path))
+            q = load(path)
+            txt = summary(path, q)
             _log(f"all done; summary: {txt}")
+            for sd in dict.fromkeys(j["sweep"] for j in q["jobs"] if j.get("sweep")):
+                if os.path.isfile(os.path.join(sd, "sweep.json")):
+                    try:
+                        from .sweep import summarize
+                        r = summarize(sd)
+                        _log(f"sweep summary ({r['n_done']} run(s) finished): {os.path.join(sd, 'sweep.txt')}")
+                    except Exception as exc:                 # noqa: BLE001 - the runs themselves are kept
+                        _log(f"sweep summary of {sd} failed: {exc}")
         else:
             _log("nothing queued")
     finally:

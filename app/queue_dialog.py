@@ -19,23 +19,35 @@ def queue_path(project_root: str) -> str:
 
 def ask_queue(parent, what: str, project_root: str) -> bool:
     """True when the user wants to add the run to the queue instead of running it now."""
+    return ask_run_mode(parent, what, project_root) == "queue"
+
+
+def ask_run_mode(parent, what: str, project_root: str, sweep: bool = False) -> str:
+    """'now', 'queue' or (sweep True) 'sweep': the run once per value of a parameter (app.sweep), queued.
+    Cancel raises KeyboardInterrupt."""
     if not project_root:
-        return False
+        return "now"
     from .msgbox import MessageBox
     box = MessageBox(parent)
     box.setWindowTitle(what)
     n = sum(1 for j in rq.load(queue_path(project_root))["jobs"] if j.get("status") == "queued")
     box.setText(f"Run it now, or add it to the project's run queue ({n} queued)?")
     box.setInformativeText("The queue runs its jobs one after the other, each when enough memory is free, and "
-                           "writes one summary of all of them (Extract > Run Queue...).")
+                           "writes one summary of all of them (Extract > Run Queue...)."
+                           + ("\n\nParameter sweep: the same run once per value of one parameter (copper or "
+                              "dielectric thickness, parts left out, copper temperature), all queued." if sweep
+                              else ""))
     now = box.addButton("Run now", MessageBox.AcceptRole)
     later = box.addButton("Add to the queue", MessageBox.ActionRole)
+    sw = box.addButton("Parameter sweep...", MessageBox.ActionRole) if sweep else None
     box.addButton(MessageBox.Cancel)
     box.exec()
     if box.clickedButton() is later:
-        return True
+        return "queue"
     if box.clickedButton() is now:
-        return False
+        return "now"
+    if sw is not None and box.clickedButton() is sw:
+        return "sweep"
     raise KeyboardInterrupt                                # cancelled: the caller stops
 
 

@@ -237,6 +237,12 @@ class MainWindow(QMainWindow):
         act_thermal_open.triggered.connect(self._open_thermal_result)
         act_et = extract_menu.addAction("Electro-thermal: Losses Again at the Board Temperature...")
         act_et.triggered.connect(self._run_electrothermal)
+        act_sw = extract_menu.addAction("Parameter Sweep (copper, dielectric, parts left out, copper temperature)...")
+        act_sw.setToolTip("An operating point or a board model once per value of one parameter, queued; then all "
+                          "runs side by side")
+        act_sw.triggered.connect(self._parameter_sweep)
+        act_sws = extract_menu.addAction("Parameter Sweep Summary (the runs of a sweep side by side)...")
+        act_sws.triggered.connect(self._sweep_summary)
         act_cmp = extract_menu.addAction("Compare Two Runs (losses, temperatures, R/L, loops, emissions)...")
         act_cmp.setToolTip("Two runs of the same kind side by side: A, B, B - A and the change in %, with a chart")
         act_cmp.triggered.connect(self._compare_runs)
@@ -1327,7 +1333,7 @@ class MainWindow(QMainWindow):
         self._refresh_op_tables()
         self.statusBar().showMessage(f"Placed {dlg.name.text().strip()} ({len(self.model.components)} components)")
 
-    def _board_model(self):
+    def _board_model(self, sweep_only: bool = False):
         """The copper of the operating point as a subcircuit for QSpice (app.board_model)."""
         from .peec_dialog import BoardModelDialog, ask_board_grouping
         if not self.model.stackup:
@@ -1355,11 +1361,20 @@ class MainWindow(QMainWindow):
                                    "Board model for QSpice")
         if not out_dir:
             return
-        from .queue_dialog import ask_queue, queue_path
+        from .queue_dialog import ask_run_mode, queue_path
         try:
-            later = ask_queue(self, "Board model", self.project_root)
+            mode = "sweep" if sweep_only is True else ask_run_mode(self, "Board model", self.project_root, sweep=True)
         except KeyboardInterrupt:
             return
+        if mode == "sweep":
+            from . import sweep
+            s_bm = dlg.settings()
+            board = {"group": group, "compact_only": getattr(s_bm, "compact_only", False)}
+            self._queue_sweep("Board model", "rl", out_dir, lambda v: sweep.build(self.model, s_bm, v, board=board),
+                              {"export_fields": dlg.export_fields(), "field_drives": dlg.field_drives()},
+                              dlg.max_gb_value(), s_bm.copper_temp_c)
+            return
+        later = mode == "queue"
         if later:
             from . import run_queue as rq
             with open(os.path.join(out_dir, "case.json"), "w") as fh:
@@ -1539,6 +1554,103 @@ class MainWindow(QMainWindow):
         font.setFamily("Consolas")
         box.setFont(font)
         box.exec()
+
+    def _parameter_sweep(self):
+        """Extract > Parameter Sweep: the operating point or the board model dialog, then the sweep."""
+        if not self._require_project():
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Parameter sweep")
+        box.setText("Sweep which analysis?")
+        box.setInformativeText(
+            "The analysis is set up in its own dialog as usual (waveforms, grid, frequencies); then you choose the "
+            "parameter and its values, and one run per value goes to the run queue. When the queue has run them, "
+            "the summary puts them side by side (Extract > Parameter Sweep Summary).")
+        b_op = box.addButton("Operating point (losses)", QMessageBox.AcceptRole)
+        b_bm = box.addButton("Board model (R, L, loop inductances)", QMessageBox.ActionRole)
+        box.addButton(QMessageBox.Cancel)
+        box.exec()
+        if box.clickedButton() is b_op:
+            self._run_operating_point(sweep_only=True)
+        elif box.clickedButton() is b_bm:
+            self._board_model(sweep_only=True)
+
+    def _queue_sweep(self, what: str, kind: str, base_dir: str, build, meta: dict, max_gb: float, temp_c: float):
+        """The sweep dialog, then one run folder per variant (the first is base_dir, the board as drawn), each
+        queued, and Sweeps\\<name>\\sweep.json."""
+        import shutil
+        from . import layout, sweep
+        from . import run_queue as rq
+        from .pypeec_gen import pick_n_jobs
+        from .queue_dialog import QueueDialog, queue_path
+        from .sweep_dialog import SweepDialog
+
+        def drop_base():
+            try:
+                if os.path.isdir(base_dir) and not os.listdir(base_dir):
+                    os.rmdir(base_dir)                     # the empty folder made for this run
+            except OSError:
+                pass
+        base_name = os.path.basename(os.path.normpath(base_dir))
+        dlg = SweepDialog(self.model, build, what, base_name, temp_c, max_gb, self)
+        if dlg.exec() != QDialog.Accepted or not dlg.result_runs():
+            drop_base()
+            return
+        info = dlg.info()
+        sdir = sweep.sweep_dir(self.project_root, info["name"])
+        rec = sweep.new_record(os.path.basename(sdir), kind, info["param"], info["target"], info["target_label"])
+        parent = os.path.dirname(os.path.normpath(base_dir))
+        gen_csv = (meta.get("op_generator") or {}).get("csv")
+        runs = dlg.result_runs()
+        for v, case in runs:
+            run_dir = base_dir if v.base else os.path.join(parent, layout.unique_name(parent, f"{base_name}__{v.tag}"))
+            os.makedirs(run_dir, exist_ok=True)
+            if gen_csv and not v.base and os.path.isfile(os.path.join(base_dir, gen_csv)):
+                shutil.copy2(os.path.join(base_dir, gen_csv), os.path.join(run_dir, gen_csv))
+            with open(os.path.join(run_dir, "case.json"), "w") as fh:
+                json.dump({"case": case.to_json(), "n_jobs": pick_n_jobs(case, max_gb), "export_fields": False,
+                           "field_drives": "", **meta, "n_jobs_auto": True,
+                           "sweep": {"dir": sdir, "tag": v.tag, "label": v.label}}, fh)
+            rq.add_job(queue_path(self.project_root), "op", os.path.basename(run_dir), dir=run_dir, max_gb=max_gb,
+                       need_gb=round(0.7 * max_gb, 1), sweep=sdir)
+            rec["runs"].append({"tag": v.tag, "label": v.label, "value": v.value, "run": run_dir})
+        if not any(v.base for v, _c in runs):
+            drop_base()
+        sweep.write_record(sdir, rec)
+        self.statusBar().showMessage(f"Sweep {rec['name']}: {len(runs)} run(s) queued")
+        if QMessageBox.question(
+                self, "Parameter sweep",
+                f"{len(runs)} run(s) of the sweep {rec['name']} are in the run queue.\n\nWhen the queue has run "
+                f"them, the summary is written to\n{sdir}\n(also: Extract > Parameter Sweep Summary).\n\n"
+                f"Open the run queue now (to start it)?") == QMessageBox.Yes:
+            QueueDialog(self.project_root, self).exec()
+
+    def _sweep_summary(self):
+        """The runs of a parameter sweep side by side (app.sweep.summarize), as far as they have finished."""
+        from PySide6.QtWidgets import QApplication
+        from . import sweep
+        from .compare_dialog import CompareResultDialog
+        if not self.project_root:
+            QMessageBox.information(self, "Parameter sweep", "Sweeps belong to a project: open it first.")
+            return
+        found = sweep.list_sweeps(self.project_root)
+        if not found:
+            QMessageBox.information(self, "Parameter sweep", "The project has no parameter sweep yet "
+                                                              "(Extract > Parameter Sweep).")
+            return
+        names = [os.path.basename(d) for d in found]
+        name, ok = QInputDialog.getItem(self, "Parameter sweep summary", "Sweep (newest first):", names, 0, False)
+        if not ok:
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            res = sweep.summarize(found[names.index(name)])
+        except Exception as exc:                   # noqa: BLE001 - shown to the user
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "Parameter sweep", f"The summary failed:\n\n{exc}")
+            return
+        QApplication.restoreOverrideCursor()
+        CompareResultDialog(res, self, title=f"Parameter sweep: {name}").exec()
 
     def _compare_runs(self):
         """Two runs of the same kind side by side (app.compare), written to Compare\\<A>_vs_<B>."""
@@ -1803,7 +1915,7 @@ class MainWindow(QMainWindow):
                                                             pad_layers=[pad_layer]))
         self._refresh_op_tables()
 
-    def _run_operating_point(self):
+    def _run_operating_point(self, sweep_only: bool = False):
         if not self.model.stackup:
             QMessageBox.information(self, "Stackup first", "Set the board stackup (Edit > Board Stackup) first.")
             return
@@ -1836,11 +1948,20 @@ class MainWindow(QMainWindow):
             except OSError:
                 pass
         meta["n_jobs_auto"] = True                         # chosen from memory; may rise after the grid crop
-        from .queue_dialog import ask_queue, queue_path
+        from .queue_dialog import ask_run_mode, queue_path
         try:
-            later = ask_queue(self, "Operating point", self.project_root)
+            mode = "sweep" if sweep_only is True else ask_run_mode(self, "Operating point", self.project_root,
+                                                                    sweep=True)
         except KeyboardInterrupt:
             return
+        if mode == "sweep":
+            from . import sweep
+            s_op, op = dlg.settings(), {"harmonics": dlg._harm}
+            self._queue_sweep("Operating point", "op", out_dir,
+                              lambda v: sweep.build(self.model, s_op, v, op=op), meta, dlg.max_gb_value(),
+                              s_op.copper_temp_c)
+            return
+        later = mode == "queue"
         if later:
             from . import run_queue as rq
             with open(os.path.join(out_dir, "case.json"), "w") as fh:

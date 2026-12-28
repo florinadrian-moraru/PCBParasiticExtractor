@@ -39,6 +39,7 @@ This guide assumes you have never used a field solver. Read section 1–3 once, 
    - 6.11 Board-ready QSpice schematic: the circuit on the board model, written for you
    - 6.12 Conducted emissions (CISPR 25): LISN, EMI receiver and limits
    - 6.13 Compare two runs
+   - 6.14 Parameter sweeps: copper, dielectric, parts left out, copper temperature
 7. [Recipes](#7-recipes)
 8. [Checking that the numbers make sense](#8-checking-that-the-numbers-make-sense)
 9. [Troubleshooting](#9-troubleshooting)
@@ -164,6 +165,7 @@ when a project is needed), open it later with *File > Open Project…*, save wit
   EMI\<run>\           conducted emissions: testbench.cir (the circuit with the LISNs), testbench.qraw,
                       emi.txt, emi_spectrum.png / .csv, emi_limits.json, config.json, run.log
   Compare\<A>_vs_<B>\  comparison of two runs: compare.txt, compare.csv, compare.png, compare.json
+  Sweeps\<name>\      parameter sweep: sweep.json (its runs, in Losses\ or SPICE\), sweep.txt, .csv, .png
   Reports\             PDF reports: <run>.pdf and the files they are made of (<run>_files\)
 ```
 
@@ -255,6 +257,7 @@ highlighted on the board.*
 - the operating point from current waveforms: losses, current density and voltage drop ([§6.5d](#65d-operating-point-losses-current-density-and-voltage-drop-from-current-waveforms)), with *Resume an Interrupted Extraction*, the animation and the PDF report;
 - the board temperature from the losses (Elmer) and the electro-thermal loop ([§6.5e](#65e-board-temperature-from-the-losses-elmer));
 - the run queue ([§6.5f](#65f-run-queue-several-runs-one-after-the-other));
+- *Parameter Sweep* and its summary: an operating point or a board model once per value of one parameter ([§6.14](#614-parameter-sweeps-copper-dielectric-parts-left-out-copper-temperature));
 - *Compare Two Runs*: two runs of the same kind side by side ([§6.13](#613-compare-two-runs));
 - FastHenry, the manual cross-check ([§6.5c](#65c-extract-r-and-l-with-fasthenry-manual-cross-check-every-setting), [§6.6](#66-run-fasthenry));
 - capacitance with Elmer ([§6.7](#67-extract-c-elmer)).
@@ -1663,6 +1666,57 @@ From the command line (in the application's folder): `python -m app.compare <run
 Loops are matched by their names, which name the capacitor bank they close through: when a layout change moves
 the loop to another bank (`via BANK2` becomes `via BANK3`) the two appear as two different loops; compare them
 in `compare.csv`.
+
+### 6.14 Parameter sweeps: copper, dielectric, parts left out, copper temperature
+
+What if the copper were 70 µm instead of 35, the core thinner, or one capacitor of the bank left out? A
+parameter sweep answers that without redrawing the board: the same operating point (or board model) runs once
+per value of one parameter, on a copy of the board with that parameter changed. The board in the application
+is not changed.
+
+**Starting one.** *Extract > Parameter Sweep*, then *Operating point* or *Board model*: its dialog opens as
+usual (waveforms and mapping, grid, frequencies) and its settings are the settings of every run of the sweep.
+The question *Run now / Add to the queue* of those two analyses has a third button, *Parameter sweep...*, that
+does the same. Then the sweep dialog:
+
+| Setting | Meaning |
+|---|---|
+| Parameter | *Copper thickness* (µm), *Dielectric thickness* (mm), *Parts left out*, *Copper temperature* (°C) |
+| Layers | copper: all copper layers, the outer or the inner layers, or one layer; dielectric: one layer or all of them. The present thickness is shown |
+| Values | the values, separated by commas (`35, 70, 105`). A value equal to the board as drawn is left out (that run is there already) |
+| Parts | the parts to leave out: each one on its own (one run per part), or all of them together (one run) |
+| Also run the board as drawn | the reference the other runs are compared with (on by default; its run gets the run name you gave) |
+| Sweep name | the folder `Sweeps\<name>` |
+
+*Review the runs* builds every run and lists its grid, a rough time and the memory; *Queue the runs* puts them in
+the project's run queue ([§6.5f](#65f-run-queue-several-runs-one-after-the-other)), one folder each:
+`Losses\<run>` for the board as drawn and `Losses\<run>__<change>` for the others (`SPICE\` for a board
+model). Start the queue when the computer is free: the runs go one after the other, each when enough memory is
+free, e.g. overnight.
+
+**The summary.** When the queue has run the sweep's runs it writes `Sweeps\<name>\sweep.txt`, `sweep.csv` and
+`sweep.png`; *Extract > Parameter Sweep Summary* shows it (also part way, with the runs that have finished).
+Every run is a column (R1 the board as drawn) with the same rows as *Compare Two Runs* ([§6.13](#613-compare-two-runs)):
+losses per net, layer and part, J, voltage drop and terminal currents for an operating point; the named loops,
+the common-source inductance and the port R and L for a board model. Losses, currents, R and L carry the change
+against R1 in brackets. The chart plots the main figures against the parameter: the total and copper losses, the
+highest J and voltage drop (operating point), the loop inductances and common-source inductance (board model).
+
+What each parameter does to the model:
+- *Copper thickness*: the thickness of the copper of the chosen layers; the copper shapes stay as drawn. With
+  the fast z grid the copper stays one cell high and its resistivity is scaled ([§6.5d](#65d-operating-point-losses-current-density-and-voltage-drop-from-current-waveforms)), so the grid does not grow.
+- *Dielectric thickness*: the copper-to-copper spacing, which sets the inductance of a loop closed through two
+  layers. When the chosen layers differ in thickness now, every run gives them all the same value (the dialog
+  says so).
+- *Parts left out*: the part is not on the board in that run. In an operating point the other parts take its
+  current; in a board model its pins are gone (a bank of three becomes a bank of two).
+- *Copper temperature*: the copper's resistivity, all else the same.
+
+A board model made with the loss run's temperature map (copper resistivity per voxel) is swept with the
+copper temperature of the dialog instead: the map belongs to the grid of the board as drawn.
+
+From the command line (in the application's folder): `python -m app.sweep <project>\Sweeps\<name>` writes the
+summary again.
 
 ## 7. Recipes
 

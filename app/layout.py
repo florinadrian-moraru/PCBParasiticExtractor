@@ -12,6 +12,7 @@ A project is one folder per board (File > New Project):
       Thermal\\<loss run>__<case>\\   board temperature: config.json, run.log, Elmer\\, Results\\
       SPICE\\                subcircuits (.sub)
       Compare\\<A>_vs_<B>\\   comparison of two runs: compare.txt, .csv, .png
+      Sweeps\\<name>\\      parameter sweep: sweep.json (its runs), sweep.txt, .csv, .png
       Reports\\              PDF reports (<run>.pdf) and their figures (<run>_files\\)
 
 Results written before projects existed (an operating-point folder with op\\ and thermal_<case>\\ inside)
@@ -36,6 +37,7 @@ FOLDERS = {                       # kind -> folder name in the project
     "spice": "SPICE",
     "emi": "EMI",
     "compare": "Compare",
+    "sweeps": "Sweeps",
     "reports": "Reports",
 }
 RESULTS = "Results"               # inside a Losses run and a Thermal case
@@ -61,6 +63,8 @@ Thermal\\          board temperature from the losses of a Losses run, one folder
 SPICE\\            subcircuits for QSpice/LTspice (.sub)
 EMI\\              conducted emissions (CISPR 25), one folder per run: testbench.cir (the circuit with the
                   LISNs), testbench.qraw, emi.txt, emi_spectrum.png / .csv, emi_limits.json
+Sweeps\\           parameter sweeps, one folder per sweep: sweep.json (its runs, which are in Losses\\ or
+                  SPICE\\), sweep.txt, sweep.csv, sweep.png (all runs side by side)
 Compare\\          comparisons of two runs of the same kind, one folder per comparison (<A>_vs_<B>):
                   compare.txt, compare.csv, compare.png, compare.json
 Reports\\          PDF reports of Losses runs (<run>.pdf) and the files they are made of (<run>_files\\)

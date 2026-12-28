@@ -122,10 +122,10 @@ class CompareDialog(QDialog):
 
 
 class CompareResultDialog(QDialog):
-    def __init__(self, result: dict, parent=None):
+    def __init__(self, result: dict, parent=None, title: str = ""):
         super().__init__(parent)
         out = result["out_dir"]
-        self.setWindowTitle(f"Comparison: {os.path.basename(out)}")
+        self.setWindowTitle(title or f"Comparison: {os.path.basename(out)}")
         self.resize(1200, 920)
         lay = QVBoxLayout(self)
         if result.get("png") and os.path.isfile(result["png"]):
@@ -139,7 +139,7 @@ class CompareResultDialog(QDialog):
         txt.setReadOnly(True)
         txt.setFont(QFont("Consolas", 9))
         txt.setLineWrapMode(QPlainTextEdit.NoWrap)
-        txt.setPlainText(result["text"] + f"\nWritten to {out} (compare.txt, compare.csv, compare.png)")
+        txt.setPlainText(result["text"] + f"\nWritten to {out}")
         lay.addWidget(txt, 3)
         bb = QDialogButtonBox(QDialogButtonBox.Close)
         bo = bb.addButton("Open the folder", QDialogButtonBox.ActionRole)
