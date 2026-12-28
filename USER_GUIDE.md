@@ -1519,17 +1519,17 @@ test bench is a netlist in a new run folder, `EMI\<schematic>\` in the project (
 **The test bench.** The app takes QSpice's own netlist of the schematic, cuts the supply source out of the
 circuit and lets it feed the circuit through a LISN (line impedance stabilisation network, also called an
 artificial network) in each supply line, the circuit of the book this test follows (Hansen & Barchanski, *EMC
-Simulation of Electronic Systems*, Fig. 2.24 and Ch. 10): 5 ÂµH in the line, 1 ÂµF from its supply side to the
-table, 100 nF from its circuit side to the measurement port, 1 kÎ© there and the receiver's 50 Î©, all grounded
+Simulation of Electronic Systems*, Fig. 2.24 and Ch. 10): 5 µH in the line, 1 µF from its supply side to the
+table, 100 nF from its circuit side to the measurement port, 1 kΩ there and the receiver's 50 Ω, all grounded
 to the metal table. The table is a node of its own (`EMI_TABLE`); the circuit's ground stays node 0, and the
-receiver voltages are taken against the table. The supply's negative side is tied to the table by 1 MÎ©, which
+receiver voltages are taken against the table. The supply's negative side is tied to the table by 1 MΩ, which
 only fixes the DC level.
 
 | Setting | Meaning |
 |---|---|
 | QSpice schematic | the circuit; the last board-ready schematic written is proposed |
 | Supply source | the independent voltage source that supplies the circuit; a DC source on a pin of the board model, or with a series resistance, is proposed |
-| LISN | 5 ÂµH (CISPR 25) or 50 ÂµH (CISPR 16-1-2, the same circuit with the larger inductor) |
+| LISN | 5 µH (CISPR 25) or 50 µH (CISPR 16-1-2, the same circuit with the larger inductor) |
 | Supply return | *through its own LISN* (two LISNs: a circuit grounded remotely in the vehicle) or *grounded at the table* (one LISN, in the positive line: a circuit grounded within 200 mm) |
 | Limits | CISPR 25 class 1 to 5 (5 is the strictest) |
 | Supply wires | the wires from the LISNs to the circuit: 200 mm, 50 mm over the table (CISPR 25), conductor diameter, spacing of the two; each wire's inductance, the mutual inductance, the capacitance to the table and between the wires, from the formulas of round wires over a ground plane, as two lumped sections. Unticked: the LISNs sit at the circuit's pins |
@@ -1548,8 +1548,11 @@ detrended so that its two ends meet, and transformed once. For each receiver fre
 MHz, every 60 kHz above) the spectrum is weighted by a Gaussian filter of the band's 6 dB bandwidth (9 kHz below
 30 MHz, 120 kHz above) and transformed back: the receiver's IF envelope over the record. The **peak** detector
 is its largest value, the **average** detector its mean, over the part of the record that the record's ends do
-not reach through the filter. The reading is calibrated like a receiver's: a sine of amplitude A reads A/âˆš2.
-Quasi-peak is not computed: it lies between peak and average, so a peak reading under the peak limit passes it.
+not reach through the filter. The reading is calibrated like a receiver's: a sine of amplitude A reads A/√2.
+The **quasi-peak** detector (CISPR 16-1-1) follows the envelope: it charges with 1 ms while the envelope is
+above it and discharges with 160 ms (550 ms above 30 MHz), and a critically damped meter of 160 ms (100 ms)
+reads its output. The record is the steady state, so it is taken as repeating: the detector's periodic state
+is solved for directly, without simulating the half second the detector needs to settle.
 For a signal that repeats faster than the bandwidth (a converter switching at 100 kHz, below 30 MHz) all three
 detectors read the same, as the harmonics of the switching frequency; above 30 MHz (120 kHz) the same converter
 is a pulsed signal for the receiver and the peak reads higher than the average, as in a real test.
@@ -1557,14 +1560,17 @@ is a pulsed signal for the receiver and the peak reads higher than the average, 
 **Limits.** CISPR 25's average limits of the book's Table 10.1 (after Adamczyk, 2018): LW 0.15 to 0.30 MHz, MW
 0.53 to 1.8 MHz, SW 5.9 to 6.2 MHz, CB 26 to 28 MHz, VHF I 30 to 54 MHz, TV I 41 to 88 MHz, VHF II 68 to 87
 MHz and FM 76 to 108 MHz, for classes 1 to 5; the peak limits are 20 dB above them (checked for class 5 against
-the published peak limits of LW, MW, CB and FM). **Check them against your copy of the standard or the
-customer's specification**: they are written to `emi_limits.json` in the run folder; after you edit that file
-the run can be evaluated again without simulating (`python -m app.emi <run>\config.json --evaluate` in the
-application's folder).
+the published peak limits of LW, MW, CB and FM). No quasi-peak limits are given: I could not check them against a
+published table, so they are left for you to enter (`"qp"` of each band in `emi_limits.json`). A band passes
+CISPR 25 when it is under the average limit and under the peak or the quasi-peak limit; when a band is over the
+peak limit but under the average limit and has no quasi-peak limit, the summary says so. **Check the limits
+against your copy of the standard or the customer's specification**: they are written to `emi_limits.json` in
+the run folder; after you edit that file the run can be evaluated again without simulating
+(`python -m app.emi <run>\config.json --evaluate` in the application's folder).
 
-**The result.** A window with the spectra of both lines (peak and average, dBÂµV) against the limit lines, and a
-table per band and detector: the highest level, where, the limit and the margin (limit minus level: negative is
-over the limit), and the smallest margin of all. The run folder keeps it: `emi_spectrum.png`,
+**The result.** A window with the spectra of both lines (peak, quasi-peak and average, dBµV) against the limit
+lines, and a table per band and detector: the highest level, where, the limit and the margin (limit minus level:
+negative is over the limit), the band's verdict, and the smallest margin of all. The run folder keeps it: `emi_spectrum.png`,
 `emi_spectrum.csv` (every receiver frequency), `emi.txt`, `emi_result.json`, and the test bench with its
 waveforms (`testbench.cir`, `.qraw`: open the `.cir` in QSpice to look at the LISN voltages, `V(EMI_P_RX)` and
 `V(EMI_N_RX)` against `V(EMI_TABLE)`).
@@ -1583,6 +1589,19 @@ differs by 2.3 dB; a record taken during its soft start differs by 5.9 dB.
 How the app was checked:
 - The receiver alone: a sine reads its rms value to 0.01 dB, the filter is 6.02 dB down at ±4.5 kHz, and a
   100 kHz pulse train reads its Fourier harmonics below 30 MHz with peak and average equal.
+- The quasi-peak against the pulse response of CISPR 16-1-1 (impulses of 0.316 µVs below 30 MHz and
+  0.044 µVs above, which a receiver must read as 66 dBµV at 100 Hz):
+
+  | Repetition | Band B (9 kHz): app, standard | Band C (120 kHz): app, standard |
+  |---|---|---|
+  | 100 Hz (absolute) | 66.6 dBµV, 66 ±1.5 | 65.9 dBµV, 66 ±1.5 |
+  | 1000 Hz | +4.6 dB, +4.5 ±1.0 | +8.6 dB, +8.0 ±1.0 |
+  | 20 Hz | -7.5 dB, -6.5 ±1.0 | -10.6 dB, -9.0 ±1.0 |
+  | 10 Hz | -12.0 dB, -10.0 ±1.5 | -16.0 dB, -14.0 ±1.5 |
+
+  At 1 kHz and more, which is where a converter's emission repeats, it is within the standard's tolerance. At
+  20 Hz and less the detector with the standard's nominal time constants reads 1 to 2 dB low (the same with the
+  detector alone, so it is the textbook detector, not the filter): slow bursts would read a little optimistic.
 - The demonstration buck (12 V to 5 V, 100 kHz, an input filter of 47 µH and 27 µF), two LISNs, no wires, no
   capacitance to the table. Without the board model the LISN reads -1 dBµV at 200 kHz and -49 dBµV at 1 MHz:
   the filter's attenuation, as a hand estimate gives. On the compact board model it reads a flat comb of
@@ -1596,8 +1615,8 @@ How the app was checked:
 
 **Limits of the model.** The common-mode path is only what you enter as capacitance to the table. The board
 model is lumped, for up to about 200 MHz (6.10b). The LISN is the standard's ideal circuit (a real one departs
-from it above 108 MHz). The supply wires are two lumped sections. Quasi-peak is not computed. The limits must be
-checked against the standard you test to.
+from it above 108 MHz). The supply wires are two lumped sections. The quasi-peak reads 1 to 2 dB low for
+repetition rates of 20 Hz and less (above). The limits must be checked against the standard you test to.
 
 ## 7. Recipes
 

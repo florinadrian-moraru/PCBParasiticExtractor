@@ -20,7 +20,8 @@ and for each receiver frequency the spectrum is weighted by a Gaussian IF filter
 (9 kHz below 30 MHz, 120 kHz above) and transformed back: the IF envelope over the record. The peak detector is
 its maximum, the average detector its mean, over the part of the record not reached by the record's ends through
 the filter. Calibrated so that a sine of amplitude A reads A / sqrt(2) (the rms value), as receivers do.
-Quasi-peak is not computed: it lies between the two, and a peak reading under the peak limit passes it.
+The quasi-peak detector (charge 1 ms, discharge 160 / 550 ms, meter 160 / 100 ms) runs on the same envelope, the
+record taken as repeating (its periodic steady state is solved for).
 """
 from __future__ import annotations
 
@@ -44,6 +45,8 @@ LISN_C_SUPPLY, LISN_C_OUT, LISN_R_DIS, R_RX = 1e-6, 100e-9, 1e3, 50.0
 
 # CISPR 16 receiver bands used here: (name, f from, f to, 6 dB bandwidth, frequency step)
 RX_BANDS = [("B", 150e3, 30e6, 9e3, 4.5e3), ("C", 30e6, 108e6, 120e3, 60e3)]
+# quasi-peak detector (CISPR 16-1-1): charge and discharge time constants per band
+QP_TAU = {"B": (1e-3, 160e-3, 160e-3), "C": (1e-3, 550e-3, 100e-3)}   # charge, discharge, meter
 
 # CISPR 25 conducted emission limits, voltage method, average detector, classes 1-5, dBuV
 # (Hansen & Barchanski Table 10.1, after Adamczyk 2018). The peak limits are 20 dB above (class 5 checked
@@ -71,9 +74,13 @@ def progress(f: float, text: str):
 
 
 def limits_table(cls: int) -> list:
-    """[{band, f1, f2, av, pk}] for class 1-5."""
-    return [{"band": n, "f1": a, "f2": b, "av": float(v[cls - 1]), "pk": float(v[cls - 1]) + PEAK_ABOVE_AV}
-            for n, a, b, v in LIMIT_BANDS]
+    """[{band, f1, f2, av, pk, qp}] for class 1-5; qp None: enter the quasi-peak limits from the standard in the
+    run's emi_limits.json to have them checked."""
+    return [{"band": n, "f1": a, "f2": b, "av": float(v[cls - 1]), "pk": float(v[cls - 1]) + PEAK_ABOVE_AV,
+             "qp": None} for n, a, b, v in LIMIT_BANDS]
+
+
+DET_NAME = {"pk": "peak", "qp": "quasi-peak", "av": "average"}
 
 
 # ---------------------------------------------------------------- the circuit's netlist
@@ -310,9 +317,46 @@ def uniform(t: np.ndarray, v: np.ndarray, t0: float, t1: float, dt: float):
     return tu, vu - ramp
 
 
-def receiver(vu: np.ndarray, dt: float, band: tuple, spec: np.ndarray = None):
-    """(f, peak, average) in V rms for one receiver band (name, f1, f2, rbw, step). vu: uniform record."""
-    _name, f1, f2, rbw, step = band
+def quasi_peak(env: np.ndarray, ts: float, tau_c: float, tau_d: float, tau_m: float, iters: int = 12) -> np.ndarray:
+    """Quasi-peak readings of envelopes (rows, sampled every ts) that repeat: the record is the steady state and
+    is taken as repeating. The detector charges with tau_c while the envelope is above its output and discharges
+    with tau_d otherwise; its periodic steady state is found as the fixed point of one pass over the record
+    (secant iteration from the average and the peak). The meter, a critically damped instrument 1 / (1 + s tau_m)^2,
+    is applied to that periodic output in the frequency domain; the reading is its maximum."""
+    ac, ad = math.exp(-ts / tau_c), math.exp(-ts / tau_d)
+
+    n = env.shape[1]
+
+    def one_pass(y0, keep=False):
+        y = y0.copy()
+        out = np.empty_like(env) if keep else None
+        for k in range(n):
+            e = env[:, k]
+            y = np.where(e > y, e + (y - e) * ac, y * ad)
+            if keep:
+                out[:, k] = y
+        return y, out
+    lo, hi = env.mean(axis=1), env.max(axis=1)
+    glo, ghi = one_pass(lo)[0] - lo, one_pass(hi)[0] - hi
+    x = hi
+    for _ in range(iters):
+        den = ghi - glo
+        x = np.where(np.abs(den) > 1e-30, hi - ghi * (hi - lo) / np.where(den == 0, 1, den), hi)
+        x = np.clip(x, 0, env.max(axis=1))
+        g = one_pass(x)[0] - x
+        if np.all(np.abs(g) <= 1e-6 * np.maximum(env.max(axis=1), 1e-30)):
+            break
+        lo, glo, hi, ghi = hi, ghi, x, g
+    _y, ys = one_pass(x, keep=True)
+    f = np.fft.rfftfreq(n, ts)
+    meter = np.fft.irfft(np.fft.rfft(ys, axis=1) / (1 + 2j * math.pi * f * tau_m) ** 2, n, axis=1)
+    return meter.max(axis=1)
+
+
+def receiver(vu: np.ndarray, dt: float, band: tuple, spec: np.ndarray = None, qp: bool = True):
+    """(f, peak, average, quasi-peak) in V rms for one receiver band (name, f1, f2, rbw, step). vu: uniform
+    record; quasi-peak None when qp is False."""
+    name, f1, f2, rbw, step = band
     n = len(vu)
     T = n * dt
     if spec is None:
@@ -330,7 +374,8 @@ def receiver(vu: np.ndarray, dt: float, band: tuple, spec: np.ndarray = None):
     tt = np.arange(npad) * T / npad
     valid = (tt >= edge) & (tt <= T - edge)
     freqs = np.arange(f1, f2 + step / 2, step)
-    pk, av = np.zeros(len(freqs)), np.zeros(len(freqs))
+    pk, av, qv = np.zeros(len(freqs)), np.zeros(len(freqs)), np.zeros(len(freqs))
+    tau_c, tau_d, tau_m = QP_TAU[name]
     offs = np.arange(-half, half + 1)
     chunk = max(1, int(4e6 // npad))
     for c0 in range(0, len(freqs), chunk):
@@ -345,24 +390,29 @@ def receiver(vu: np.ndarray, dt: float, band: tuple, spec: np.ndarray = None):
         env = np.abs(np.fft.ifft(buf, axis=1)) * npad * (2.0 / n) / math.sqrt(2)
         pk[c0:c0 + chunk] = env[:, valid].max(axis=1)
         av[c0:c0 + chunk] = env[:, valid].mean(axis=1)
-    return freqs, pk, av
+        if qp:
+            qv[c0:c0 + chunk] = quasi_peak(env[:, valid], T / npad, tau_c, tau_d, tau_m)
+    return freqs, pk, av, (qv if qp else None)
 
 
 def dbuv(v: np.ndarray) -> np.ndarray:
     return 20 * np.log10(np.maximum(v, 1e-12) / 1e-6)
 
 
-def spectrum(t: np.ndarray, v: np.ndarray, t0: float, t1: float, dt: float = 1e-9) -> dict:
-    """{f, pk, av} (dBuV) over 150 kHz - 108 MHz."""
+def spectrum(t: np.ndarray, v: np.ndarray, t0: float, t1: float, dt: float = 1e-9, qp: bool = True) -> dict:
+    """{f, pk, av, qp} (dBuV) over 150 kHz - 108 MHz."""
     _tu, vu = uniform(t, v, t0, t1, dt)
     spec = np.fft.rfft(vu)
-    fs, pks, avs = [], [], []
+    fs, pks, avs, qps = [], [], [], []
     for band in RX_BANDS:
-        f, pk, av = receiver(vu, dt, band, spec)
+        f, pk, av, qv = receiver(vu, dt, band, spec, qp=qp)
         if fs:                                          # the band edge: the lower band's point is kept
-            f, pk, av = f[1:], pk[1:], av[1:]
-        fs.append(f), pks.append(pk), avs.append(av)
-    return {"f": np.concatenate(fs), "pk": dbuv(np.concatenate(pks)), "av": dbuv(np.concatenate(avs))}
+            f, pk, av, qv = f[1:], pk[1:], av[1:], (qv[1:] if qp else None)
+        fs.append(f), pks.append(pk), avs.append(av), qps.append(qv)
+    out = {"f": np.concatenate(fs), "pk": dbuv(np.concatenate(pks)), "av": dbuv(np.concatenate(avs))}
+    if qp:
+        out["qp"] = dbuv(np.concatenate(qps))
+    return out
 
 
 def steady_check(t: np.ndarray, v: np.ndarray, limits: list):
@@ -372,7 +422,7 @@ def steady_check(t: np.ndarray, v: np.ndarray, limits: list):
     if t1 - t0 < 0.8e-3:
         return None
     tm = (t0 + t1) / 2
-    a, b = spectrum(t, v, t0, tm), spectrum(t, v, tm, t1)
+    a, b = spectrum(t, v, t0, tm, qp=False), spectrum(t, v, tm, t1, qp=False)
     worst = (0.0, "")
     for ra, rb in zip(margins(a, limits), margins(b, limits)):
         for det in ("pk", "av"):
@@ -393,10 +443,18 @@ def margins(sp: dict, limits: list) -> list:
         if not sel.any():
             continue
         row = {"band": lb["band"], "f1": lb["f1"], "f2": lb["f2"]}
-        for det in ("pk", "av"):
+        for det in ("pk", "qp", "av"):
+            if det not in sp:
+                continue
+            lim = lb.get(det)
             i = np.argmax(np.where(sel, sp[det], -1e9))
-            row[det] = {"level": float(sp[det][i]), "f": float(sp["f"][i]), "limit": lb[det],
-                        "margin": lb[det] - float(sp[det][i])}
+            row[det] = {"level": float(sp[det][i]), "f": float(sp["f"][i]), "limit": lim,
+                        "margin": None if lim is None else lim - float(sp[det][i])}
+        # CISPR 25: the average limit, and the peak or the quasi-peak limit
+        av_ok = row["av"]["margin"] >= 0
+        pk_ok = row["pk"]["margin"] >= 0
+        qp_ok = "qp" in row and row["qp"]["margin"] is not None and row["qp"]["margin"] >= 0
+        row["ok"] = av_ok and (pk_ok or qp_ok)
         out.append(row)
     return out
 
@@ -413,21 +471,28 @@ def plot(path: str, spectra: dict, limits: list, title: str):
         sp = spectra[ln]
         f = sp["f"] / 1e6
         ax.semilogx(f, sp["av"], color="#e8a33d", lw=0.9, label="average", zorder=2)
-        ax.semilogx(f, sp["pk"], color="#2a5db0", lw=0.9, label="peak", zorder=3)
+        if "qp" in sp:
+            ax.semilogx(f, sp["qp"], color="#3a9e6f", lw=0.9, label="quasi-peak", zorder=3)
+        ax.semilogx(f, sp["pk"], color="#2a5db0", lw=0.9, label="peak", zorder=4)
         for i, lb in enumerate(limits):
             x = [lb["f1"] / 1e6, lb["f2"] / 1e6]
-            ax.plot(x, [lb["pk"]] * 2, color="#222222", lw=1.8, label="peak limit" if i == 0 else None, zorder=4)
+            ax.plot(x, [lb["pk"]] * 2, color="#222222", lw=1.8, label="peak limit" if i == 0 else None, zorder=5)
             ax.plot(x, [lb["av"]] * 2, color="#222222", lw=1.8, ls="--", label="average limit" if i == 0 else None,
-                    zorder=4)
+                    zorder=5)
+            if lb.get("qp") is not None:
+                ax.plot(x, [lb["qp"]] * 2, color="#222222", lw=1.8, ls=":",
+                        label="quasi-peak limit" if "quasi-peak limit" not in ax.get_legend_handles_labels()[1]
+                        else None, zorder=5)
         lo = min(np.min(sp["av"]), min(lb["av"] for lb in limits)) - 10
         hi = max(np.max(sp["pk"]), max(lb["pk"] for lb in limits)) + 10
         ax.set_ylim(max(lo, -20), hi)
         ax.set_ylabel(f"{ln} line (dB\u00b5V)")
         ax.grid(True, which="both", color="#dddddd", lw=0.5)
         hs, ls_ = ax.get_legend_handles_labels()
-        order = [ls_.index(n) for n in ("peak", "average", "peak limit", "average limit")]
+        order = [ls_.index(n) for n in ("peak", "quasi-peak", "average", "peak limit", "quasi-peak limit",
+                                         "average limit") if n in ls_]
         ax.legend([hs[i] for i in order], [ls_[i] for i in order], loc="lower right", bbox_to_anchor=(1.0, 1.0),
-                  fontsize=8, frameon=False, ncol=4, borderaxespad=0.2)
+                  fontsize=8, frameon=False, ncol=len(order), borderaxespad=0.2)
     axs[-1, 0].set_xlabel("frequency (MHz)")
     axs[-1, 0].set_xlim(0.15, 108)
     ticks = [0.15, 0.2, 0.3, 0.5, 1, 2, 3, 5, 10, 20, 30, 50, 100]
@@ -443,11 +508,11 @@ def plot(path: str, spectra: dict, limits: list, title: str):
 def write_csv(path: str, spectra: dict):
     lines = list(spectra)
     f = spectra[lines[0]]["f"]
+    dets = [d for d in ("pk", "qp", "av") if d in spectra[lines[0]]]
     with open(path, "w", encoding="utf-8") as fh:
-        fh.write("f_Hz," + ",".join(f"{ln}_peak_dBuV,{ln}_average_dBuV" for ln in lines) + "\n")
+        fh.write("f_Hz," + ",".join(f"{ln}_{DET_NAME[d]}_dBuV" for ln in lines for d in dets) + "\n")
         for i in range(len(f)):
-            fh.write(f"{f[i]:.0f}," + ",".join(f"{spectra[ln]['pk'][i]:.2f},{spectra[ln]['av'][i]:.2f}"
-                                               for ln in lines) + "\n")
+            fh.write(f"{f[i]:.0f}," + ",".join(f"{spectra[ln][d][i]:.2f}" for ln in lines for d in dets) + "\n")
 
 
 def summary_text(cfg: dict, spectra: dict, limits: list, notes: list, sim_s: float) -> str:
@@ -459,29 +524,41 @@ def summary_text(cfg: dict, spectra: dict, limits: list, notes: list, sim_s: flo
               else "in the positive line (return grounded at the table)"),
            f"Record: {o['tstart'] * 1e3:g} to {o['tstop'] * 1e3:g} ms, max. step {o['maxstep'] * 1e9:g} ns; "
            f"QSpice {sim_s:.0f} s", ""]
-    worst = None
+    worst, all_ok, qp_missing = None, True, False
     for ln, sp in spectra.items():
-        out.append(f"{ln} line                      peak (dBuV)                 average (dBuV)")
-        out.append("  band     MHz            level  at MHz  limit  margin    level  at MHz  limit  margin")
+        dets = [d for d in ("pk", "qp", "av") if d in sp]
+        out.append(f"{ln} line (dBuV: level at MHz, limit, margin)")
+        out.append(f"  {'band':<7} {'MHz':<13} " + "".join(f"{DET_NAME[d]:<32}" for d in dets) + "verdict")
         for r in margins(sp, limits):
             cells = []
-            for det in ("pk", "av"):
+            for det in dets:
                 d = r[det]
-                cells.append(f"{d['level']:7.1f} {d['f'] / 1e6:7.2f} {d['limit']:6.0f} {d['margin']:7.1f}")
-                if worst is None or d["margin"] < worst[0]:
+                lim = "     -" if d["limit"] is None else f"{d['limit']:6.0f}"
+                mar = "      -" if d["margin"] is None else f"{d['margin']:7.1f}"
+                cells.append(f"{d['level']:7.1f} {d['f'] / 1e6:7.2f} {lim} {mar}  ")
+                if d["margin"] is not None and det != "qp" and (worst is None or d["margin"] < worst[0]):
                     worst = (d["margin"], ln, r["band"], det, d["f"])
-            out.append(f"  {r['band']:<7} {r['f1'] / 1e6:6.2f}-{r['f2'] / 1e6:<6.2f} " + "  ".join(cells))
+            if not r["ok"]:
+                all_ok = False
+                if r["av"]["margin"] >= 0 and r["pk"]["margin"] < 0 and r.get("qp", {}).get("limit") is None:
+                    qp_missing = True
+            out.append(f"  {r['band']:<7} {r['f1'] / 1e6:6.2f}-{r['f2'] / 1e6:<6.2f} " + "".join(cells)
+                       + ("pass" if r["ok"] else "FAIL"))
         out.append("")
     if worst:
-        verdict = "passes" if worst[0] >= 0 else "fails"
-        out.append(f"The simulated circuit {verdict} class {cfg['class']}: smallest margin {worst[0]:.1f} dB "
-                   f"({worst[1]} line, {worst[2]}, {'peak' if worst[3] == 'pk' else 'average'} detector, "
+        out.append(f"The simulated circuit {'passes' if all_ok else 'fails'} class {cfg['class']} (CISPR 25: the "
+                   f"average limit, and the peak or the quasi-peak limit). Smallest peak / average margin "
+                   f"{worst[0]:.1f} dB ({worst[1]} line, {worst[2]}, {DET_NAME[worst[3]]} detector, "
                    f"{worst[4] / 1e6:.2f} MHz). Margin = limit - level: negative is over the limit.")
+        if qp_missing:
+            out.append("Over the peak limit but under the average limit somewhere: the quasi-peak limit decides "
+                       "there. Enter the quasi-peak limits of the standard in emi_limits.json (\"qp\") and "
+                       "evaluate again.")
     out += ["", "Notes:",
-            "- Receiver: CISPR 16 time-domain, 9 kHz below 30 MHz, 120 kHz above; peak and average detectors "
-            "(quasi-peak lies between them: under the peak limit it passes).",
-            "- Limits: CISPR 25 average limits after Hansen & Barchanski Table 10.1, peak = average + 20 dB. Check "
-            "them against your copy of the standard (emi_limits.json).",
+            "- Receiver: CISPR 16 time-domain, 9 kHz below 30 MHz, 120 kHz above; peak, quasi-peak (charge 1 ms, "
+            "discharge 160 / 550 ms, meter 160 / 100 ms; the record taken as repeating) and average detectors.",
+            "- Limits: CISPR 25 average limits after Hansen & Barchanski Table 10.1, peak = average + 20 dB; no "
+            "quasi-peak limits unless entered. Check them against your copy of the standard (emi_limits.json).",
             "- The record must be the circuit's steady state: start it after the soft start has settled.",
             "- The common-mode path needs the circuit's capacitance to the table (heat sink, case, cable "
             "screens): without it only the differential-mode noise is seen."]

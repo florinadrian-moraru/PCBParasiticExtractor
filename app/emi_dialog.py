@@ -38,7 +38,7 @@ class EmiDialog(QDialog):
             "Simulates the CISPR 25 conducted emission test of a QSpice circuit: the supply source feeds the circuit "
             "through a LISN in each supply line (5 \u00b5H, 1 \u00b5F, 100 nF, 1 k\u03a9 and the receiver's 50 \u03a9, "
             "grounded to the metal table), QSpice runs the transient, and an EMI receiver (CISPR 16, 9 kHz / "
-            "120 kHz, peak and average detectors) reads the LISN voltages from 150 kHz to 108 MHz against the "
+            "120 kHz, peak, quasi-peak and average detectors) reads the LISN voltages from 150 kHz to 108 MHz against the "
             "limits. Use the board-ready schematic (with the copper capacitance) to see what the board adds. "
             "Your schematic is not changed: the test bench is a netlist in a new run folder.")
         intro.setWordWrap(True)
