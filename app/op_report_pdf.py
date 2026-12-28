@@ -42,6 +42,7 @@ SECTIONS = [
     ("current_density", "Current density hot spots"),
     ("voltage", "Terminal voltages and resistive drop"),
     ("components", "Components (currents, losses)"),
+    ("loops", "Loop inductances: hot loop, gate loops, common source (the project's newest board model run)"),
     ("thermal", "Board temperature (thermal cases found in the folder)"),
     ("comparison", "Comparison with other result folders"),
     ("checks", "Accuracy checks and solver notes"),
@@ -142,12 +143,24 @@ def load_result(folder: str) -> dict:
         refcheck = ref_check.check(rterms, case.get("components", []), ref_check.solved_currents(s), solved=True)
     except Exception:                                   # noqa: BLE001 - the report goes on without it
         refcheck = [tuple(it) for it in s.get("reference_check", [])]
+    loops_d = None
+    try:
+        from . import loops
+        root = os.path.dirname(os.path.dirname(os.path.abspath(folder)))
+        brun = loops.newest_board_run(root) if os.path.isfile(os.path.join(root, "project.json")) else ""
+        if brun:
+            bcase, bf, bm = loops.from_run(brun)
+            loops_d = dict(run=os.path.basename(os.path.normpath(brun)), case=bcase,
+                           r=loops.compute(bcase, bf, bm, loops.suggest(bcase)),
+                           when=time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(os.path.join(brun, "Zc.mat")))))
+    except Exception as exc:                            # noqa: BLE001 - the report goes on without it
+        loops_d = dict(error=f"{type(exc).__name__}: {exc}")
     return dict(
         folder=folder, name=os.path.basename(os.path.normpath(folder)), s=s, case=case, meta=c, rows=rows,
         total=total, comp_total=s.get("component_loss_W", 0.0) * 1e3, fed=s["input_power_W"] * 1e3,
         comp_block=s.get("component_block_loss_W", s.get("component_loss_W", 0.0)) * 1e3,
         bal_solver="component_block_loss_W" in s,
-        driven=driven, refs=refs, label=label, terms=terms, refcheck=refcheck, single=single, i_rms=i_rms, ir_drop=ir_drop,
+        driven=driven, refs=refs, label=label, terms=terms, refcheck=refcheck, loops=loops_d, single=single, i_rms=i_rms, ir_drop=ir_drop,
         R_eff=(total / i_rms ** 2) if (single and i_rms) else None, layers=layers, prof=prof, comps=comps,
         temp=float(s.get("copper_temp_c", case.get("copper_temp_c", 20.0))),
         rho=float(s.get("rho_cu", case.get("rho_cu", RHO20))), cell=case["grid"]["dx_mm"],
@@ -644,6 +657,9 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
                    + "</table><p class='small'>Voltages are relative to the 0 V reference and include the partial "
                    "inductance of the copper, which depends on the return path"
                    + (f". The resistive part is {d['ir_drop']:.3g} mV rms" if d["ir_drop"] is not None else "") + ".</p>")
+    # ---- loop inductances (board model run of the project)
+    if "loops" in on:
+        out.append(loops_html(d.get("loops")))
     # ---- components
     if "components" in on and d["comps"]:
         keys = list(d["comps"][0].keys())
@@ -836,6 +852,39 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
                    + "</table></div>")
     return ("<!DOCTYPE html><html><head><meta charset='utf-8'><title>" + _e(title) + "</title><style>" + CSS
             + "</style></head><body>" + "\n".join(out) + "</body></html>")
+
+
+def loops_html(ld) -> str:
+    """The 'Loop inductances' section from app.loops (the project's newest board model run)."""
+    from . import loops
+    h = "<div class='keep'><h2>Loop inductances</h2>"
+    if not ld:
+        return (h + "<p>No board model run in the project. <i>SPICE &gt; Board Model for QSpice</i> gives the hot loop, "
+                "the gate loops and the common-source inductance ('Compact model only' is enough for them).</p></div>")
+    if "error" in ld:
+        return h + f"<p>Not computed: {_e(ld['error'])}</p></div>"
+    r, f = ld["r"], ld["r"]["freqs"]
+    fh, fl = max(f), min(f)
+    rows = r["loops"] + r["parallel"]
+    body = "".join(
+        f"<tr><td>{_e(x['name'])}</td><td class='n'>{loops._at(x['L'], f, fh) * 1e9:.3f}</td>"
+        f"<td class='n'>{loops._at(x['L'], f, fl) * 1e9:.3f}</td><td class='n'>{loops._at(x['R'], f, fl) * 1e3:.3f}</td>"
+        f"<td class='small'>{_e(x.get('about', ''))}</td></tr>" for x in rows)
+    body += "".join(
+        f"<tr><td>Common-source inductance {_e(c['switch'])}</td><td class='n'>{loops._at(c['M'], f, fh) * 1e9:.3f}</td>"
+        f"<td class='n'>{loops._at(c['M'], f, fl) * 1e9:.3f}</td><td></td><td class='small'>mutual of "
+        f"{_e(c['gate'])} and {_e(c['power'])}</td></tr>" for c in r["common_source"])
+    miss = "" if any(x["kind"] == "gate" for x in r["loops"]) else f"<p class='small'>{_e(loops.missing_text(ld['case']))}</p>"
+    return (h + f"<p>From the board model run <code>{_e(ld['run'])}</code> ({ld['when']}; its own grid and settings, not "
+            f"necessarily this run's). Copper only: the parts' own inductance (a capacitor's ESL, a switch package) is "
+            f"not in them. L at {fh:.3g} Hz is what a switching edge sees.</p>"
+            + (f"<table><tr><th>Loop</th><th class='n'>L (nH) at {fh:.3g} Hz</th><th class='n'>L (nH) at {fl:.3g} Hz</th>"
+               f"<th class='n'>R (m&Omega;) at {fl:.3g} Hz</th><th>Path (copper from &rarr; to | ...)</th></tr>{body}</table>"
+               if rows else "<p>No half bridge (two switches with the source of one on the drain net of the other, and "
+               "capacitors across them) was found among the board model's pins.</p>")
+            + miss + "<p class='small'>Common-source inductance: the mutual inductance of a switch's commutation loop and "
+            "its gate loop, both in the conducting direction; positive when they share the source copper. "
+            "L<sub>cs</sub>&middot;di/dt is the voltage the power loop induces in the gate loop against the drive.</p></div>")
 
 
 def omitted_note(s: dict) -> str:

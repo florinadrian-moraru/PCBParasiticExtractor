@@ -151,6 +151,16 @@ def main() -> int:
                 bm = write_board(case, freqs, mats, a.case_dir, os.path.basename(os.path.normpath(a.case_dir)))
                 result.update(board_lib=os.path.basename(bm["lib"]), board_warnings=bm["warnings"])
                 print(f"PEEC-RUN : board model {bm['lib']}", flush=True)
+                try:                                                      # named loop inductances
+                    from .loops import report_lines, write as write_loops
+                    cj = case.to_json()
+                    lr = write_loops(a.case_dir, cj, freqs, mats)
+                    with open(os.path.join(a.case_dir, "board_pins.txt"), "a") as fh:
+                        fh.write("\n" + "\n".join(report_lines(lr, cj)) + "\n")
+                    result.update(loops_nH=[[x["name"], round(float(x["L"][-1]) * 1e9, 4)]
+                                            for x in lr["loops"] + lr["parallel"]])
+                except Exception as exc:                                  # noqa: BLE001 - the model is written
+                    result.update(loops_error=f"{type(exc).__name__}: {exc}")
             except Exception as exc:                                      # noqa: BLE001 - Zc.mat is kept
                 result.update(board_error=f"{type(exc).__name__}: {exc}")
                 print(f"PEEC-RUN : board model not written: {exc}", flush=True)

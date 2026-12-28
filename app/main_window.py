@@ -268,6 +268,8 @@ class MainWindow(QMainWindow):
         act_board.triggered.connect(self._board_model)
         act_bsch = spice_menu.addAction("Board-Ready QSpice Schematic (the circuit on the board model)...")
         act_bsch.triggered.connect(self._board_schematic)
+        act_loops = spice_menu.addAction("Loop Inductances of a Board Model (hot loop, gate loops)...")
+        act_loops.triggered.connect(self._loop_inductances)
 
         help_menu = m.addMenu("&Help")
         act_guide = help_menu.addAction("User Guide")
@@ -1367,13 +1369,47 @@ class MainWindow(QMainWindow):
         sym = os.path.splitext(os.path.join(out_dir, res.get("board_lib", "?")))[0] + ".qsym"
         csym = os.path.splitext(sym)[0] + "_compact.qsym"
         only = str(res.get("board_lib", "")).endswith("_compact.lib")
+        try:
+            with open(os.path.join(out_dir, "loops.txt")) as fh:
+                loops_txt = fh.read().strip() + "\n\n"
+        except OSError:
+            loops_txt = ""
         box.setText(f"Subcircuit{' (compact version only)' if only else ''}: "
                     f"{os.path.join(out_dir, res.get('board_lib', '?'))}\n"
                     + (f"QSpice symbol: {sym}\n" if os.path.isfile(sym) else "")
                     + (f"Compact version (fast, for converter simulation): {csym}\n" if os.path.isfile(csym) else "")
-                    + "\n"
+                    + "\n" + loops_txt
                     + "\n".join(pins.splitlines()[:24]))
         box.setDetailedText(pins)
+        font = box.font()
+        font.setFamily("Consolas")
+        box.setFont(font)
+        box.exec()
+
+    def _loop_inductances(self):
+        """Named loop inductances (app.loops) of a finished board model run."""
+        from . import loops
+        start = loops.newest_board_run(self.project_root)
+        run = QFileDialog.getExistingDirectory(self, "Board model run folder", start or self.project_root or "")
+        if not run:
+            return
+        try:
+            case, freqs, mats = loops.from_run(run)
+            r = loops.compute(case, freqs, mats, loops.suggest(case))
+        except Exception as exc:                                  # noqa: BLE001 - shown to the user
+            QMessageBox.critical(self, "Loop inductances", str(exc))
+            return
+        text = "\n".join(loops.report_lines(r, case))
+        written = ""
+        if not os.path.exists(os.path.join(run, "loops.txt")):           # a run from before: keep them with it
+            try:
+                loops.write(run, case, freqs, mats)
+                written = "\n\nWritten to loops.txt, loops.csv (per frequency) and loops.json in the run folder."
+            except OSError:
+                pass
+        box = QMessageBox(self)
+        box.setWindowTitle("Loop inductances")
+        box.setText(f"Board model run {os.path.basename(os.path.normpath(run))}\n\n{text}{written}")
         font = box.font()
         font.setFamily("Consolas")
         box.setFont(font)

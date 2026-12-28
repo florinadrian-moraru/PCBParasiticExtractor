@@ -34,6 +34,7 @@ This guide assumes you have never used a field solver. Read section 1–3 once, 
    - 6.8 Generate the SPICE subcircuit: every setting
    - 6.9 Use the subcircuit in QSpice
    - 6.10 Board model for QSpice: the operating point's copper as a subcircuit
+   - 6.10a Loop inductances: hot loop, gate loops, common-source inductance
    - 6.11 Board-ready QSpice schematic: the circuit on the board model, written for you
 7. [Recipes](#7-recipes)
 8. [Checking that the numbers make sense](#8-checking-that-the-numbers-make-sense)
@@ -253,7 +254,7 @@ highlighted on the board.*
 
 ![SPICE menu](docs/images/menu_spice.png)
 
-**SPICE**: the R+L+C subcircuit between your ports ([§6.8](#68-generate-the-spice-subcircuit-every-setting), [§6.9](#69-use-the-subcircuit-in-qspice)), and the board model with pins at the parts and terminals of the operating point ([§6.10](#610-board-model-for-qspice-the-operating-points-copper-as-a-subcircuit)), and the board-ready copy of the circuit's QSpice schematic with that model in it ([§6.11](#611-board-ready-qspice-schematic-the-circuit-on-the-board-model-written-for-you)).
+**SPICE**: the R+L+C subcircuit between your ports ([§6.8](#68-generate-the-spice-subcircuit-every-setting), [§6.9](#69-use-the-subcircuit-in-qspice)), and the board model with pins at the parts and terminals of the operating point ([§6.10](#610-board-model-for-qspice-the-operating-points-copper-as-a-subcircuit)) with its loop inductances: hot loop, gate loops, common-source inductance ([§6.10a](#610a-loop-inductances-hot-loop-gate-loops-common-source-inductance)), and the board-ready copy of the circuit's QSpice schematic with that model in it ([§6.11](#611-board-ready-qspice-schematic-the-circuit-on-the-board-model-written-for-you)).
 
 ![Help menu](docs/images/menu_help.png)
 
@@ -800,7 +801,7 @@ temperature rise. With *Whole record, averaged over the envelope*:
 **Report (PDF).** *Extract > Operating-Point Report (PDF)…* writes a report of a finished result folder:
 tick the sections to include (summary, setup with terminals and stackup, excitation waveform and
 spectrum, loss per harmonic, loss by layer, loss map, loss along the path, current density, voltages,
-components, comparison, accuracy checks, limitations, files), add a title and notes, and optionally
+components, loop inductances (6.10a), comparison, accuracy checks, limitations, files), add a title and notes, and optionally
 other result folders to compare with (a table of total, per harmonic and per layer loss, effective R,
 highest J and resistive drop, one column per run: e.g. two copper temperatures or two grids). Every
 number is read from the result files. Edge or Chrome prints the HTML to PDF (headless); without either
@@ -1321,6 +1322,64 @@ Checked on the XR800 board (bank model, coarse 0.66 mm grid): QSpice's AC impeda
 match the extracted matrix within 0.5 % for the self and the strong mutual terms from 1 kHz to 10 MHz
 (worst 4.7 % of the self-impedance on a weak cross-net coupling), and a 200 µs transient with 10 A at 125 kHz
 stays stable although a few mutual helper ladders need negative values.
+
+### 6.10a Loop inductances: hot loop, gate loops, common-source inductance
+
+Every board model run also gives the inductances a converter layout is judged by, by name:
+
+- **Commutation (hot) loop** of each half bridge, through each capacitor bank across it: bank + pin → high-side
+  drain, high-side source → low-side drain, low-side source → bank − pin. With one port per capacitor (6.10),
+  each capacitor gives its own loop, and a line for all of them in parallel.
+- **Gate loop** of each switch: the driver's output → the gate resistor (and any other part in series) → the
+  gate, then from the source (the Kelvin source when the part has one) back to the driver's return.
+- **Common-source inductance** of each switch: the mutual inductance between its commutation loop and its gate
+  loop, both taken in the conducting direction. It is positive when the gate loop returns through the power
+  loop's source copper; the voltage L_cs × di/dt it induces works against the gate drive while the current
+  rises, so it slows the switching edge.
+
+**No extra solve.** The figures come from the board model's impedance matrix (`Zc.mat`). The loop current
+enters the copper at one pin and leaves it at the next, so the loop impedance is the copper's impedance for
+that pattern of pin currents. The result does not depend on which pins are the references. L is given at the
+highest frequency of the run (what a switching edge sees) and at the lowest one, with R at the lowest. The
+figures cover the board's copper only: a capacitor's ESL and the switch package's inductance are not in them.
+
+**What the board model needs.** The loops are found from the pins of the board model (6.10), that is, from
+the parts and current terminals of the operating point's set-up (*Place Parts and Terminals*, 6.5d):
+- a switch is a part with drain and source terminals (`Q1_D`, `Q1_S`) or collector and emitter terminals
+  (`_C`, `_E`). Two switches form a half bridge when the high side's source is on the low side's drain net,
+  and a capacitor bank across the high side's drain net and the low side's source net closes the hot loop;
+- for a gate loop, the switch also needs its gate terminal (`Q1_G`, and `_KS` for a Kelvin source), and the
+  driver must be on the board: a terminal on its output pad and one on its return pad (a gate-driver IC's OUT
+  and GND, or the pins of the connector that brings the drive in). A gate resistor between them goes in as a
+  component. A resistor from the gate to the source net is taken as a pull-down and left out of the loop.
+
+A run without gate terminals gives the hot loop and says what is missing. For the loops alone, *Compact model
+only* (6.10) is enough: it solves just the two frequencies that are reported.
+
+**Where they appear.**
+- In the run folder: `loops.txt` (the list below), `loops.csv` (L and R of every loop at every frequency of
+  the run) and `loops.json`. The same list is added to `board_pins.txt` and to the message at the end of the run.
+- *SPICE > Loop Inductances of a Board Model (hot loop, gate loops)…* shows them for any finished board model
+  run (the newest is offered). For a run made before this version, it writes the three files into the run
+  folder; files that are already there are not overwritten.
+- The PDF report (6.5d) has a section *Loop inductances*, taken from the project's newest board model run.
+
+**Example: the demonstration buck.** A compact-only bank model was run (cell 0.16 mm, 1 kHz and 10 MHz, 25 °C).
+The switches' gate pins and the drive connector's pins were terminals (`Q1_G`, `Q2_G`, `J3_1`, `J3_2`, `J3_3`,
+`J3_GND`), and R2, R4, R6 and R7 were components. That is 26 ports, 52 solves, about 1 h 20 min:
+
+| Loop | L at 10 MHz | L at 1 kHz | R at 1 kHz | Path |
+|---|---|---|---|---|
+| Commutation loop Q1/Q2 via BANK2 (C4–C6) | 0.748 nH | 1.416 nH | 1.53 mΩ | BANK2 + → Q1 D, Q1 S → Q2 D, Q2 S → BANK2 − |
+| Gate loop Q1 | 11.95 nH | 14.31 nH | 57.7 mΩ | J3_1 → R2 → Q1 G, Q1 S → J3_2 |
+| Gate loop Q2 | 18.27 nH | 24.77 nH | 75.1 mΩ | J3_3 → R4 → Q2 G, Q2 S → J3_GND |
+| Common-source inductance Q1 | 0.202 nH | 0.321 nH | | |
+| Common-source inductance Q2 | 0.287 nH | 0.450 nH | | |
+
+The hot loop agrees with a run of the same board without gate terminals (0.750 nH): more pins do not change it.
+The gate loops are long because the drive comes in through the connector J3 at the board's edge. A driver IC
+next to the switches would shorten them. R6 (Q1) and R7 (Q2), from the gate to the source net, were correctly
+left out as pull-downs.
 
 ### 6.11 Board-ready QSpice schematic: the circuit on the board model, written for you
 
