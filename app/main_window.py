@@ -1810,8 +1810,10 @@ class MainWindow(QMainWindow):
         from PySide6.QtCore import QUrl
         from PySide6.QtGui import QDesktopServices
         from .version import ROOT
-        p = os.path.join(ROOT, "USER_GUIDE.md")
-        QDesktopServices.openUrl(QUrl.fromLocalFile(p) if os.path.exists(p)
+        # the PDF (print layout, bookmarks) when it is there, else the Markdown, else the guide on GitHub
+        p = next((q for q in (os.path.join(ROOT, n) for n in ("USER_GUIDE.pdf", "USER_GUIDE.md"))
+                  if os.path.exists(q)), None)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(p) if p
                                  else QUrl("https://github.com/florinadrian-moraru/PCBParasiticExtractor/blob/main/USER_GUIDE.md"))
 
     def _about(self):

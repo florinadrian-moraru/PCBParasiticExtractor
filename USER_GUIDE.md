@@ -89,8 +89,11 @@ warns when Elmer or ParaView is missing; the rest of the application works witho
 and run the new installer (projects and results are not touched). To repair the Python environment, run
 `installer\setup_env.ps1` in the install folder again.
 
-To make a release: raise `__version__` in `app/version.py`, commit, tag `v<version>` and push the tag;
-the GitHub workflow `.github/workflows/release.yml` builds the installer and attaches it to the release.
+To make a release: raise `__version__` in `app/version.py`, write the PDF of this guide again
+(`python tools/guide_pdf.py`, needs `pypdf`), commit, tag `v<version>` and push the tag; the GitHub workflow
+`.github/workflows/release.yml` builds the installer and attaches it and `USER_GUIDE.pdf` to the release.
+*Help > User Guide* opens the PDF (this guide laid out for reading and printing, with bookmarks and a contents
+page with links).
 
 **From the source:** Python 3.12+ (developed on 3.14) and these packages (`requirements.txt`):
 
