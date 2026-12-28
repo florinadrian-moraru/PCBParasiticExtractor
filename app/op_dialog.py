@@ -1189,6 +1189,14 @@ class OperatingPointDialog(QDialog):
                   f"rough cost {t_s / 60:.0f} min x ~2 with components (they need more solver passes), "
                   f"{gb:.1f} GB"]
         lines += [f"- {n}" for n in case.notes]
+        from . import ref_check
+        drv = {t["label"]: [(bool(h.get("dc")), complex(*h["I"][t["label"]])) for h in case.harmonics
+                            if t["label"] in h["I"]] for t in case.terminals if not t["reference"]}
+        rc = ref_check.check(case.terminals, case.components,
+                             {**drv, **ref_check.estimated_currents(case.terminals, case.components, case.harmonics)})
+        if rc:
+            lines += ["", "0 V references (where the current no driven terminal gives enters the copper):"]
+            lines += ref_check.lines(rc)
         # DC fed into a net that holds no 0 V reference must cross components to get back. Through
         # capacitors that is meaningless (the DC proxy at 1 Hz puts kV across them), so say so loudly.
         dc_term = {t: h["I"][t][0] for h in self._harm if h.get("dc") for t in h["I"]}

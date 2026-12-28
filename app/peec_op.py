@@ -478,6 +478,9 @@ def op_results(case, domain_def: dict, solution: dict, out_dir: str, frames: int
     om = omitted_estimate(harm, rows_h, (waveform or {}).get("omitted"))
     if om:
         summary["omitted_harmonics"] = om
+    from .ref_check import check as reference_check, solved_currents
+    summary["reference_check"] = [list(it) for it in reference_check(case.terminals, case.components,
+                                                                      solved_currents(summary), solved=True)]
     if any(c["model"].get("type") == "curves" for c in comps):
         from .cap_curves import model_tables
         summary["component_curves"] = model_tables(comps, [part_freq(h) for h in harm])   # DC: the slow current
@@ -744,6 +747,11 @@ def report_text(s: dict) -> str:
             L.append("  Pads of a DRIVEN terminal are NOT tied together: its current is injected into the pads in "
                      "proportion to their source spot area (about equal per pad), so that split is imposed, not "
                      "solved. To solve the split, make the multi-pad terminal the reference and drive the other end.")
+    if s.get("reference_check"):
+        from .ref_check import lines as ref_lines
+        L.append("")
+        L.append("0 V references (where the current no driven terminal gives enters the copper):")
+        L += ref_lines(s["reference_check"])
     if s.get("notes"):
         L.append("")
         L += [f"- {n}" for n in s["notes"]]

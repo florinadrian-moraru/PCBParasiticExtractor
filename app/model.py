@@ -319,6 +319,15 @@ class BoardModel:
             if d < best_d:
                 pin = (f.source_attrs or {}).get("pin")
                 best, best_d = f.ref_des + (f"-{pin}" if pin else ""), d
+        if best is None and self.netlist_path:              # Gerbers without part attributes: the IPC-356 pads
+            try:
+                from .ipc_parts import _records
+                for ref, pin, px, py, _w, _h, _acc in _records(self.netlist_path):
+                    d = math.hypot(px - x, py - y)
+                    if d < best_d:
+                        best, best_d = ref + (f"-{pin}" if pin else ""), d
+            except Exception:                               # noqa: BLE001 - a netlist the reader cannot take
+                pass
         return best
 
     def bounds(self):

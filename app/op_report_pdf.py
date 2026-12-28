@@ -131,12 +131,23 @@ def load_result(folder: str) -> dict:
         comps = [dict(r) for r in csv.DictReader(open(cp))]
     cu_layers = [L for L in case["grid"]["layers"] if L[0].startswith("cu")]
     total = s["copper_loss_W"] * 1e3
+    refcheck = []
+    try:
+        from . import ref_check
+        rterms = [dict(t) for t in case["terminals"]]
+        root = os.path.dirname(os.path.dirname(os.path.abspath(folder)))      # <project>\Losses\<run>
+        if os.path.isfile(os.path.join(root, "project.json")):
+            from .layout import load_project
+            ref_check.fill_pad_refs(rterms, load_project(root).get("netlist"))
+        refcheck = ref_check.check(rterms, case.get("components", []), ref_check.solved_currents(s), solved=True)
+    except Exception:                                   # noqa: BLE001 - the report goes on without it
+        refcheck = [tuple(it) for it in s.get("reference_check", [])]
     return dict(
         folder=folder, name=os.path.basename(os.path.normpath(folder)), s=s, case=case, meta=c, rows=rows,
         total=total, comp_total=s.get("component_loss_W", 0.0) * 1e3, fed=s["input_power_W"] * 1e3,
         comp_block=s.get("component_block_loss_W", s.get("component_loss_W", 0.0)) * 1e3,
         bal_solver="component_block_loss_W" in s,
-        driven=driven, refs=refs, label=label, terms=terms, single=single, i_rms=i_rms, ir_drop=ir_drop,
+        driven=driven, refs=refs, label=label, terms=terms, refcheck=refcheck, single=single, i_rms=i_rms, ir_drop=ir_drop,
         R_eff=(total / i_rms ** 2) if (single and i_rms) else None, layers=layers, prof=prof, comps=comps,
         temp=float(s.get("copper_temp_c", case.get("copper_temp_c", 20.0))),
         rho=float(s.get("rho_cu", case.get("rho_cu", RHO20))), cell=case["grid"]["dx_mm"],
@@ -787,6 +798,8 @@ def build_html(d: dict, sections: list, compare: list, title: str, notes: str, b
                    + (f"<li>Ill-conditioned matrix (converged; trust it if the balance is about 0 %): "
                       f"{', '.join(_hname(r) for r in cw)}.</li>" if cw else "")
                    + omitted_note(d["s"])
+                   + "".join(f"<li>{ {'warning': '<b>Warning:</b> ', 'check': '<b>Check:</b> '}.get(lv, '')}{_e(tx)}</li>"
+                             for lv, tx in sorted(d.get("refcheck") or [], key=lambda it: it[0] != "warning"))
                    + "".join(f"<li>{_e(n)}</li>" for n in d["notes"])
                    + "<li>A finer grid (smaller cell) is the check on the grid: run it and compare (Comparison section).</li></ul>")
     # ---- limitations

@@ -750,6 +750,19 @@ reference takes whatever is left. A capacitive half-bridge leg is the classic tr
 scale **−1**. With +1 on both, the 125 kHz current never reaches the midpoint copper and its loss is missing. The
 review states the rms current of the reference and warns when the driven currents cancel at the fundamental.
 
+**Where the 0 V reference goes.** A reference is not a ground symbol or a probe: it is where the one current of
+its network (the copper joined through the components) that no driven terminal gives enters the copper. So it
+belongs on the pins of the part whose current is not driven, in a converter usually a switch. On the demo buck
+every current is driven except the low-side MOSFET's, so the references sit on Q2's pins and take exactly Q2's
+current (1.50 A rms, 1.0 A rms of it AC). On a capacitor's pad the same current would enter at the capacitor
+and skip the copper between Q2 and that capacitor, which is the hot loop you want to see. The review (before the
+run) and the report's *Accuracy checks* (after it) list each reference: the current it takes (DC and AC), the
+pads it sits on and the part they belong to (from the Gerbers' part attributes or the IPC-356 netlist), and
+whether it carries switching current. They warn when a reference is on the pad of a part modelled as a
+component, and ask you to check one on pads that no part owns. When every current of a network is driven,
+the reference takes almost nothing and the review says that its place barely matters. If you'd rather not
+depend on the reference at all, drive that part's current too (Q2: I(L2) − I(V7) on the buck).
+
 **Modulated currents (whole record).** A converter whose current follows the line (a PFC, a single-stage
 charger's transformer current) has a different switching period at every point of the line cycle. The loss
 that heats the board is the **average over the line cycle**, not the loss at the crest: under a half-sine
