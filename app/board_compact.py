@@ -162,4 +162,9 @@ def write_compact(out_path: str, name: str, pin_list: list, ports: list, freqs, 
                                        f"Compact board model {name} (PCB Parasitic Extractor)"))
     except OSError:
         sym = None
+    try:                                                                 # LTspice .asy, KiCad / ngspice .kicad_sym
+        from .symbols import write as write_symbols
+        write_symbols(name, pin_list, out_path, f"Compact board model {name} (PCB Parasitic Extractor)")
+    except Exception:                                                    # noqa: BLE001 - the .lib is what counts
+        pass
     return {"lib": out_path, "qsym": sym, "report": rep, "notes": notes}

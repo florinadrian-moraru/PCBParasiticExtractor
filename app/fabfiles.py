@@ -67,11 +67,12 @@ def is_inner(role: Optional[str]) -> bool:
     return bool(role) and role.startswith("inner_")
 
 
-# files this application (or ParaView, QSpice, KiCad ...) writes next to the CAM files; never CAM data.
+# files this application (or ParaView, QSpice, LTspice, KiCad ...) writes next to the CAM files; never CAM data.
 # Results saved into the fab folder put an XML .vtu there that gerbonara's sniffer took for Excellon.
 _NOT_CAM_SUFFIXES = {".vtu", ".vtp", ".vtk", ".pvd", ".pvsm", ".pkl", ".gz", ".zip", ".7z", ".json", ".csv",
                      ".py", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".svg", ".mp4", ".avi", ".ogv", ".pdf",
-                     ".qraw", ".qsch", ".msh", ".mat", ".sif", ".inp", ".step", ".stp", ".md", ".html",
+                     ".qraw", ".raw", ".asc", ".asy", ".kicad_sym", ".qsch", ".msh", ".mat", ".sif", ".inp", ".step",
+                     ".stp", ".md", ".html",
                      ".kicad_pcb", ".kicad_pro", ".kicad_prl", ".kicad_sch", ".lck", ".log"}
 
 

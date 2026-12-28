@@ -68,6 +68,11 @@ def write(case, freqs, mats, out_dir: str, run_name: str, prune_below: float = N
             fh.write(board_symbol(name, sym_pins, os.path.abspath(lib)))
     except Exception:                                                    # noqa: BLE001 - the .lib is what counts
         qsym_path = None
+    try:                                                                 # LTspice .asy, KiCad / ngspice .kicad_sym
+        from .symbols import write as write_symbols
+        write_symbols(name, sym_pins, lib)
+    except Exception:                                                    # noqa: BLE001
+        pass
     compact = None                                   # the fast version for converter simulation (app.board_compact)
     try:
         from .board_compact import write_from_lib
@@ -87,7 +92,10 @@ def write(case, freqs, mats, out_dir: str, run_name: str, prune_below: float = N
         lines += ["QSpice symbol: " + os.path.basename(qsym_path) + "  (place it in the schematic: it names the .lib, "
                   "so no .lib line is needed; the circuit's terminals are on its left, grouped by net, the parts' pins "
                   "on its right). Or by hand:", ""]
-    lines += ["Use in QSpice: add  .lib <this folder>\\" + os.path.basename(lib) + "  and an X element",
+    from .symbols import usage_lines
+    lines += usage_lines(lib)
+    lines += ["Use in QSpice: add  .lib <this folder>\\" + os.path.basename(lib) + "  and an X element "
+              "(LTspice: the same; ngspice: .include)",
               f"  X1 {' '.join(pins)} {name}",
               "with the pins in this order, then connect:", ""]
     for p in pins:
@@ -120,7 +128,7 @@ def _write_compact_only(case, freqs, mats, out_dir, run_name, name, head, port_d
     pin_list = [{"name": sanitize(p), "net": info["pins"].get(p, {}).get("net", "?"),
                  "parts": list(info["pins"].get(p, {}).get("parts") or [])} for p in pins]
     lib = os.path.join(out_dir, run_name + "_compact.lib")
-    for old in (lib, os.path.splitext(lib)[0] + ".qsym"):
+    for old in [os.path.splitext(lib)[0] + e for e in (".lib", ".qsym", ".asy", ".kicad_sym")]:
         if os.path.exists(old):
             os.remove(old)                                               # this run's own, from an earlier attempt
     c = write_compact(lib, name, pin_list, ports, freqs, mats,
@@ -135,7 +143,10 @@ def _write_compact_only(case, freqs, mats, out_dir, run_name, name, head, port_d
         lines += ["QSpice symbol: " + os.path.basename(c["qsym"]) + "  (place it in the schematic: it names the .lib, "
                   "so no .lib line is needed; the circuit's terminals are on its left, grouped by net, the parts' pins "
                   "on its right). Or by hand:", ""]
-    lines += ["Use in QSpice: add  .lib <this folder>\\" + os.path.basename(lib) + "  and an X element",
+    from .symbols import usage_lines
+    lines += usage_lines(lib)
+    lines += ["Use in QSpice: add  .lib <this folder>\\" + os.path.basename(lib) + "  and an X element "
+              "(LTspice: the same; ngspice: .include)",
               f"  X1 {' '.join(p['name'] for p in pin_list)} {name}",
               "with the pins in this order, then connect:", ""]
     for p in pin_list:

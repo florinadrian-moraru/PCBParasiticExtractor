@@ -64,8 +64,8 @@ class CurvePanel(QWidget):
         brow = QHBoxLayout()
         brow.addWidget(self.bias, 1)
         bsim = QPushButton("From a simulation...")
-        bsim.setToolTip("The bias from the part's voltage in a QSpice .qraw or a CSV: |v(t)| weighted by the part's "
-                        "loss i(t)^2, i.e. the bias at which it dissipates (for a voltage that changes over the "
+        bsim.setToolTip("The bias from the part's voltage in a QSpice .qraw, an LTspice / ngspice .raw or a CSV: "
+                        "|v(t)| weighted by the part's loss i(t)^2, i.e. the bias at which it dissipates (for a voltage that changes over the "
                         "record, e.g. half the line voltage).")
         bsim.clicked.connect(self._bias_from_sim)
         brow.addWidget(bsim)
@@ -111,12 +111,12 @@ class CurvePanel(QWidget):
         from PySide6.QtWidgets import QComboBox, QDialog, QDialogButtonBox
         path, _ = QFileDialog.getOpenFileName(self, "Simulation with the part's voltage",
                                               self._qs.value("curves/last_sim", ""),
-                                              "Waveforms (*.qraw *.csv *.txt *.dat);;All files (*)")
+                                              "Waveforms (*.qraw *.raw *.csv *.txt *.dat);;All files (*)")
         if not path:
             return
         self._qs.setValue("curves/last_sim", path)
         try:
-            if path.lower().endswith(".qraw"):
+            if path.lower().endswith((".qraw", ".raw")):
                 from .qraw import read_qraw
                 w = read_qraw(path, voltages=True)
             else:

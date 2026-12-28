@@ -40,6 +40,7 @@ This guide assumes you have never used a field solver. Read section 1–3 once, 
    - 6.12 Conducted emissions (CISPR 25): LISN, EMI receiver and limits
    - 6.13 Compare two runs
    - 6.14 Parameter sweeps: copper, dielectric, parts left out, copper temperature
+   - 6.15 LTspice and ngspice: waveform files and board model symbols
 7. [Recipes](#7-recipes)
 8. [Checking that the numbers make sense](#8-checking-that-the-numbers-make-sense)
 9. [Troubleshooting](#9-troubleshooting)
@@ -672,7 +673,7 @@ How it works, and its limits:
   biased part; the dialog and the report say so. Curves measured under bias are used.
 - **ESR** has no bias or temperature curve of its own: outside the conditions of the files the nearest file is used,
   with a note.
-- **DC bias from a simulation.** *From a simulation...* beside *DC bias* reads a QSpice `.qraw` or a CSV. Pick
+- **DC bias from a simulation.** *From a simulation...* beside *DC bias* reads a QSpice `.qraw`, an LTspice or ngspice `.raw` (§6.15) or a CSV. Pick
   the voltage at the part's node, minus the voltage at its other node (or ground), and the part's current. The
   bias is |v(t)| weighted by the part's loss i(t)², which is the voltage at which the part actually
   dissipates. The box also gives the range of |v| over the record. Example: in the half-bridge capacitor leg
@@ -739,7 +740,8 @@ Two setups for a capacitor bank:
 |---|---|
 | CSV file / Built-in waveform | where the currents come from (choose at the top) |
 | CSV | first column time in seconds, then one column per current in amperes. Separator `,` `;` or tab, header lines are skipped. A QSpice export (*File > Export data*) works as is. |
-| QSpice .qraw | the simulation's own waveform file, read directly with no export. Every saved current is offered, and so is the current of every resistor, which QSpice stores as a formula of two node voltages (`.alias`): a 1 mΩ sense resistor in series with a part therefore gives that part's current even when the part's own current was not saved. If the netlist (`.net`/`.cir` with the same name) is beside it, each current is shown with its direction, `I(C29) [UHB -> O]`: the current enters the part at the first node. Give scale −1 to a current that flows *out of* the board's terminal. Stepped runs: the first step. Text (`Values:`) and AC files are refused. |
+| QSpice .qraw | the simulation's own waveform file, read directly with no export. Every saved current is offered, and so is the current of every resistor, which QSpice stores as a formula of two node voltages (`.alias`): a 1 mΩ sense resistor in series with a part therefore gives that part's current even when the part's own current was not saved. If the netlist (`.net`/`.cir` with the same name) is beside it, each current is shown with its direction, `I(C29) [UHB -> O]`: the current enters the part at the first node. Give scale −1 to a current that flows *out of* the board's terminal. Stepped runs: the first step. AC files are refused. |
+| LTspice / ngspice .raw | read like the `.qraw`, same format (§6.15): LTspice's `.raw` as it is; ngspice's with `.options savecurrents` in the netlist, or it holds only the currents of the voltage sources and inductors |
 | Built-in waveform | one column `I(gen)`, map it to the driven terminal(s) like a CSV column (scale −1 where it flows out). It swings between offset − amplitude and offset + amplitude (amplitude = half of peak-to-peak). **Sine**: frequency, amplitude, offset. **Triangle**: + rise time (low → high; half the period = symmetric). **Trapezoid / rectangular**: + rise time, on-time (pulse width at the 50 % level), fall time (rise = fall = 0: rectangular; edges shorter than period/4096 are one sample). **Sawtooth**: + fall time (0 = ideal edge). **Piecewise linear (PWL)**: any shape over one period, typed or pasted as points, one per line: time in µs, current in A (`4.2, -15`; comma, semicolon, tab or space between them, so two columns copied from Excel paste as they are). The times lie within one period (0 … 1/frequency) and must not decrease; the same time twice is a vertical step. The waveform is linear between the points and runs from the last point back to the first one across the period boundary. *Period = last point* sets the frequency so the period ends at the last point. The currents are used as given (no amplitude); the offset adds to them; *AC only* and the envelope work as for the other shapes. **AC only** removes the mean (the offset is then ignored): use it for a current that cannot carry DC, e.g. into a capacitor bank. **Envelope**: *Half-sine envelope over … ms* multiplies the waveform by \|sin(π t / record)\| over a record of that length (10 ms = a rectified 50 Hz line); amplitude and offset are then the crest values, and the record is analysed as a whole (see *Modulated currents* below). The fundamental follows the frequency; without an envelope one period is analysed. The generated waveform is saved with the results (`generated_waveform.csv`) and the settings in `case.json` (`op_generator`) |
 | Show waveform… | opens a window that follows the settings live, for any source (CSV or built-in). Top: the whole record of every mapped column (× its scale; all columns while none is mapped), with the part that is analysed shaded: the last periods (steady-state window) or the whole record with the crest period in red. Bottom: one period of what is analysed (the first period of the window, or the crest period), the input and, dashed, the current the field solve uses (the sum of the solved harmonics; whole record: scaled to the crest period), with both rms values below. A long record (a 10 ms QSpice export) is drawn as its minimum and maximum per screen column, so no peak is lost; zooming with the toolbar redraws the visible range at full detail. Use it to check that the right part of the record is analysed and that the solved harmonics follow the waveform |
 | Section sizes | the dialog's sections (waveforms, terminal table, grid, messages) are separated by drag bars: pull them to give the terminal table more rows or the messages more room. The dialog's size and the bars are remembered |
@@ -1297,6 +1299,8 @@ between the pins. The run folder (in `SPICE\`) holds:
   on the right, the two pins of each bank next to each other with the bank's parts noted beside them;
 - `<run>_compact.lib` and `<run>_compact.qsym`: the compact version of the same subcircuit (same name, same
   pins, see below);
+- `<run>.asy` with `<run>_LTspice.sub`, and `<run>.kicad_sym` (and the same for the compact version): the
+  symbol for LTspice with its copy of the model, and the symbol for KiCad, whose simulator is ngspice (§6.15);
 - `board_pins.txt`: the pins in order, what to connect to each, and the fit report;
 - `Zc.mat`: the impedance matrix it was fitted to.
 
@@ -1418,7 +1422,7 @@ circuit's models, as before.
    within one dielectric thickness of each other is sampled, and every sample goes to its nearest pin of each
    net. A plane with pins along its edge gets its capacitance spread along that edge, not lumped at one pin.
 4. The board model is written again with these capacitors between its pins: `<run>_C.lib` and
-   `<run>_compact_C.lib` (whichever versions the run has), each with its `.qsym`. They have the same pins as the
+   `<run>_compact_C.lib` (whichever versions the run has), each with its `.qsym`, `.asy` (and `_LTspice.sub`) and `.kicad_sym`. They have the same pins as the
    board model, and the subcircuit is `<NAME>_C`. The run's own files are not changed. `board_cap.txt` in the
    run folder lists the capacitance of every net pair and every capacitor. The Elmer case goes to
    `C_Elmer\<run>_cap` (a new folder each time; about 330 MB for the demonstration board, mostly the mesh: it
@@ -1717,6 +1721,64 @@ copper temperature of the dialog instead: the map belongs to the grid of the boa
 
 From the command line (in the application's folder): `python -m app.sweep <project>\Sweeps\<name>` writes the
 summary again.
+
+### 6.15 LTspice and ngspice: waveform files and board model symbols
+
+QSpice, LTspice and ngspice write their waveforms in the same SPICE *raw* format, and the board model is plain
+SPICE (resistors, inductors with `K` couplings, controlled and behavioural sources, capacitors), so all three can
+be used on both ends (LTspice with a copy of the model, see below): the operating point reads their waveform files, and the board model comes with a symbol
+for each of them. ngspice has no schematic of its own: on Windows its schematic front end is KiCad's simulator,
+so its symbol is a KiCad symbol library.
+
+**Waveform files.** *Operating Point from Current Waveforms* (§6.5d) and *DC bias from a simulation* (§6.5d,
+curves) open `.raw` files as they open QSpice's `.qraw`:
+- *LTspice*: the `.raw` of a transient run, as it is (binary or `-ascii`, compressed or not). LTspice saves
+  every current unless the netlist says otherwise. Stepped runs (`.step`): the first step.
+- *ngspice*: `ngspice -b -r out.raw circuit.cir`, or `write out.raw all` in a `.control` block. ngspice saves
+  only the currents of voltage sources and inductors unless the netlist has `.options savecurrents`: add it to
+  get the capacitors' and resistors' currents. ngspice writes the names in lower case and its own way
+  (`i(@c4[i])`, `i(l2)`, `v(out)`); they are offered as `I(C4)`, `I(L2)`, `V(OUT)`. A file with several
+  analyses (an `.op` before the `.tran`) gives the transient.
+- The netlist beside the file with the same name (`<name>.net`, which LTspice writes, or `<name>.cir`) gives the
+  directions, `I(C4) [in -> 0]`: in all three simulators `I(X)` enters the part at its first node.
+- AC analyses are refused: the operating point needs a time record.
+
+Checked on an open-loop copy of the demonstration buck's power stage (the same parts, ideal switches, 2 ms)
+run in all three: the rms currents of C1 to C15, L1 and L2 over the last 100 µs agree within 0.1 %.
+
+**Board model symbols.** Every board model (§6.10), its compact version and the `_C` versions with the copper
+capacitance (§6.10b) come with three symbols beside the `.lib`, all with the same pin layout (the circuit's
+terminals on the left, the banks' pin pairs on the right):
+- `<run>.qsym` for QSpice;
+- `<run>.asy` for LTspice: copy it into the folder of your schematic (LTspice looks for symbols there) and
+  place it. It names `<run>_LTspice.sub` with its full path, so no `.lib` line is needed. That file is the same
+  subcircuit with `Rser=0` on every inductor. LTspice puts 1 mΩ in series with every inductor that has neither
+  an `Rser` nor a `K` coupling. That is as much as the milliohm resistors of the full model's ladders, so the
+  full model came out wrong and took over ten minutes instead of seconds. ngspice refuses `Rser` on an inductor,
+  hence the separate copy. Without the symbol, in LTspice: `.lib <folder>\<run>_LTspice.sub` (not the `.lib`)
+  and the `X` line;
+- `<run>.kicad_sym` for KiCad: add it in *Preferences > Manage Symbol Libraries* and place the symbol. Its
+  `Sim.Library`, `Sim.Name` and `Sim.Pins` fields give KiCad's simulator the `.lib`, the subcircuit and the
+  pin order, so it simulates without further settings.
+- ngspice without KiCad: `.include <folder>\<run>.lib` and the `X` line of `board_pins.txt`.
+
+For a board model made before this version: `python -c "from app.symbols import write_for_lib;
+write_for_lib(r'<folder>\<run>.lib')"` in the program folder writes the `.asy`, `_LTspice.sub` and `.kicad_sym`.
+
+Checked by driving the board model's pins with two pulsed currents and comparing every pin voltage with QSpice:
+the compact model of the demonstration's gate loops (36 pins) differed by at most 0.7 % in LTspice and 0.3 % in
+ngspice (of the largest pin voltage), its `_C` version with 126 capacitors by 0.8 % and 0.15 %, the full model
+of the buck (22 pins, 4700 elements) by 1.3 % and 0.2 %. KiCad 10 read the symbol, wrote the `.include` and
+netlisted all 22 pins in the subcircuit's order. Run time of that full model: 5 s in QSpice, 10 s in ngspice,
+8 to 15 s in LTspice; the compact models run in one to five seconds everywhere.
+
+Drive the board model as the circuit does. A pulsed current source wired straight to two pins with nothing
+across it forces its edges through the board's inductance; LTspice's integration then rings and gives a
+different answer (QSpice and ngspice do not). Any real circuit has a path across the source (a switch's
+capacitance, a capacitor, a resistor): with 50 mΩ across each source the three simulators agreed as above.
+
+What stays QSpice-only: the board-ready schematic (§6.11) and the conducted-emissions test bench (§6.12), which
+write and run QSpice schematics.
 
 ## 7. Recipes
 

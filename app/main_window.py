@@ -1412,6 +1412,9 @@ class MainWindow(QMainWindow):
         box.setText(f"Subcircuit{' (compact version only)' if only else ''}: "
                     f"{os.path.join(out_dir, res.get('board_lib', '?'))}\n"
                     + (f"QSpice symbol: {sym}\n" if os.path.isfile(sym) else "")
+                    + (f"LTspice symbol: {os.path.splitext(sym)[0]}.asy;  KiCad (ngspice): "
+                       f"{os.path.splitext(sym)[0]}.kicad_sym\n" if os.path.isfile(os.path.splitext(sym)[0] + ".asy")
+                       else "")
                     + (f"Compact version (fast, for converter simulation): {csym}\n" if os.path.isfile(csym) else "")
                     + "\n" + loops_txt
                     + "\n".join(pins.splitlines()[:24]))

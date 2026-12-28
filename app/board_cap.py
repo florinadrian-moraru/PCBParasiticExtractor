@@ -325,10 +325,12 @@ def write_c_lib(lib: str, caps: list, head: list) -> str:
     with open(out, "w", encoding="latin-1") as fh:
         fh.write("\n".join(head) + "\n" + text)
     from .qsym import write_for_lib
-    try:
-        write_for_lib(out)
-    except Exception:                                   # noqa: BLE001 - the .lib is what counts
-        pass
+    from . import symbols
+    for fn in (write_for_lib, symbols.write_for_lib):   # QSpice .qsym; LTspice .asy and KiCad / ngspice .kicad_sym
+        try:
+            fn(out)
+        except Exception:                               # noqa: BLE001 - the .lib is what counts
+            pass
     return out
 
 
@@ -425,7 +427,7 @@ def run(cfg: dict, log=print) -> dict:
         lines.append(f"  (capacitors below 0.1 fF left out: {small * 1e15:.3g} fF in all)")
     lines += [""] + check_lines + ([""] if check_lines else [])
     lines += notes + warns
-    lines += ["", "Written: " + ", ".join(os.path.basename(p) for p in written) + " (and their .qsym), same pins "
+    lines += ["", "Written: " + ", ".join(os.path.basename(p) for p in written) + " (and their QSpice, LTspice and KiCad symbols), same pins "
               "as the board model; place them instead of it to have the capacitance in the simulation.",
               f"Time: {time.time() - t0:.0f} s."]
     rep = os.path.join(run_dir, "board_cap.txt")

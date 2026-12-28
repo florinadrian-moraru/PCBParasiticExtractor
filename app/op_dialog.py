@@ -413,7 +413,7 @@ class OperatingPointDialog(QDialog):
         top = QGroupBox("Current waveforms")
         tl = QVBoxLayout(top)
         srow = QHBoxLayout()
-        self.rb_csv = QRadioButton("CSV file (QSpice export, oscilloscope, ...)")
+        self.rb_csv = QRadioButton("Waveform file (QSpice .qraw, LTspice / ngspice .raw, CSV, oscilloscope ...)")
         self.rb_gen = QRadioButton("Built-in waveform")
         grp = QButtonGroup(self)
         grp.addButton(self.rb_csv)
@@ -882,7 +882,8 @@ class OperatingPointDialog(QDialog):
     # ---- CSV
     def _browse(self):
         p, _ = QFileDialog.getOpenFileName(self, "Current waveforms", os.path.dirname(self.csv.text()),
-                                           "Waveforms (*.csv *.txt *.dat *.qraw);;QSpice (*.qraw);;CSV / text (*.csv *.txt *.dat);;"
+                                           "Waveforms (*.csv *.txt *.dat *.qraw *.raw);;QSpice (*.qraw);;"
+                                           "LTspice / ngspice (*.raw);;CSV / text (*.csv *.txt *.dat);;"
                                            "All files (*)")
         if p:
             self.csv.setText(p)
@@ -906,7 +907,7 @@ class OperatingPointDialog(QDialog):
             return
         try:
             path = self.csv.text().strip()
-            if path.lower().endswith(".qraw"):
+            if path.lower().endswith((".qraw", ".raw")):        # QSpice, LTspice, ngspice
                 from .qraw import read_qraw
                 self._w = read_qraw(path)
             else:
@@ -921,14 +922,15 @@ class OperatingPointDialog(QDialog):
         w = self._w
         dt = (w.t[-1] - w.t[0]) / max(1, len(w.t) - 1)
         dirs = {}
-        if w.source.lower().endswith(".qraw"):
+        if w.source.lower().endswith((".qraw", ".raw")):
             from .qraw import current_directions
             dirs = current_directions(w.source)
         cols_txt = ", ".join(c + (f" [{dirs[c.upper()]}]" if c.upper() in dirs else "") for c in w.columns)
         self.csv_info.setText(f"{len(w.t)} samples, {(w.t[-1] - w.t[0]) * 1e6:.4g} us, mean step {dt * 1e9:.4g} ns; "
                               f"columns: {cols_txt}"
-                              + ("\n[a -> b]: the current flows from node a through the part to node b (QSpice's "
-                                 "I(X)); give scale -1 where it flows OUT of the board's terminal." if dirs else ""))
+                              + ("\n[a -> b]: the current flows from node a through the part to node b (the "
+                                 "simulator's I(X)); give scale -1 where it flows OUT of the board's terminal."
+                                 if dirs else ""))
         self._fill_map(list(w.columns))
         self._detect()
 
