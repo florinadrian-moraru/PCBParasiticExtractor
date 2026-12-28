@@ -33,6 +33,7 @@ FOLDERS = {                       # kind -> folder name in the project
     "losses": "Losses",
     "thermal": "Thermal",
     "spice": "SPICE",
+    "emi": "EMI",
     "reports": "Reports",
 }
 RESULTS = "Results"               # inside a Losses run and a Thermal case
@@ -56,6 +57,8 @@ Thermal\\          board temperature from the losses of a Losses run, one folder
                   Elmer\\ (mesh, case.sif, elmer.log) and Results\\ (thermal_report.txt, temperature maps,
                   thermal_grid.vtr, open_in_paraview.py)
 SPICE\\            subcircuits for QSpice/LTspice (.sub)
+EMI\\              conducted emissions (CISPR 25), one folder per run: testbench.cir (the circuit with the
+                  LISNs), testbench.qraw, emi.txt, emi_spectrum.png / .csv, emi_limits.json
 Reports\\          PDF reports of Losses runs (<run>.pdf) and the files they are made of (<run>_files\\)
 
 Runs are never overwritten: every run gets its own folder.

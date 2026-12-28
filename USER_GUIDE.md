@@ -37,6 +37,7 @@ This guide assumes you have never used a field solver. Read section 1–3 once, 
    - 6.10a Loop inductances: hot loop, gate loops, common-source inductance
    - 6.10b Copper capacitance: the board model up to about 200 MHz
    - 6.11 Board-ready QSpice schematic: the circuit on the board model, written for you
+   - 6.12 Conducted emissions (CISPR 25): LISN, EMI receiver and limits
 7. [Recipes](#7-recipes)
 8. [Checking that the numbers make sense](#8-checking-that-the-numbers-make-sense)
 9. [Troubleshooting](#9-troubleshooting)
@@ -159,6 +160,8 @@ when a project is needed), open it later with *File > Open Project…*, save wit
   Thermal\<loss run>__<case>\   board temperature: config.json, run.log, Elmer\ (solver files),
                       Results\ (thermal_report.txt, maps, thermal_grid.vtr, open_in_paraview.py)
   SPICE\               subcircuits (.sub)
+  EMI\<run>\           conducted emissions: testbench.cir (the circuit with the LISNs), testbench.qraw,
+                      emi.txt, emi_spectrum.png / .csv, emi_limits.json, config.json, run.log
   Reports\             PDF reports: <run>.pdf and the files they are made of (<run>_files\)
 ```
 
@@ -255,7 +258,7 @@ highlighted on the board.*
 
 ![SPICE menu](docs/images/menu_spice.png)
 
-**SPICE**: the R+L+C subcircuit between your ports ([§6.8](#68-generate-the-spice-subcircuit-every-setting), [§6.9](#69-use-the-subcircuit-in-qspice)), and the board model with pins at the parts and terminals of the operating point ([§6.10](#610-board-model-for-qspice-the-operating-points-copper-as-a-subcircuit)) with its loop inductances: hot loop, gate loops, common-source inductance ([§6.10a](#610a-loop-inductances-hot-loop-gate-loops-common-source-inductance)) and the copper's capacitance between its pins ([§6.10b](#610b-copper-capacitance-the-board-model-up-to-about-200-mhz)), and the board-ready copy of the circuit's QSpice schematic with that model in it ([§6.11](#611-board-ready-qspice-schematic-the-circuit-on-the-board-model-written-for-you)).
+**SPICE**: the R+L+C subcircuit between your ports ([§6.8](#68-generate-the-spice-subcircuit-every-setting), [§6.9](#69-use-the-subcircuit-in-qspice)), and the board model with pins at the parts and terminals of the operating point ([§6.10](#610-board-model-for-qspice-the-operating-points-copper-as-a-subcircuit)) with its loop inductances: hot loop, gate loops, common-source inductance ([§6.10a](#610a-loop-inductances-hot-loop-gate-loops-common-source-inductance)) and the copper's capacitance between its pins ([§6.10b](#610b-copper-capacitance-the-board-model-up-to-about-200-mhz)), and the board-ready copy of the circuit's QSpice schematic with that model in it ([§6.11](#611-board-ready-qspice-schematic-the-circuit-on-the-board-model-written-for-you)). The CISPR 25 conducted emission test of a QSpice circuit: LISNs, the transient run and an EMI receiver against the limits ([§6.12](#612-conducted-emissions-cispr-25-lisn-emi-receiver-and-limits)).
 
 ![Help menu](docs/images/menu_help.png)
 
@@ -1503,6 +1506,98 @@ The result lists every choice it made, so a different one (a driver referenced t
 the source pin) is a label to change in QSpice. Add your `.save` / `.tran` changes there too: the directives are
 copied as they are. Checked on the buck converter of the demonstration: the netlist is the same, element by
 element, as the hand-edited board schematic of the video.
+
+### 6.12 Conducted emissions (CISPR 25): LISN, EMI receiver and limits
+
+*SPICE > Conducted Emissions (CISPR 25, LISN + EMI Receiver)* simulates the conducted emission test of CISPR 25
+(voltage method, 150 kHz to 108 MHz) on a QSpice circuit and compares the result with the limits. Use it on the
+board-ready schematic (6.11) with the copper capacitance (6.10b): the board's inductances, their coupling and the
+copper's capacitance are then part of the path the noise takes to the supply. Your schematic is not changed: the
+test bench is a netlist in a new run folder, `EMI\<schematic>\` in the project (next to the schematic, in
+`EMI\`, when it belongs to no project).
+
+**The test bench.** The app takes QSpice's own netlist of the schematic, cuts the supply source out of the
+circuit and lets it feed the circuit through a LISN (line impedance stabilisation network, also called an
+artificial network) in each supply line, the circuit of the book this test follows (Hansen & Barchanski, *EMC
+Simulation of Electronic Systems*, Fig. 2.24 and Ch. 10): 5 ÂµH in the line, 1 ÂµF from its supply side to the
+table, 100 nF from its circuit side to the measurement port, 1 kÎ© there and the receiver's 50 Î©, all grounded
+to the metal table. The table is a node of its own (`EMI_TABLE`); the circuit's ground stays node 0, and the
+receiver voltages are taken against the table. The supply's negative side is tied to the table by 1 MÎ©, which
+only fixes the DC level.
+
+| Setting | Meaning |
+|---|---|
+| QSpice schematic | the circuit; the last board-ready schematic written is proposed |
+| Supply source | the independent voltage source that supplies the circuit; a DC source on a pin of the board model, or with a series resistance, is proposed |
+| LISN | 5 ÂµH (CISPR 25) or 50 ÂµH (CISPR 16-1-2, the same circuit with the larger inductor) |
+| Supply return | *through its own LISN* (two LISNs: a circuit grounded remotely in the vehicle) or *grounded at the table* (one LISN, in the positive line: a circuit grounded within 200 mm) |
+| Limits | CISPR 25 class 1 to 5 (5 is the strictest) |
+| Supply wires | the wires from the LISNs to the circuit: 200 mm, 50 mm over the table (CISPR 25), conductor diameter, spacing of the two; each wire's inductance, the mutual inductance, the capacitance to the table and between the wires, from the formulas of round wires over a ground plane, as two lumped sections. Unticked: the LISNs sit at the circuit's pins |
+| Capacitance to the table | the common-mode path: a circuit node and its capacitance to the table (a switch node through a MOSFET's tab insulation to a grounded heat sink: tens of pF; the circuit's ground through the case). Without any, only the differential-mode noise is seen, and the two lines read the same |
+| Stop time | the end of the transient run; the schematic's `.tran` is proposed |
+| Record | the end of the run that the receiver reads: it must be the steady state, after the soft start. At least 0.4 ms (the 9 kHz filter needs it); 1 ms is the default |
+| Max. time step | QSpice's largest step over the whole run, 2 ns by default (at most 4.6 ns for 108 MHz) |
+| Simulator | QSPICE64 (faster) or QSPICE80 |
+
+The run (`testbench.cir`) has the schematic's directives with its `.tran` replaced, its `.step`, `.ac`, `.op`
+and `.save` lines left out (listed in the notes), and `.save` of the receiver voltages only, so the file stays
+small. Relative `.lib` paths are made absolute and DLLs that the netlist names are copied beside it.
+
+**The receiver** (CISPR 16-1-1, as a time-domain receiver does it). The record is made uniform (1 ns),
+detrended so that its two ends meet, and transformed once. For each receiver frequency (every 4.5 kHz below 30
+MHz, every 60 kHz above) the spectrum is weighted by a Gaussian filter of the band's 6 dB bandwidth (9 kHz below
+30 MHz, 120 kHz above) and transformed back: the receiver's IF envelope over the record. The **peak** detector
+is its largest value, the **average** detector its mean, over the part of the record that the record's ends do
+not reach through the filter. The reading is calibrated like a receiver's: a sine of amplitude A reads A/âˆš2.
+Quasi-peak is not computed: it lies between peak and average, so a peak reading under the peak limit passes it.
+For a signal that repeats faster than the bandwidth (a converter switching at 100 kHz, below 30 MHz) all three
+detectors read the same, as the harmonics of the switching frequency; above 30 MHz (120 kHz) the same converter
+is a pulsed signal for the receiver and the peak reads higher than the average, as in a real test.
+
+**Limits.** CISPR 25's average limits of the book's Table 10.1 (after Adamczyk, 2018): LW 0.15 to 0.30 MHz, MW
+0.53 to 1.8 MHz, SW 5.9 to 6.2 MHz, CB 26 to 28 MHz, VHF I 30 to 54 MHz, TV I 41 to 88 MHz, VHF II 68 to 87
+MHz and FM 76 to 108 MHz, for classes 1 to 5; the peak limits are 20 dB above them (checked for class 5 against
+the published peak limits of LW, MW, CB and FM). **Check them against your copy of the standard or the
+customer's specification**: they are written to `emi_limits.json` in the run folder; after you edit that file
+the run can be evaluated again without simulating (`python -m app.emi <run>\config.json --evaluate` in the
+application's folder).
+
+**The result.** A window with the spectra of both lines (peak and average, dBÂµV) against the limit lines, and a
+table per band and detector: the highest level, where, the limit and the margin (limit minus level: negative is
+over the limit), and the smallest margin of all. The run folder keeps it: `emi_spectrum.png`,
+`emi_spectrum.csv` (every receiver frequency), `emi.txt`, `emi_result.json`, and the test bench with its
+waveforms (`testbench.cir`, `.qraw`: open the `.cir` in QSpice to look at the LISN voltages, `V(EMI_P_RX)` and
+`V(EMI_N_RX)` against `V(EMI_TABLE)`).
+
+**How long.** The board model makes the run slow: its small inductances and the copper's capacitance ring at
+hundreds of MHz at every switching edge. On the demonstration buck (100 kHz, 4.6 ms at 2 ns, QSPICE64) the bench
+took 20 s without the board model, 3 minutes on the compact board model and 6 to 10 minutes with its copper
+capacitance. Make the run no longer than the circuit needs to settle: start a long soft start with a shorter
+one for this test, or start from the operating point.
+
+**Checks.** If the record is 0.8 ms or longer, the receiver also reads its two halves separately and reports
+the largest difference between them in any band's highest level (bands more than 40 dB under the limit are
+skipped). Over 3 dB is reported as *not steady*: start the record later. The demonstration buck's settled record
+differs by 2.3 dB; a record taken during its soft start differs by 5.9 dB.
+
+How the app was checked:
+- The receiver alone: a sine reads its rms value to 0.01 dB, the filter is 6.02 dB down at ±4.5 kHz, and a
+  100 kHz pulse train reads its Fourier harmonics below 30 MHz with peak and average equal.
+- The demonstration buck (12 V to 5 V, 100 kHz, an input filter of 47 µH and 27 µF), two LISNs, no wires, no
+  capacitance to the table. Without the board model the LISN reads -1 dBµV at 200 kHz and -49 dBµV at 1 MHz:
+  the filter's attenuation, as a hand estimate gives. On the compact board model it reads a flat comb of
+  about 12 dBµV from 1 to 30 MHz, rising to 25 dBµV at 100 MHz, the same with and without the copper's
+  capacitance. A flat comb is what impulses at the switching edges give: the hot loop's current step couples
+  into the input wiring through the board's mutual inductances (about 14 pH would do it), past the filter.
+  No input filter removes this: the layout does.
+- The simulation itself: the band maxima agree within 1.5 dB (2.2 dB in SW) at time steps of 2, 1 and 0.5 ns,
+  within 1 dB with tolerances 10 to 1000 times tighter (reltol 1e-4, vntol 1 nV), and within about 1 dB between
+  QSPICE64 and QSPICE80.
+
+**Limits of the model.** The common-mode path is only what you enter as capacitance to the table. The board
+model is lumped, for up to about 200 MHz (6.10b). The LISN is the standard's ideal circuit (a real one departs
+from it above 108 MHz). The supply wires are two lumped sections. Quasi-peak is not computed. The limits must be
+checked against the standard you test to.
 
 ## 7. Recipes
 

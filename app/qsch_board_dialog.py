@@ -265,6 +265,7 @@ class BoardSchematicDialog(QDialog):
             QMessageBox.warning(self, "Not written", "The schematic was not written:\n\n"
                                 + "\n".join(res["problems"][:12]))
             return
+        self._qs.setValue("board_qsch/written", out)
         self.info.setPlainText(f"Written: {out}\n\nQSpice's netlist of it was checked: with the board's pins of "
                                f"each net shorted it is the original circuit, and every pin sits on its board "
                                f"pin.\n\nConnections chosen:\n{notes}")

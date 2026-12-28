@@ -272,6 +272,9 @@ class MainWindow(QMainWindow):
         act_loops.triggered.connect(self._loop_inductances)
         act_bcap = spice_menu.addAction("Copper Capacitance for a Board Model (Elmer)...")
         act_bcap.triggered.connect(self._board_capacitance)
+        spice_menu.addSeparator()
+        act_emi = spice_menu.addAction("Conducted Emissions (CISPR 25, LISN + EMI Receiver)...")
+        act_emi.triggered.connect(self._conducted_emissions)
 
         help_menu = m.addMenu("&Help")
         act_guide = help_menu.addAction("User Guide")
@@ -1533,6 +1536,75 @@ class MainWindow(QMainWindow):
         font.setFamily("Consolas")
         box.setFont(font)
         box.exec()
+
+    def _conducted_emissions(self):
+        """CISPR 25 conducted emissions of a QSpice circuit (app.emi): the LISN test bench, QSpice and the EMI
+        receiver in a separate process, in a new run folder (EMI\\<schematic> in the project)."""
+        from PySide6.QtWidgets import QApplication
+        from . import layout
+        from .emi_dialog import EmiDialog, EmiResultDialog
+        dlg = EmiDialog(self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        cfg = dlg.config()
+        qsch = cfg["qsch"]
+        root = layout.find_project(os.path.dirname(qsch)) or self.project_root
+        parent = layout.kind_dir(root, "emi") if root else os.path.join(os.path.dirname(qsch), "EMI")
+        os.makedirs(parent, exist_ok=True)
+        stem = layout.safe_name(os.path.splitext(os.path.basename(qsch))[0], "emi")
+        run_dir = os.path.normpath(os.path.join(parent, layout.unique_name(parent, stem)))
+        os.makedirs(run_dir)
+        cfg["run_dir"], cfg["name"] = run_dir, os.path.basename(run_dir)
+        cfg_path = os.path.join(run_dir, "config.json")
+        with open(cfg_path, "w") as fh:
+            json.dump(cfg, fh, indent=1)
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.MergedChannels)
+        proc.setWorkingDirectory(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from .busy import BusyDialog
+        wait = BusyDialog("Netlisting the schematic ...", "Stop", self, "Conducted emissions")
+        wait.show()
+        log, pending = [], ""
+
+        def take(chunk: str, final: bool = False):
+            nonlocal pending
+            pending += chunk
+            lines = pending.split("\n")
+            pending = "" if final else lines.pop()
+            for ln in lines:
+                ln = ln.rstrip("\r")
+                if ln.startswith("PROGRESS "):
+                    parts = ln.split(" ", 2)
+                    try:
+                        wait.set_progress(float(parts[1]), parts[2] if len(parts) > 2 else "")
+                    except ValueError:
+                        pass
+                elif ln.strip():
+                    log.append(ln + "\n")
+                    wait.setLabelText(ln[:160])
+
+        proc.start(sys.executable, ["-W", "ignore", "-m", "app.emi", cfg_path])
+        wait.attach(proc.processId())
+        while not proc.waitForFinished(200):
+            QApplication.processEvents()
+            chunk = bytes(proc.readAll()).decode("utf-8", "replace")
+            if chunk:
+                wait.output_seen()
+                take(chunk)
+            if wait.wasCanceled():
+                _kill_tree(proc)                         # QSpice runs as a child: stop it too
+                wait.close()
+                self.statusBar().showMessage("Conducted emissions stopped")
+                return
+        take(bytes(proc.readAll()).decode("utf-8", "replace"), final=True)
+        wait.close()
+        text = "".join(log)
+        with open(os.path.join(run_dir, "run.log"), "w", encoding="utf-8") as fh:
+            fh.write(text)
+        if proc.exitCode() != 0 or "EMI DONE" not in text:
+            QMessageBox.critical(self, "Conducted emissions failed", text[-2500:] or "no output")
+            return
+        EmiResultDialog(run_dir, self).exec()
 
     def _board_schematic(self):
         """A copy of the circuit's QSpice schematic with the board model in it (app.qsch_board)."""
