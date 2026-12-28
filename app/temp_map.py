@@ -127,9 +127,11 @@ def inject(problem: dict, tmap: dict) -> dict:
     """The problem with the per-voxel arrays in every sweep (shared arrays, not copies)."""
     if not tmap:
         return problem
-    for sw in problem["sweep_solver"].values():
-        for mat, arr in tmap.items():
-            zero = [0.0] * len(arr) if isinstance(arr, list) else np.zeros_like(arr)
+    for mat, arr in tmap.items():
+        # same shape as the real part: (n,) or, with the fast z grid's anisotropic copper, (n, 3); one zero
+        # array for all the sweeps (one per sweep made every parallel solve receive 31 copies: 75 MB)
+        zero = np.zeros_like(np.asarray(arr, float)).tolist() if isinstance(arr, list) else np.zeros_like(arr)
+        for sw in problem["sweep_solver"].values():
             sw["param"]["material_val"][mat] = {"rho_re": arr, "rho_im": zero}
     return problem
 

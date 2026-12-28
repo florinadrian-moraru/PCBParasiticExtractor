@@ -1005,7 +1005,11 @@ def suggest_settings(model: BoardModel, fmin: float = DEFAULT_FMIN, fmax: float 
 def pick_n_jobs(case: PeecCase, max_gb: float = 12.0) -> int:
     """How many sweeps to solve at the same time: every sweep is independent and one solve uses about
     one core (measured: FFT thread count made no difference), so parallel sweeps are the speed-up.
-    Limited by the cores (half of them, leaving the machine usable), the number of sweeps and memory."""
+    Limited by the cores (half of them, leaving the machine usable), the number of sweeps and memory.
+    Measured again on a 24-thread laptop (demo board, 0.77 M cells, fast z grid): with 12 parallel sweeps,
+    all / 2 / 1 FFT threads per sweep came within 5 % of each other; 12 parallel sweeps were 28 % faster than 8
+    (24 harmonics). Starting the highest frequencies first gained nothing; nor did sending the operators to
+    each worker once instead of with every sweep (3 s of 430 s)."""
     import os
     per_job = GB_PER_JOB_BASE + GB_PER_MCELL * case.grid["cells"] / 1e6
     by_mem = int((0.8 * max_gb) // per_job)
