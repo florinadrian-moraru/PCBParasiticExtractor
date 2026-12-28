@@ -10,11 +10,11 @@ import os
 
 from PySide6.QtCore import QSettings, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
                                QHeaderView, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
-from . import board_compact, layout, qsch_board
+from . import board_cap, board_compact, layout, qsch_board
 from .msgbox import MessageBox as QMessageBox
 
 
@@ -26,7 +26,7 @@ def newest_board_lib(project_root: str) -> str:
     for r in layout.list_runs(project_root, "spice"):
         if not os.path.isfile(os.path.join(base, r, "board_pins.txt")):
             continue
-        libs = glob.glob(os.path.join(base, r, "*.lib"))
+        libs = [p for p in glob.glob(os.path.join(base, r, "*.lib")) if not board_cap.is_c_lib(p)]
         full = [p for p in libs if not p.endswith("_compact.lib")]
         if full or libs:                                   # a compact-only run has its _compact.lib alone
             return (full or libs)[0]
@@ -88,6 +88,15 @@ class BoardSchematicDialog(QDialog):
                              "the compact version gets it now, from its Zc.mat.")
         self.kind.currentIndexChanged.connect(lambda *_: self._invalidate())
         form.addRow("Board model version:", self.kind)
+        self.with_c = QCheckBox("With the copper capacitance (the _C version from SPICE > Copper Capacitance for a "
+                                "Board Model)")
+        self.with_c.setToolTip("The same board model with the capacitance between the nets' copper (Elmer) between "
+                               "its pins: for switching edges, ringing and EMI up to the board's first resonances.")
+        self.with_c.toggled.connect(lambda *_: self._invalidate())
+        form.addRow("", self.with_c)
+        self.lib.textChanged.connect(lambda *_: self._c_available())
+        self.kind.currentIndexChanged.connect(lambda *_: self._c_available())
+        self._c_available()
         lay.addLayout(form)
         self.read_btn = QPushButton("Read the schematic and the board model")
         self.read_btn.setAutoDefault(False)
@@ -118,6 +127,15 @@ class BoardSchematicDialog(QDialog):
                 return cand
         return last if os.path.isfile(last) else ""
 
+    def _c_available(self):
+        """The capacitance option is offered when the run has a _C version of the board model."""
+        lib = self.lib.text().strip()
+        run = os.path.dirname(lib) if lib else ""
+        has = bool(run) and any(os.path.isfile(board_cap.c_path(p)) for p in board_cap.board_libs(run))
+        self.with_c.setEnabled(has)
+        if not has:
+            self.with_c.setChecked(False)
+
     def _invalidate(self):
         self._prep = None
         self.write_btn.setEnabled(False)
@@ -126,6 +144,10 @@ class BoardSchematicDialog(QDialog):
         p, _ = QFileDialog.getOpenFileName(self, "Choose", os.path.dirname(w.text()) or "", filt)
         if p:
             p = os.path.normpath(p)
+            if w is self.lib and board_cap.is_c_lib(p):             # a _C version: its board model, ticked
+                p = board_cap.base_path(p)
+                w.setText(p)
+                self.with_c.setChecked(True)
             if w is self.lib and p.endswith("_compact.lib"):
                 self.kind.setCurrentIndex(0)
                 if os.path.isfile(board_compact.full_path(p)):      # else a compact-only run: keep it
@@ -134,6 +156,19 @@ class BoardSchematicDialog(QDialog):
             self._invalidate()
 
     def _lib_to_use(self, lib: str) -> str:
+        """The chosen version's .lib (with the capacitance: its _C version)."""
+        x = self._base_lib(lib)
+        if not self.with_c.isChecked():
+            return x
+        c = board_cap.c_path(x)
+        if not os.path.isfile(c):
+            raise board_compact.CompactError(
+                f"{os.path.basename(c)} is not there: the copper capacitance was added before this version of the "
+                f"board model existed. Run SPICE > Copper Capacitance for a Board Model again, or choose the "
+                f"other version.")
+        return c
+
+    def _base_lib(self, lib: str) -> str:
         """The chosen version's .lib; the compact one is made from the run's Zc.mat when it is missing."""
         if lib.endswith("_compact.lib") and not os.path.isfile(board_compact.full_path(lib)):
             if self.kind.currentIndex() == 1:
@@ -183,7 +218,9 @@ class BoardSchematicDialog(QDialog):
                           "pin 2 when it is +I(X); a series 0 V sense source leads on to the part it measures.")
             self.table.setCellWidget(r, 2, cb)
         n_parts = sum(len(q["parts"]) for q in p["pins"])
-        which = f"{os.path.basename(p['lib'])} ({'compact' if p['lib'].endswith('_compact.lib') else 'full'})"
+        stem = os.path.splitext(board_cap.base_path(p["lib"]))[0]
+        which = (f"{os.path.basename(p['lib'])} ({'compact' if stem.endswith('_compact') else 'full'}"
+                 f"{', with the copper capacitance' if board_cap.is_c_lib(p['lib']) else ''})")
         how = ("from the currents the loss run gave the terminals" if self._mapping
                else "by name (no loss run kept its current mapping): check every row")
         self.info.setPlainText(
@@ -203,7 +240,9 @@ class BoardSchematicDialog(QDialog):
         if self._prep is None:
             return
         qsch = self._prep["qsch"]
-        tag = "_on_board_compact" if self._prep["lib"].endswith("_compact.lib") else "_on_board"
+        stem = os.path.splitext(board_cap.base_path(self._prep["lib"]))[0]
+        tag = ("_on_board_compact" if stem.endswith("_compact") else "_on_board") + (
+            "_C" if board_cap.is_c_lib(self._prep["lib"]) else "")
         default = qsch_board.free_name(os.path.splitext(qsch)[0] + tag + ".qsch")
         out, _ = QFileDialog.getSaveFileName(self, "Write the board-ready schematic", default,
                                              "QSpice schematic (*.qsch)")

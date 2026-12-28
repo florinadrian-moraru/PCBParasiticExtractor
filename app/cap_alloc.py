@@ -99,39 +99,44 @@ def allocate_capacitance(model, port_defs, cap_by_net, reach_mm: Optional[float]
             for n in (a, b):
                 if n not in shapes:
                     shapes[n] = net_shape(model, n)
-            ga, gb = shapes[a], shapes[b]
-            hot = ga.buffer(reach).intersection(gb.buffer(reach)) if not (ga.is_empty or gb.is_empty) else Polygon()
-            pa = np.array([[t[0], t[1]] for t in ta])
-            pb = np.array([[t[0], t[1]] for t in tb])
-            slices = []
-            if hot.is_empty or hot.area < 1e-6:
-                # never within reach: put it at the two closest terminals
-                d = np.linalg.norm(pa[:, None, :] - pb[None, :, :], axis=2)
-                i, j = np.unravel_index(int(np.argmin(d)), d.shape)
-                slices = [(ta[i][2], tb[j][2], 1.0)]
+            slices, note = split_between(shapes[a], shapes[b], ta, tb, reach)
+            if note:
                 out.notes.append(f"{a} <-> {b}: the nets never come within {reach:g} mm, so the "
                                  f"{c * 1e12:.3g} pF sits at their closest ports.")
-            else:
-                x0, y0, x1, y1 = hot.bounds
-                cell = max(GRID_MIN_CELL_MM, math.sqrt(max((x1 - x0) * (y1 - y0), 1e-9) / GRID_TARGET_SAMPLES))
-                import shapely
-                xs = np.arange(x0 + cell / 2, x1, cell)
-                ys = np.arange(y0 + cell / 2, y1, cell)
-                gx, gy = np.meshgrid(xs, ys, indexing="ij")
-                inside = shapely.contains_xy(hot, gx.ravel(), gy.ravel())
-                pts = np.column_stack([gx.ravel()[inside], gy.ravel()[inside]])
-                if len(pts) == 0:
-                    pts = np.array([[hot.centroid.x, hot.centroid.y]])
-                ia = np.argmin(np.linalg.norm(pts[:, None, :] - pa[None, :, :], axis=2), axis=1)
-                ib = np.argmin(np.linalg.norm(pts[:, None, :] - pb[None, :, :], axis=2), axis=1)
-                pair, count = np.unique(np.column_stack([ia, ib]), axis=0, return_counts=True)
-                frac = count / count.sum()
-                keep = frac >= MIN_SLICE_FRACTION
-                frac = frac[keep] / frac[keep].sum()
-                slices = [(ta[int(i)][2], tb[int(j)][2], float(f)) for (i, j), f in zip(pair[keep], frac)]
             # merge slices that land on the same pair of pins (co-located terminals)
             merged: dict = {}
             for (s, t, f) in slices:
                 merged[(s, t)] = merged.get((s, t), 0.0) + f
             out.slices[key] = [(s, t, f) for (s, t), f in merged.items()]
     return out
+
+
+def split_between(ga, gb, ta, tb, reach: float):
+    """Shares of one net pair's capacitance per (terminal of A, terminal of B): ([(key a, key b, fraction)],
+    fell_back). ga, gb: the nets' plan-view copper (net_shape); ta, tb: [(x, y, key)] of their terminals. The
+    coupling region (both nets within `reach`) is sampled; each sample goes to its nearest terminal of A and of B.
+    fell_back is True when the nets never come within reach (all of it at the two closest terminals)."""
+    import shapely
+    pa = np.array([[t[0], t[1]] for t in ta])
+    pb = np.array([[t[0], t[1]] for t in tb])
+    hot = ga.buffer(reach).intersection(gb.buffer(reach)) if not (ga.is_empty or gb.is_empty) else Polygon()
+    if hot.is_empty or hot.area < 1e-6:
+        d = np.linalg.norm(pa[:, None, :] - pb[None, :, :], axis=2)
+        i, j = np.unravel_index(int(np.argmin(d)), d.shape)
+        return [(ta[i][2], tb[j][2], 1.0)], True
+    x0, y0, x1, y1 = hot.bounds
+    cell = max(GRID_MIN_CELL_MM, math.sqrt(max((x1 - x0) * (y1 - y0), 1e-9) / GRID_TARGET_SAMPLES))
+    xs = np.arange(x0 + cell / 2, x1, cell)
+    ys = np.arange(y0 + cell / 2, y1, cell)
+    gx, gy = np.meshgrid(xs, ys, indexing="ij")
+    inside = shapely.contains_xy(hot, gx.ravel(), gy.ravel())
+    pts = np.column_stack([gx.ravel()[inside], gy.ravel()[inside]])
+    if len(pts) == 0:
+        pts = np.array([[hot.centroid.x, hot.centroid.y]])
+    ia = np.argmin(np.linalg.norm(pts[:, None, :] - pa[None, :, :], axis=2), axis=1)
+    ib = np.argmin(np.linalg.norm(pts[:, None, :] - pb[None, :, :], axis=2), axis=1)
+    pair, count = np.unique(np.column_stack([ia, ib]), axis=0, return_counts=True)
+    frac = count / count.sum()
+    keep = frac >= MIN_SLICE_FRACTION
+    frac = frac[keep] / frac[keep].sum()
+    return [(ta[int(i)][2], tb[int(j)][2], float(f)) for (i, j), f in zip(pair[keep], frac)], False

@@ -29,7 +29,7 @@ from .fh_settings_dialog import FastHenrySettingsDialog
 from .pypeec_gen import PeecBuildError
 from .fasthenry_gen import pad_at_point
 from .peec_dialog import PeecRunDialog, PeecSettingsDialog, summarize_zc
-from .elmer_gen import build_geometry as build_elmer_geometry, build_sif as build_elmer_sif, ElmerBuildError
+from .elmer_gen import ElmerBuildError
 from .spice_gen import (
     parse_zc_mat, parse_cmatrix, build_spice_subcircuit, SpiceGenError,
     valid_subckt_name, suggest_subckt_name, write_labeled_cmatrix, DEFAULT_PRUNE_BELOW,
@@ -270,6 +270,8 @@ class MainWindow(QMainWindow):
         act_bsch.triggered.connect(self._board_schematic)
         act_loops = spice_menu.addAction("Loop Inductances of a Board Model (hot loop, gate loops)...")
         act_loops.triggered.connect(self._loop_inductances)
+        act_bcap = spice_menu.addAction("Copper Capacitance for a Board Model (Elmer)...")
+        act_bcap.triggered.connect(self._board_capacitance)
 
         help_menu = m.addMenu("&Help")
         act_guide = help_menu.addAction("User Guide")
@@ -877,17 +879,29 @@ class MainWindow(QMainWindow):
                                    "Capacitance case (Elmer)")
         if not out_dir:
             return
+        # The mesh of app.board_cap: each net's surface from its own copper (nets whose bounding boxes overlap,
+        # a trace over a plane, keep their own surfaces), quadratic elements, an iterative solver.
+        from . import board_cap
+        nets, warnings = [], []
+        for port in point_ports:
+            net = self.model.net_at_point(*port.points[0])
+            if net is None:
+                warnings.append(f"Port '{port.name}': no net found at its point, skipped.")
+            elif net not in nets:
+                nets.append(net)
+        if not nets:
+            QMessageBox.critical(self, "Cannot generate Elmer case",
+                                 "No point ports resolved to a net. Switch to 'Define point port' and click one "
+                                 "pad/via per conductor you want in the capacitance matrix.")
+            return
         try:
-            msh_path, net_tag, body_tag, region_by_label, warnings = build_elmer_geometry(
-                self.model, point_ports, out_dir, mesh_name="board")
-        except ElmerBuildError as exc:
+            msh_path, net_tag, body_tag, region_by_label, w = board_cap.build_mesh(
+                self.model, nets, out_dir, board_cap.H_DEFAULT_MM, log=lambda *_a: None)
+            board_cap.write_sif(out_dir, net_tag, body_tag, region_by_label)
+        except (ElmerBuildError, board_cap.BoardCapError) as exc:
             QMessageBox.critical(self, "Cannot generate Elmer case", str(exc))
             return
-
-        sif_text = build_elmer_sif("board", net_tag, body_tag, region_by_label)
-        sif_path = os.path.join(out_dir, "case.sif")
-        with open(sif_path, "w") as fh:
-            fh.write(sif_text)
+        warnings = [type("W", (), {"message": m})() for m in warnings + w]
 
         self._last_elmer_case_dir = out_dir
         self._last_elmer_mesh_path = msh_path
@@ -973,7 +987,7 @@ class MainWindow(QMainWindow):
             grid_result = subprocess.run([grid_exe, "14", "2", mesh_file], cwd=case_dir,
                                           capture_output=True, text=True, timeout=120)
             solve_result = subprocess.run([solver_exe, "case.sif"], cwd=case_dir,
-                                           capture_output=True, text=True, timeout=300)
+                                           capture_output=True, text=True, timeout=3600)
         except Exception as exc:
             QMessageBox.critical(self, "Run failed", str(exc))
             return
@@ -1410,6 +1424,111 @@ class MainWindow(QMainWindow):
         box = QMessageBox(self)
         box.setWindowTitle("Loop inductances")
         box.setText(f"Board model run {os.path.basename(os.path.normpath(run))}\n\n{text}{written}")
+        font = box.font()
+        font.setFamily("Consolas")
+        box.setFont(font)
+        box.exec()
+
+    def _board_capacitance(self):
+        """The copper's capacitance between the pins of a finished board model (app.board_cap): mesh, Elmer and
+        the _C versions of the model in a separate process; its log is shown while it runs."""
+        import pickle
+        from PySide6.QtWidgets import QApplication
+        from . import board_cap, layout, loops
+        from .board_cap_dialog import BoardCapDialog
+        if not self.model.features or not self.model.stackup:
+            QMessageBox.information(self, "Open the board first", "Open the project of the board model (its copper "
+                                                                  "and stackup are meshed).")
+            return
+        dlg = BoardCapDialog(loops.newest_board_run(self.project_root), self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        cfg = dlg.config()
+        run = cfg["board_run"]
+        try:
+            case = board_cap.load_case(run)
+        except (board_cap.BoardCapError, OSError, ValueError, KeyError) as exc:
+            QMessageBox.critical(self, "Copper capacitance", str(exc))
+            return
+        nets = {t["net"] for t in case["terminals"]}
+        missing = sorted(nets - set(self.model.net_names()))
+        if missing:
+            QMessageBox.critical(self, "Another board", "The board open in the application has no net "
+                                 f"{', '.join(missing)} of this board model: open its project first.")
+            return
+        old = [board_cap.c_path(p) for p in board_cap.board_libs(run) if os.path.exists(board_cap.c_path(p))]
+        if old:
+            if QMessageBox.question(self, "Replace?", "This board model has the capacitance versions already:\n"
+                                    + "\n".join(os.path.basename(p) for p in old)
+                                    + "\n\nReplace them with the new ones?") != QMessageBox.Yes:
+                return
+            cfg["replace"] = True
+        root = layout.find_project(run) or self.project_root
+        parent = layout.kind_dir(root, "c_elmer") if root else run
+        os.makedirs(parent, exist_ok=True)
+        case_dir = os.path.normpath(os.path.join(parent, layout.unique_name(
+            parent, os.path.basename(os.path.normpath(run)) + "_cap")))
+        os.makedirs(case_dir)
+        cfg["case_dir"] = case_dir
+        with open(os.path.join(case_dir, "model.pkl"), "wb") as fh:
+            pickle.dump(self.model, fh)
+        cfg_path = os.path.join(case_dir, "config.json")
+        with open(cfg_path, "w") as fh:
+            json.dump(cfg, fh, indent=1)
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.MergedChannels)
+        proc.setWorkingDirectory(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from .busy import BusyDialog
+        wait = BusyDialog("Meshing the board ...", "Stop", self, "Copper capacitance")
+        wait.show()
+        log, pending = [], ""
+
+        def take(chunk: str, final: bool = False):
+            nonlocal pending
+            pending += chunk
+            lines = pending.split("\n")
+            pending = "" if final else lines.pop()
+            for ln in lines:
+                ln = ln.rstrip("\r")
+                if ln.startswith("PROGRESS "):
+                    parts = ln.split(" ", 2)
+                    try:
+                        wait.set_progress(float(parts[1]), parts[2] if len(parts) > 2 else "")
+                    except ValueError:
+                        pass
+                elif ln.strip():
+                    log.append(ln + "\n")
+                    wait.setLabelText(ln[:160])
+
+        proc.start(sys.executable, ["-W", "ignore", "-m", "app.board_cap", cfg_path])
+        wait.attach(proc.processId())
+        while not proc.waitForFinished(200):
+            QApplication.processEvents()
+            chunk = bytes(proc.readAll()).decode("utf-8", "replace")
+            if chunk:
+                wait.output_seen()
+                take(chunk)
+            if wait.wasCanceled():
+                _kill_tree(proc)                         # ElmerSolver runs as a child: stop it too
+                wait.close()
+                self.statusBar().showMessage("Copper capacitance stopped")
+                return
+        take(bytes(proc.readAll()).decode("utf-8", "replace"), final=True)
+        wait.close()
+        text = "".join(log)
+        with open(os.path.join(case_dir, "run.log"), "w", encoding="utf-8") as fh:
+            fh.write(text)
+        if proc.exitCode() != 0 or "BOARD-CAP DONE" not in text:
+            QMessageBox.critical(self, "Copper capacitance failed", text[-2500:] or "no output")
+            return
+        try:
+            with open(os.path.join(run, "board_cap.txt")) as fh:
+                rep = fh.read()
+        except OSError:
+            rep = text[-4000:]
+        box = QMessageBox(self)
+        box.setWindowTitle("Copper capacitance")
+        box.setText(rep + f"\nElmer case: {case_dir}")
         font = box.font()
         font.setFamily("Consolas")
         box.setFont(font)

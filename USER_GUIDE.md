@@ -35,6 +35,7 @@ This guide assumes you have never used a field solver. Read section 1–3 once, 
    - 6.9 Use the subcircuit in QSpice
    - 6.10 Board model for QSpice: the operating point's copper as a subcircuit
    - 6.10a Loop inductances: hot loop, gate loops, common-source inductance
+   - 6.10b Copper capacitance: the board model up to about 200 MHz
    - 6.11 Board-ready QSpice schematic: the circuit on the board model, written for you
 7. [Recipes](#7-recipes)
 8. [Checking that the numbers make sense](#8-checking-that-the-numbers-make-sense)
@@ -254,7 +255,7 @@ highlighted on the board.*
 
 ![SPICE menu](docs/images/menu_spice.png)
 
-**SPICE**: the R+L+C subcircuit between your ports ([§6.8](#68-generate-the-spice-subcircuit-every-setting), [§6.9](#69-use-the-subcircuit-in-qspice)), and the board model with pins at the parts and terminals of the operating point ([§6.10](#610-board-model-for-qspice-the-operating-points-copper-as-a-subcircuit)) with its loop inductances: hot loop, gate loops, common-source inductance ([§6.10a](#610a-loop-inductances-hot-loop-gate-loops-common-source-inductance)), and the board-ready copy of the circuit's QSpice schematic with that model in it ([§6.11](#611-board-ready-qspice-schematic-the-circuit-on-the-board-model-written-for-you)).
+**SPICE**: the R+L+C subcircuit between your ports ([§6.8](#68-generate-the-spice-subcircuit-every-setting), [§6.9](#69-use-the-subcircuit-in-qspice)), and the board model with pins at the parts and terminals of the operating point ([§6.10](#610-board-model-for-qspice-the-operating-points-copper-as-a-subcircuit)) with its loop inductances: hot loop, gate loops, common-source inductance ([§6.10a](#610a-loop-inductances-hot-loop-gate-loops-common-source-inductance)) and the copper's capacitance between its pins ([§6.10b](#610b-copper-capacitance-the-board-model-up-to-about-200-mhz)), and the board-ready copy of the circuit's QSpice schematic with that model in it ([§6.11](#611-board-ready-qspice-schematic-the-circuit-on-the-board-model-written-for-you)).
 
 ![Help menu](docs/images/menu_help.png)
 
@@ -1197,13 +1198,18 @@ Capacitance is a separate, static (frequency-independent) calculation.
    plane above/below it, a neighbouring trace…). **Nets without a point port are not in the model** — their
    coupling is missing, not zero-by-design.
 2. **Extract > Generate Elmer Case (C)…** — pick an empty output folder. It builds the 3-D board (dielectric
-   layers from the stackup, air 1–10 mm above and below, 5 mm margin around the board), meshes it (0.08 mm near
-   copper to 3 mm far away) and writes `board.msh` and `case.sif`. These meshing values are fixed. Optionally
-   **Open Mesh in Gmsh** to look at it.
-3. **Extract > Run Elmer (Convert + Solve)** runs ElmerGrid and ElmerSolver (it takes a moment and the window
+   layers from the stackup, air 1–10 mm above and below, 5 mm margin around the board), meshes it and writes
+   `board.msh` and `case.sif`. The mesh is that of 6.10b: each net's surface from its own copper (a trace over a
+   plane keeps its own surface), quadratic elements of 0.2 mm next to the copper growing to 1.5 mm, and an
+   iterative solver. Up to version 1.0.6 the nets' surfaces were found by their bounding boxes, which tagged a
+   net inside another's box (a trace over a plane) to both, and linear elements overestimated the capacitance:
+   repeat capacitance runs made with those versions. Optionally **Open Mesh in Gmsh** to look at it.
+3. **Extract > Run Elmer (Convert + Solve)** runs ElmerGrid and ElmerSolver (a minute or two; the window
    waits). The result is `cmatrix.txt` and, next to it, a readable **`cmatrix_labeled.txt`** with the net of
    every row, each pair's capacitance in pF/fF and the matrix in pF.
 4. **Extract > Write Labeled Capacitance Matrix…** does the same for any existing `cmatrix.txt`.
+
+For the capacitance of the whole board between the pins of a board model, use 6.10b instead.
 
 `cmatrix.txt` holds pairwise coupling capacitances (the diagonal is ~0; it does not contain capacitance to
 anything that was not a conductor of the run). The dielectric permittivity comes from the stackup's Dk.
@@ -1380,6 +1386,81 @@ The hot loop agrees with a run of the same board without gate terminals (0.750 n
 The gate loops are long because the drive comes in through the connector J3 at the board's edge. A driver IC
 next to the switches would shorten them. R6 (Q1) and R7 (Q2), from the gate to the source net, were correctly
 left out as pull-downs.
+
+### 6.10b Copper capacitance: the board model up to about 200 MHz
+
+The board model (6.10) has the copper's resistance and inductance between its pins. *SPICE > Copper
+Capacitance for a Board Model (Elmer)…* adds the capacitance between the nets' copper: the switch node to
+ground, the input plane to the output plane, a gate trace to the drain copper. With it the model also covers
+switching edges, ringing and conducted EMI up to the frequencies where the board itself starts to resonate. The
+parts' own capacitance is not in it: a MOSFET's Coss, a diode's junction and the capacitors belong to the
+circuit's models, as before.
+
+**What it does.**
+1. The board open in the application is meshed in 3-D: the dielectric layers of the stackup, air above and
+   below, and the copper of **every net** of the board cut out of them. Each net's surface comes from its own
+   copper, so a ground pour around everything keeps only its own surfaces. The elements are quadratic
+   tetrahedra, about the chosen cell size next to the copper (0.2 mm by default), growing slowly to 1.5 mm
+   3 mm away.
+2. Elmer (StatElecSolve) gives the capacitance between every pair of nets. Nets with no pin in the board model
+   (a diode's anode net, a signal trace) are floating copper: they are eliminated from the matrix (no charge on
+   them) and their coupling goes to the nets around them.
+3. Each net pair's capacitance is split over the two nets' pins: the region where the two nets' copper comes
+   within one dielectric thickness of each other is sampled, and every sample goes to its nearest pin of each
+   net. A plane with pins along its edge gets its capacitance spread along that edge, not lumped at one pin.
+4. The board model is written again with these capacitors between its pins: `<run>_C.lib` and
+   `<run>_compact_C.lib` (whichever versions the run has), each with its `.qsym`. They have the same pins as the
+   board model, and the subcircuit is `<NAME>_C`. The run's own files are not changed. `board_cap.txt` in the
+   run folder lists the capacitance of every net pair and every capacitor. The Elmer case goes to
+   `C_Elmer\<run>_cap` (a new folder each time; about 330 MB for the demonstration board, mostly the mesh: it
+   can be deleted afterwards, the figures are in `board_cap.txt`).
+
+**Settings.**
+- *Board model run*: the newest board model run of the project is proposed. The board must be the one open in
+  the application, because its copper is meshed.
+- *Mesh cell next to the copper* (0.2 mm): finite elements overestimate capacitance, and a finer mesh lowers the
+  figures towards the true value. Half the cell costs four to five times the memory and time.
+- *Check the mesh* (on): a first solve at twice the cell size. `board_cap.txt` then says how much the figures
+  changed between the two (about a third more time).
+
+Elmer is found in the folder set with *Extract > Set Elmer Bin Directory*, or in
+`C:\Program Files\Elmer 9.0-Release`. The run happens in a separate process, with a Stop button.
+
+**In the simulation.** *Board-Ready QSpice Schematic* (6.11) has the option *With the copper capacitance*
+whenever the run has the `_C` versions. Or place `<run>_C.qsym` (or the compact one) instead of the board
+model's symbol: the pins are the same.
+
+**Up to which frequency.** The model is lumped: per net an inductance between its pins and the capacitance at
+the pins. That holds while the copper between neighbouring pins is short against the wavelength (a tenth of it
+is about 8 cm at 200 MHz in FR4), and while the board model's inductance is that of the frequencies in
+question. The compact model takes its inductance at the highest frequency of the board model run, so for EMI
+studies run the board model up to 100–200 MHz (*Compact model only* is enough). Its resistance stays the DC
+one, so the damping at those frequencies is somewhat low. The capacitance is also only as finely distributed as
+the pins are.
+
+**Example: the demonstration buck** (the compact-only board model of 6.10a, 12 nets, of which D1-A and D2-A have
+no pin): 126 capacitors, 21.7 pF in all, in 9 minutes with the check. The largest are:
+
+| Nets | C |
+|---|---|
+| GND – output (J2 pin 1) | 7.14 pF |
+| GND – input after L1 (C4 pad 1) | 5.25 pF |
+| GND – input connector (J1 pin 2) | 3.54 pF |
+| GND – switch node (J3 pin 2) | 1.75 pF |
+| GND – D2 cathode (gate drive) | 1.11 pF |
+| switch node – Q2 gate | 0.20 pF |
+
+**Checks** on that board:
+- *The model adds up.* QSpice's AC impedance between a pin of two nets (all other nets floating) gives the
+  effective capacitance of the Elmer matrix to four digits: 7.151 pF output – GND, 2.243 pF switch node – GND,
+  1.683 pF input – switch node. So the split over the pins loses nothing.
+- *Mesh.* The same board at 0.4, 0.2 and 0.1 mm gave figures that fall with the cell, as finite elements should.
+  The 0.2 mm figures are within 1.8 % of the 0.1 mm ones in the median and 6.8 % at most (31 minutes at 0.1 mm);
+  the 0.4 mm figures are within 6.3 % and 21 %. About half of the difference the mesh check reports is what is
+  left at the chosen cell.
+- *Plausibility.* The input plane (C4 pad 1) overlaps the bottom ground pour by 135 mm² across the 1.51 mm core
+  (εr 4.5): 3.55 pF as a parallel plate. Elmer gives 5.25 pF, the rest being the fringing field and the ground
+  pour beside it on the same layer.
 
 ### 6.11 Board-ready QSpice schematic: the circuit on the board model, written for you
 

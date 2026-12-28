@@ -201,21 +201,37 @@ def _add_polygon_solid(occ, outline, z0, z1, simplify_mm=0.0):
 
     z0m, z1m = z0 * MM, z1 * MM
     solids = []
+
+    def extrude(p):
+        outer_loop = _ring_to_loop(occ, p.exterior.coords, z0m, hole=False)
+        if outer_loop is None:
+            return []
+        hole_loops = [lp for lp in (
+            _ring_to_loop(occ, interior.coords, z0m, hole=True) for interior in p.interiors
+        ) if lp is not None]
+        surf = occ.addPlaneSurface([outer_loop, *hole_loops])
+        return [t for (d, t) in occ.extrude([(2, surf)], 0, 0, z1m - z0m) if d == 3]
+
     for p in polys:
         if p.is_empty or p.area <= 0:
             continue
         try:
-            outer_loop = _ring_to_loop(occ, p.exterior.coords, z0m, hole=False)
-            if outer_loop is None:
-                continue
-            hole_loops = [lp for lp in (
-                _ring_to_loop(occ, interior.coords, z0m, hole=True) for interior in p.interiors
-            ) if lp is not None]
-            surf = occ.addPlaneSurface([outer_loop, *hole_loops])
-            result = occ.extrude([(2, surf)], 0, 0, z1m - z0m)
+            solids.extend(extrude(p))
+            continue
+        except Exception:
+            pass
+        # A pour outline can keep a sliver after buffer(0): a slit (in a hole) or a spike (of copper) out and
+        # back along the same line, its two sides a few nanometres apart, below OCC's tolerance, so OCC merges
+        # the vertices and the loop is "not closed" (the demonstration buck's bottom GND pour). Closing then
+        # opening by 1 um fills slits and removes spikes thinner than 2 um; mitred joins keep the corners.
+        try:
+            kw = dict(join_style=2, mitre_limit=10)
+            q = p.buffer(1e-3, **kw).buffer(-1e-3, **kw).buffer(-1e-3, **kw).buffer(1e-3, **kw)
+            for qq in (list(q.geoms) if isinstance(q, sg.MultiPolygon) else [q]):
+                if not qq.is_empty and qq.area > 0:
+                    solids.extend(extrude(qq))
         except Exception:
             continue
-        solids.extend(t for (d, t) in result if d == 3)
     return solids
 
 
@@ -255,7 +271,12 @@ def build_geometry(
 ):
     """Build the Gmsh geometry/mesh for the nets touched by `point_ports`
     (a list of Port with kind == "point"). Returns (msh_path,
-    net_to_physical_tag, warnings). Requires the `gmsh` Python package."""
+    net_to_physical_tag, warnings). Requires the `gmsh` Python package.
+
+    No longer used by the application: superseded by app.board_cap.build_mesh. This version takes a net's
+    surfaces from its bounding box, so when one net's box contains another's (a plane under a trace, a ground
+    pour around everything) the inner net's surfaces are tagged to both nets and the matrix is wrong; and its
+    linear elements overestimate the capacitance (by up to 1.7 x on the demonstration buck at 0.08 mm)."""
     try:
         import gmsh
     except ImportError as exc:
@@ -419,6 +440,7 @@ def build_geometry(
 
         os.makedirs(out_dir, exist_ok=True)
         msh_path = os.path.join(out_dir, f"{mesh_name}.msh")
+        gmsh.option.setNumber("Mesh.MshFileVersion", 2.2)      # ElmerGrid 9 does not read MSH 4.2 (gmsh 5)
         gmsh.write(msh_path)
 
         return msh_path, net_physical_tag, body_physical_tag, region_by_label, warnings
