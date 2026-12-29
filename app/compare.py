@@ -476,6 +476,7 @@ def plot(path, kind, rows, data_a, data_b, la, lb):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    import matplotlib.ticker
     if kind == "emi":
         lines = [ln for ln in ("P", "N") if data_a["spec"] and f"{ln}_peak_dBuV" in data_a["spec"]
                  and data_b["spec"] and f"{ln}_peak_dBuV" in data_b["spec"]]
@@ -496,10 +497,13 @@ def plot(path, kind, rows, data_a, data_b, la, lb):
             ax.set_ylabel(f"{ln} line (dB\u00b5V)")
             ax.grid(True, which="both", color="#e3e3e3", lw=0.6)
             ax.legend(fontsize=8, frameon=False, ncol=5, loc="lower right", bbox_to_anchor=(1.0, 1.0))
-        axs[-1, 0].set_xlabel("frequency (MHz), the highest level within each 1/60 decade")
         ticks = [0.15, 0.2, 0.3, 0.5, 1, 2, 3, 5, 10, 20, 30, 50, 100]
-        axs[-1, 0].set_xticks(ticks)
-        axs[-1, 0].set_xticklabels([f"{t:g}" for t in ticks])
+        for ax in axs[:, 0]:              # every panel gets its frequencies (the dialog shows one at a time)
+            ax.set_xlabel("frequency (MHz), the highest level within each 1/60 decade")
+            ax.set_xticks(ticks)
+            ax.set_xticklabels([f"{t:g}" for t in ticks])
+            ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+            ax.tick_params(axis="x", labelbottom=True)
         axs[-1, 0].set_xlim(0.15, 108)
         fig.tight_layout()
         fig.savefig(path, dpi=110)

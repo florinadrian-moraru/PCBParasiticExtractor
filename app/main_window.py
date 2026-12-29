@@ -1553,13 +1553,8 @@ class MainWindow(QMainWindow):
                 rep = fh.read()
         except OSError:
             rep = text[-4000:]
-        box = QMessageBox(self)
-        box.setWindowTitle("Copper capacitance")
-        box.setText(rep + f"\nElmer case: {case_dir}")
-        font = box.font()
-        font.setFamily("Consolas")
-        box.setFont(font)
-        box.exec()
+        from .msgbox import TextDialog                # a long table: scrolls, never past the screen
+        TextDialog("Copper capacitance", rep + f"\nElmer case: {case_dir}", self, folder=run).exec()
 
     def _parameter_sweep(self):
         """Extract > Parameter Sweep: the operating point or the board model dialog, then the sweep."""

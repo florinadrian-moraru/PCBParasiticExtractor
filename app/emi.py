@@ -493,12 +493,14 @@ def plot(path: str, spectra: dict, limits: list, title: str):
                                          "average limit") if n in ls_]
         ax.legend([hs[i] for i in order], [ls_[i] for i in order], loc="lower right", bbox_to_anchor=(1.0, 1.0),
                   fontsize=8, frameon=False, ncol=len(order), borderaxespad=0.2)
-    axs[-1, 0].set_xlabel("frequency (MHz)")
     axs[-1, 0].set_xlim(0.15, 108)
     ticks = [0.15, 0.2, 0.3, 0.5, 1, 2, 3, 5, 10, 20, 30, 50, 100]
-    axs[-1, 0].set_xticks(ticks)
-    axs[-1, 0].set_xticklabels([f"{x:g}" for x in ticks])
-    axs[-1, 0].xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+    for ax in axs[:, 0]:                  # every panel gets its frequencies, not only the lowest
+        ax.set_xlabel("frequency (MHz)")
+        ax.set_xticks(ticks)
+        ax.set_xticklabels([f"{x:g}" for x in ticks])
+        ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+        ax.tick_params(axis="x", labelbottom=True)
     axs[0, 0].set_title(title, fontsize=10, loc="left")
     fig.tight_layout()
     fig.savefig(path, dpi=130)

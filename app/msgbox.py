@@ -11,9 +11,10 @@ static functions build a plain QMessageBox, which would bypass the size check.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QFrame, QLabel, QMessageBox, QScrollArea
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QFont, QGuiApplication
+from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFrame, QLabel, QMessageBox, QPlainTextEdit, QScrollArea,
+                               QVBoxLayout)
 
 _FILL = 0.85          # largest share of the screen the box may take before the text scrolls
 
@@ -109,3 +110,32 @@ class MessageBox(QMessageBox):
     def question(cls, parent, title, text, buttons=QMessageBox.Yes | QMessageBox.No,
                  defaultButton=QMessageBox.NoButton):
         return cls._static(QMessageBox.Question, parent, title, text, buttons, defaultButton)
+
+
+class TextDialog(QDialog):
+    """A long plain-text result (a report, a table) in a resizable window: monospaced, not wrapped, scrolls both
+    ways, sized to the text but never past about 80 % of the screen. Optional "Open the folder" button."""
+
+    def __init__(self, title: str, text: str, parent=None, folder: str = ""):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        lay = QVBoxLayout(self)
+        txt = QPlainTextEdit()
+        txt.setReadOnly(True)
+        txt.setFont(QFont("Consolas", 9))
+        txt.setLineWrapMode(QPlainTextEdit.NoWrap)
+        txt.setPlainText(text)
+        lay.addWidget(txt)
+        bb = QDialogButtonBox(QDialogButtonBox.Close)
+        if folder:
+            bo = bb.addButton("Open the folder", QDialogButtonBox.ActionRole)
+            bo.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(folder)))
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        scr = (parent.screen() if parent is not None else None) or QGuiApplication.primaryScreen()
+        area = scr.availableGeometry()
+        fm = txt.fontMetrics()
+        lines = text.splitlines() or [""]
+        w = max(fm.horizontalAdvance(ln) for ln in lines) + 60
+        h = fm.lineSpacing() * len(lines) + 110
+        self.resize(max(640, min(w, int(area.width() * 0.8))), max(320, min(h, int(area.height() * 0.8))))
