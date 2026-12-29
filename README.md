@@ -34,6 +34,16 @@ Xpedition, OrCAD, Eagle, ...). No CAD plug-in, no proprietary format.
   capacitor and every parallel connector pin, voltage drop maps, spectrum viewer to choose the harmonics.
 * **ParaView** views prepared automatically (per-layer maps, animation with the waveform beside it).
 
+## Videos
+
+* [Demo on a real board](https://youtu.be/go32lScRe7c) (13 min): a 12 V to 5 V, 2 A buck converter laid out in KiCad
+  and simulated in QSpice. Import, ports and capacitors, R/L/C extraction, copper losses at the operating point,
+  ParaView maps, the PDF report, and the converter simulated on the SPICE model of its board.
+* [What's new in 1.0.12](https://youtu.be/af19C5kO-yI) (6 min): parts placed from the netlist, loop inductances,
+  copper capacitance, the board-ready QSpice schematic, the CISPR 25 conducted-emission test (51 dB of margin in
+  the schematic, 3 dB on its board), Compare and parameter sweeps, LTspice and KiCad/ngspice, boards with blind
+  and buried vias.
+
 ## Install
 
 Windows is the development platform (Python 3.12 or newer; developed on 3.14).
