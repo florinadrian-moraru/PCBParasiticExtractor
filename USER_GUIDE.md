@@ -1459,18 +1459,18 @@ one, so the damping at those frequencies is somewhat low. The capacitance is als
 the pins are.
 
 **Example: the demonstration buck** (the compact-only board model of 6.10a, 12 nets, of which D1-A and D2-A have
-no pin): 126 capacitors, 22.2 pF in all; the 0.2 mm solve takes about 14 minutes (plus the check). The largest are:
+no pin): 125 capacitors, 22.1 pF in all, in 22 minutes with the check (13.5 minutes for the 0.2 mm solve). The largest are:
 
 | Nets | C |
 |---|---|
-| GND – output (J2 pin 1) | 7.22 pF |
-| GND – input after L1 (C4 pad 1) | 5.38 pF |
-| GND – input connector (J1 pin 2) | 3.67 pF |
-| GND – switch node (J3 pin 2) | 1.85 pF |
-| GND – D2 cathode (gate drive) | 1.14 pF |
+| GND – output (J2 pin 1) | 7.19 pF |
+| GND – input after L1 (C4 pad 1) | 5.37 pF |
+| GND – input connector (J1 pin 2) | 3.66 pF |
+| GND – switch node (J3 pin 2) | 1.84 pF |
+| GND – D2 cathode (gate drive) | 1.13 pF |
 | switch node – Q2 gate | 0.20 pF |
 
-These are 1 to 6 % above the figures of versions up to 1.0.11 (21.7 pF in all), which left the copper layers'
+These are 1 to 5 % above the figures of versions up to 1.0.11 (21.7 pF in all), which left the copper layers'
 own thickness beside the copper out of the mesh: no field passed through a copper layer's plane except at the
 conductors, so the traces' sidewalls had no fringing field. That slab is now meshed (air on the outer layers,
 the resin on inner ones), which also doubles the mesh. On a board with inner planes the old mesh made the
@@ -1486,7 +1486,7 @@ fallback.
   the 0.4 mm figures are within 6.3 % and 21 %. About half of the difference the mesh check reports is what is
   left at the chosen cell.
 - *Plausibility.* The input plane (C4 pad 1) overlaps the bottom ground pour by 135 mm² across the 1.51 mm core
-  (εr 4.5): 3.55 pF as a parallel plate. Elmer gives 5.38 pF, the rest being the fringing field and the ground
+  (εr 4.5): 3.55 pF as a parallel plate. Elmer gives 5.37 pF, the rest being the fringing field and the ground
   pour beside it on the same layer.
 
 ### 6.11 Board-ready QSpice schematic: the circuit on the board model, written for you
@@ -1857,7 +1857,7 @@ converge on this board at all, also with through vias and with the versions up t
 many iterations"). Three things were wrong, and all three are fixed:
 1. The copper layers' own thickness beside the copper was not meshed, so the air and every dielectric layer
    were separate pieces of mesh, joined only through the conductors. On a two-layer board this only cost the
-   traces' sidewall fringing (the figures rise by 1 to 6 %, see §6.10b); with inner planes the solve broke
+   traces' sidewall fringing (the figures rise by 1 to 5 %, see §6.10b); with inner planes the solve broke
    down. That slab is now meshed, with the resin's εr on inner layers and air on outer ones.
 2. The ILU(1) preconditioner of the iterative solver stalls on some meshes (the residual stuck at 3·10⁻³
    after 10,000 iterations). When it does, the solve is repeated by itself with a diagonal (Jacobi)
