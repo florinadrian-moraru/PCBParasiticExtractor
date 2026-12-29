@@ -37,6 +37,10 @@ _NOT_CAM_EXT = {"log", "err", "fdl", "py", "sh", "md", "rst", "zip", "pdf", "svg
                 "html", "htm", "csv", "xlsx", "docx", "rpt", "bom", "pos", "step", "stp", "kicad_pcb", "pcbdoc"}
 
 _X2_FUNCTION = re.compile(r"%TF\.FileFunction,([^*%]*)\*%", re.IGNORECASE)
+# the same attribute in an Excellon header comment (KiCad, Altium 20+ ...):  ; #@! TF.FileFunction,Plated,1,2,Blind
+_X2_EXCELLON = re.compile(r";\s*#@!\s*TF\.FileFunction,([^\r\n]*)", re.IGNORECASE)
+
+BOTTOM = -1                       # layer number of the bottom copper in a span (whatever the layer count)
 
 
 @dataclass
@@ -45,6 +49,10 @@ class FabFile:
     kind: str                     # 'gerber' | 'excellon' | 'ipc356' | 'other'
     role: Optional[str] = None    # see ROLE_*, 'inner_NN copper', or None = undecided
     how: str = ""                 # the evidence, shown to the user
+    # drill files: the copper layers the holes connect, (first, last) numbered from the top (1 = top copper,
+    # BOTTOM = bottom copper); None = every layer (through holes, or nothing says otherwise)
+    span: Optional[tuple] = None
+    span_how: str = ""
 
     @property
     def name(self) -> str:
@@ -120,6 +128,86 @@ def _role_from_x2(head: str) -> Optional[tuple[str, str]]:
     return None
 
 
+def _drill_x2(head: str) -> Optional[tuple]:
+    """(plated True/False/None, span or None, evidence) from an Excellon file's X2 FileFunction comment."""
+    m = _X2_EXCELLON.search(head)
+    if not m:
+        return None
+    parts = [p.strip() for p in m.group(1).split(",")]
+    func = parts[0].lower()
+    plated = True if func == "plated" else False if func == "nonplated" else None
+    span = None
+    if len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit():
+        a, b = sorted((int(parts[1]), int(parts[2])))
+        n = _x2_layer_count(head)
+        span = (a, BOTTOM if (n and b >= n) else b)
+    return plated, span, f"X2 FileFunction '{m.group(1).strip()}'"
+
+
+def _x2_layer_count(head: str) -> Optional[int]:
+    """The board's copper layer count, as far as a drill file says (the PTH file spans 1..n); None if unknown."""
+    m = _X2_EXCELLON.search(head)
+    parts = [p.strip() for p in m.group(1).split(",")] if m else []
+    # a through file is 1..n; a blind/buried file does not tell n -- the caller fixes it up from the folder
+    if len(parts) >= 4 and parts[3].lower() in ("pth", "npth") and parts[2].isdigit():
+        return int(parts[2])
+    return None
+
+
+_SPAN_TOKEN = r"(front|top|back|bottom|bot|in\d{1,2}|l\d{1,2})"
+_SPAN_NAME = re.compile(rf"(?:^|[-_.\s]){_SPAN_TOKEN}[-_]{_SPAN_TOKEN}(?:[-_.\s]|$)", re.IGNORECASE)
+
+
+def _span_from_name(name: str) -> Optional[tuple]:
+    """Layer pair from a drill file name: KiCad writes one file per pair, '<board>-front-in1.drl',
+    '<board>-in1-in2.drl', '<board>-in2-back.drl'; other tools use 'L1-L2' style names."""
+    stem = name.rsplit(".", 1)[0]
+    m = _SPAN_NAME.search(stem)
+    if not m:
+        return None
+
+    def num(t):
+        t = t.lower()
+        if t in ("front", "top"):
+            return 1
+        if t in ("back", "bottom", "bot"):
+            return BOTTOM
+        if t.startswith("in"):
+            return int(t[2:]) + 1                       # In1 is the layer below the top: L2
+        return int(t[1:])
+    a, b = num(m.group(1)), num(m.group(2))
+    if a == BOTTOM:
+        a, b = b, a
+    if b != BOTTOM and a > b:
+        a, b = b, a
+    if a == b:
+        return None
+    return a, b
+
+
+def span_text(span: Optional[tuple]) -> str:
+    if span is None:
+        return "all layers (through)"
+    a, b = span
+    return f"L{a} - " + ("bottom" if b == BOTTOM else f"L{b}")
+
+
+def span_layer_keys(span: Optional[tuple], n_cu: int) -> Optional[tuple]:
+    """(first, last) model layer key ('top_copper', 'inner_02_copper', 'bottom_copper') of a span on a board of
+    n_cu copper layers; None = every layer."""
+    if span is None or n_cu < 2:
+        return None
+    a, b = span
+    b = n_cu if b == BOTTOM else min(b, n_cu)
+    a = max(1, min(a, n_cu))
+    if a == 1 and b == n_cu or a >= b:
+        return None
+
+    def key(k):
+        return "top_copper" if k == 1 else "bottom_copper" if k == n_cu else f"inner_{k - 1:02d}_copper"
+    return key(a), key(b)
+
+
 def _rule_matches(files: list[Path]) -> dict:
     """{generator: {Path: rule key}} for every convention that matches at least one file."""
     out = {}
@@ -181,6 +269,8 @@ def classify_files(paths: list[Path]) -> list[FabFile]:
                 continue
 
         _by_name(f, conv, order)
+        if f.kind == "excellon":
+            _drill_details(f)
 
     # two files claiming the same outer layer through X2 (a tool that writes the same attribute on
     # inner layers, or a copy): the CAD tool's naming convention breaks the tie
@@ -194,7 +284,9 @@ def classify_files(paths: list[Path]) -> list[FabFile]:
                 if f.role is None:
                     f.role, f.how = old
 
+    _xpedition_outer(files)
     _renumber_inner(files)
+    _fix_spans(files)
     return files
 
 
@@ -244,6 +336,70 @@ def _by_name(f: FabFile, conv: dict, order: list) -> None:
     else:
         f.role, f.how = None, "unrecognised -- choose what this layer is"
 
+
+
+_XP_LAYER = re.compile(r"(?:^|.*[-_ .])l(\d{1,2})([tb]?)$", re.IGNORECASE)
+
+
+def _xpedition_outer(files: list[FabFile]) -> None:
+    """Siemens/Mentor Xpedition names its copper 'l1t.gdo', 'l2.gdo' ... 'l6b.gdo': the layer number, plus 't' /
+    'b' on the two outer layers. Without an X2 attribute those came up as inner layers. When the folder has
+    exactly one such 't' and one 'b' copper file and no other top/bottom copper, they are top and bottom and
+    the plain 'l<N>' files the inner layers N - 1."""
+    hits = []                                             # (file, layer number, 't' / 'b' / '')
+    for f in files:
+        if f.kind != "gerber" or not (is_inner(f.role) or f.role is None):
+            continue
+        m = _XP_LAYER.match(f.path.stem)
+        if m:
+            hits.append((f, int(m.group(1)), m.group(2).lower()))
+    tops = [h for h in hits if h[2] == "t"]
+    bots = [h for h in hits if h[2] == "b"]
+    if len(tops) != 1 or len(bots) != 1 or any(f.role in (ROLE_TOP, ROLE_BOTTOM) for f in files):
+        return
+    (top, n_top, _), (bot, n_bot, _) = tops[0], bots[0]
+    if n_top >= n_bot:
+        return                                            # 't' must be the lower layer number
+    txt = "Xpedition layer name (l<N>t = top, l<N>b = bottom)"
+    top.role, top.how = ROLE_TOP, txt
+    bot.role, bot.how = ROLE_BOTTOM, txt
+    for f, n, tb in hits:
+        if not tb and n_top < n < n_bot:
+            f.role, f.how = inner_role(n - n_top), f"Xpedition layer name: layer {n}"
+
+
+def _drill_details(f: FabFile) -> None:
+    """Plating and layer span of an Excellon file from its X2 comment, else the span from its name."""
+    x2 = _drill_x2(getattr(f, "_head", ""))
+    if x2:
+        plated, span, txt = x2
+        drill_roles = (None, ROLE_DRILL_UNKNOWN, ROLE_DRILL_PLATED, ROLE_DRILL_NONPLATED)
+        if plated is not None and f.role in drill_roles:              # the file's own statement wins
+            f.role, f.how = (ROLE_DRILL_PLATED if plated else ROLE_DRILL_NONPLATED), txt
+        if span is not None:
+            f.span, f.span_how = span, txt
+            if span[0] == 1 and span[1] == BOTTOM:
+                f.span = None
+            return
+    span = _span_from_name(f.name)
+    if span is not None:
+        f.span, f.span_how = span, f"layer pair in the file name '{f.name}'"
+
+
+def _fix_spans(files: list[FabFile]) -> None:
+    """X2 numbers a blind/buried span by layer (1..n): the last layer is the bottom only if n is known. n is the
+    folder's copper count, or what a through drill file of the folder says."""
+    n_cu = sum(1 for f in files if f.role in (ROLE_TOP, ROLE_BOTTOM) or is_inner(f.role))
+    for f in files:
+        n = _x2_layer_count(getattr(f, "_head", ""))
+        if n:
+            n_cu = n
+            break
+    for f in files:
+        if f.span and f.span[1] != BOTTOM and n_cu >= 2 and f.span[1] >= n_cu:
+            f.span = (f.span[0], BOTTOM)
+        if f.span and f.span[0] == 1 and f.span[1] == BOTTOM:
+            f.span = None
 
 
 def _renumber_inner(files: list[FabFile]) -> None:

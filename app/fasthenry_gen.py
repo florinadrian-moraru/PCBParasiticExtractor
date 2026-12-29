@@ -86,7 +86,7 @@ from typing import Optional
 import numpy as np
 from shapely.geometry import Point, Polygon, box as _box
 
-from .model import BoardModel
+from .model import BoardModel, via_span
 
 COPPER_SIGMA_S_PER_MM = 58000.0  # S/mm = S/m / 1000, matches every FastHenry
 # deck built earlier in this project via FreeCAD's EM Workbench with `.units mm`.
@@ -1083,7 +1083,8 @@ def generate_fasthenry_deck(
         plane_blocks.append("\n".join(lines))
 
     # vias: tie together the per-layer nodes at each via's (x, y) across
-    # every copper layer, so current can move between layers through it.
+    # every copper layer it reaches (all of them for a through hole, its own
+    # layer pair for a blind/buried one), so current can move between layers through it.
     # Only merges nodes that already exist from a segment/plane/port at that
     # point -- never fabricates a node on a layer nothing else touches there,
     # which would otherwise leave a spurious floating node in the deck.
@@ -1095,7 +1096,8 @@ def generate_fasthenry_deck(
         if via.net_name not in nets:
             continue
         layer_nodes = []
-        for layer in coppers:
+        first, last = via_span(via, len(coppers))           # a blind/buried hole: only the layers it joins
+        for layer in coppers[first:last + 1]:
             z_mid = (layer.z0 + layer.z1) / 2.0
             name = reg.find(via.x, via.y, z_mid)
             if name is not None:

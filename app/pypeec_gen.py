@@ -55,7 +55,7 @@ from .fasthenry_gen import (
     COPPER_SIGMA_S_PER_MM, PORT_SNAP_TOL_MM, VIA_PLATING_DEFAULT_UM, _Attach, _copper_layers, _feature_shape,
     _footprint, skin_depth_mm,
 )
-from .model import BoardModel
+from .model import BoardModel, copper_index, via_on_layer, via_span
 
 MM = 1e-3
 RHO_CU = 1.0 / (COPPER_SIGMA_S_PER_MM * 1000.0)          # ohm*m, at 20 degC
@@ -146,13 +146,7 @@ class PeecCase:
         return PeecCase(**d)
 
 
-def _copper_index(layer_key: str, n_cu: int) -> int:
-    if layer_key.startswith("top"):
-        return 0
-    if layer_key.startswith("bottom"):
-        return n_cu - 1
-    digits = "".join(ch for ch in layer_key if ch.isdigit())
-    return min(int(digits) if digits else 1, n_cu - 1)
+_copper_index = copper_index
 
 
 def _polys(geom) -> list:
@@ -425,6 +419,12 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
     first_cu = next(i for i, e in enumerate(stack) if e[0].startswith("cu"))
     last_cu = max(i for i, e in enumerate(stack) if e[0].startswith("cu"))
     through_tags = [e[0] for e in stack[first_cu:last_cu + 1]]
+
+    def span_tags(v) -> list:
+        """The stack layers a hole's barrel runs through: all of them for a through hole, from its first to
+        its last copper layer for a blind/buried one."""
+        a, b = via_span(v, n_cu)
+        return through_tags[through_tags.index(f"cu{a}"):through_tags.index(f"cu{b}") + 1]
     # component layers: solder two voxels high on the pads; the block sits on the upper one, with air
     # below it (a first version laid the block on the board with "insulating" transverse rho = 1e3 ohm*m:
     # through ~2 ohm per block it leaked 2.5 % of the current into copper under the gap on C-par)
@@ -524,10 +524,12 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
                 column = unary_union([Point(v.x, v.y).buffer(max(v.drill_dia + 2 * t_pl, 1.5 * s.cell_mm) / 2.0, 16)
                                       for v in holes])
                 for key in layer_keys:
+                    if not via_on_layer(holes[0], key, n_cu):
+                        continue                                  # a blind hole: only the layers it joins
                     pad = _footprint(model, _Attach(px, py, t["net"]), key)
                     shape = column if pad is None or pad.is_empty else unary_union([pad, column])
                     entries += _shape_entries(shape, [tag_of_cu[_copper_index(key, n_cu)]])
-                entries += _shape_entries(column, through_tags)
+                entries += _shape_entries(column, span_tags(holes[0]))
             if rest:
                 notes.append(f"Terminal '{t.get('label', t['name'])}': 'pin through the hole' is set but "
                              f"{len(rest)} of its pads are not on a plated hole; those use the pad on one layer.")
@@ -630,20 +632,32 @@ def build_case(model: BoardModel, s: Optional[PeecSettings] = None, op: Optional
         if not vias or n_cu < 2:
             continue
         kinds: dict = {}
-        for v in vias:
-            kinds.setdefault((round(v.drill_dia, 4), v.slot_center is not None), []).append(v)
-        taken = None
-        for gi, key in enumerate(sorted(kinds, key=lambda k: (-k[0], k[1]))):   # largest holes first
+        for v in vias:                                    # blind/buried holes of each layer pair: their own group
+            kinds.setdefault((round(v.drill_dia, 4), v.slot_center is not None, via_span(v, n_cu)), []).append(v)
+        placed = []                                       # (stack tags, discs) of the groups already written
+        for gi, key in enumerate(sorted(kinds, key=lambda k: (-k[0], k[1], k[2]))):   # largest holes first
             group = kinds[key]
             dom = f"via{net_id[n]}" if len(kinds) == 1 else f"via{net_id[n]}_{gi}"
             discs = unary_union([Point(v.x, v.y).buffer(max(v.drill_dia + 2 * t_pl, 1.5 * s.cell_mm) / 2.0, 12)
                                  for v in group])
-            if taken is not None:                         # groups must not overlap (no conflict rule)
-                discs = discs.difference(taken)
-            if discs.is_empty:
+            # groups must not overlap (no conflict rule): on every stack layer, leave out the area an earlier
+            # group already has there. Stacked microvias (top-In1 on In1-In2) share only their common copper
+            # layer, which the first one fills; the second keeps the rest of its column below it.
+            tags = span_tags(group[0])
+            by_conflict: dict = {}
+            for tag in tags:
+                conf = tuple(i for i, (ptags, pd) in enumerate(placed) if tag in ptags and pd.intersects(discs))
+                by_conflict.setdefault(conf, []).append(tag)
+            entries = []
+            for conf, ts in by_conflict.items():
+                g = discs
+                for i in conf:
+                    g = g.difference(placed[i][1])
+                entries += _shape_entries(g, ts)
+            if not entries:
                 continue
-            taken = discs if taken is None else taken.union(discs)
-            geometry_shape[dom] = _shape_entries(discs, through_tags)
+            placed.append((tags, discs))
+            geometry_shape[dom] = entries
             via_domains.append(dom)
             net_domains[n].append(dom)
             via_area[dom] = sum(t_pl * v.barrel_mm if v.barrel_mm else math.pi * t_pl * (v.drill_dia + t_pl)

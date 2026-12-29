@@ -616,9 +616,10 @@ def other_sources(s: ThermalSettings, netlist: str, n_cu: int, taken_pads: list,
 
 
 # ------------------------------------------------------------------ build
-def build(op_dir: str, fab_dir: str, s: ThermalSettings, log=print) -> dict:
+def build(op_dir: str, fab_dir: str, s: ThermalSettings, log=print, drill_spans=None) -> dict:
     import pyvista as pv
     from .importer import load_fab_outputs
+    from .model import via_span
     from .pypeec_gen import _copper_index, _feature_geom
 
     case = json.load(open(os.path.join(op_dir, "case.json")))["case"]
@@ -664,7 +665,7 @@ def build(op_dir: str, fab_dir: str, s: ThermalSettings, log=print) -> dict:
 
     # --- board model (all copper, holes, outline)
     t0 = time.time()
-    model = load_fab_outputs(fab_dir)
+    model = load_fab_outputs(fab_dir, spans=drill_spans or None)
     log(f"fab files read in {time.time() - t0:.0f} s: {len(model.features)} copper features, {len(model.vias)} holes")
     outline = board_outline(fab_dir)
     if outline is None:
@@ -714,8 +715,9 @@ def build(op_dir: str, fab_dir: str, s: ThermalSettings, log=print) -> dict:
     log(f"copper rasterised in {time.time() - t0:.0f} s; copper share per layer: "
         + ", ".join(f"L{i + 1} {100 * (cu_frac[i] * _areas(xe, ye))[inside].sum() / _areas(xe, ye)[inside].sum():.0f} %"
                     for i in range(n_cu)))
-    # via barrel copper per (x, y) cell
-    via_a = np.zeros((nx, ny))
+    # via barrel copper per (x, y) cell, per dielectric gap (gap g lies between copper g and g + 1, from the
+    # top): a blind/buried barrel only crosses the gaps between its own layers
+    via_a = np.zeros((max(n_cu - 1, 1), nx, ny))
     t_pl = s.via_plating_um * 1e-3
     for v in model.vias:
         if not v.is_plated or v.drill_dia <= 0:
@@ -724,18 +726,21 @@ def build(op_dir: str, fab_dir: str, s: ThermalSettings, log=print) -> dict:
         j = np.searchsorted(ye, v.y) - 1
         if 0 <= i < nx and 0 <= j < ny:
             wall = v.barrel_mm if v.barrel_mm else math.pi * v.drill_dia
-            via_a[i, j] += wall * t_pl
-    phi = np.minimum(via_a / _areas(xe, ye), 1.0)
+            a, b = via_span(v, n_cu)
+            via_a[a:b, i, j] += wall * t_pl
+    phi_gap = np.minimum(via_a / _areas(xe, ye)[None, :, :], 1.0)
 
     # --- per-cell properties (index order: ix, iy, iz)
     kx = np.zeros((nx, ny, nz)); kz = np.zeros((nx, ny, nz))
     matkey = np.zeros((nx, ny, nz), dtype=np.int32)
-    cu_of_stack = {}
+    cu_of_stack, gap_of_stack = {}, {}
     k = 0
     for j, L in enumerate(layers):
         if L[0].startswith("cu"):
             cu_of_stack[j] = k
             k += 1
+        else:                                             # a dielectric below copper k - 1 (top -> bottom)
+            gap_of_stack[j] = min(max(k - 1, 0), phi_gap.shape[0] - 1)
     for iz, (j, kind, _t) in enumerate(zcells):
         if kind == "cu":
             f = np.round(cu_frac[cu_of_stack[j]] * 10) / 10.0
@@ -743,6 +748,7 @@ def build(op_dir: str, fab_dir: str, s: ThermalSettings, log=print) -> dict:
             kz[:, :, iz] = f * s.k_cu + (1 - f) * s.k_fr4_z
             matkey[:, :, iz] = (np.round(f * 10)).astype(np.int32)              # 0..10
         else:
+            phi = phi_gap[gap_of_stack[j]]
             b = np.where(phi < 1e-4, 0, np.clip(np.floor(np.log10(np.maximum(phi, 1e-12)) * 4) + 17, 1, 16)).astype(np.int32)
             for bb in np.unique(b):
                 sel = b == bb
@@ -1733,7 +1739,7 @@ def run(cfg: dict, log=print, post_only: bool = False) -> dict:
     with open(os.path.join(out_dir, "thermal_settings.json"), "w") as fh:
         json.dump(dict(cfg, out_dir=out_dir, layout=lay, settings=asdict(s)), fh, indent=1)
     progress(P_BUILD, "Building the thermal model (fab files, grid, losses)")
-    m = build(op_dir, cfg["fab_dir"], s, log)
+    m = build(op_dir, cfg["fab_dir"], s, log, cfg.get("drill_spans"))
     m["op_dir"] = op_dir
     progress(P_WRITE, "Writing the Elmer mesh and case")
     e = write_elmer(m, s, case_dir, log)

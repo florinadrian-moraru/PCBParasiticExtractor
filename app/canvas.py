@@ -21,6 +21,16 @@ _LAYER_PALETTE = [
 ]
 _HIGHLIGHT = QColor(255, 230, 0)
 _VIA_COLOR = QColor(30, 30, 30)
+_PARTIAL_VIA_RING = QColor(230, 120, 0)        # ring around a blind/buried hole
+
+
+def span_label(v) -> str:
+    """'blind/buried, top to inner_01' for a hole that joins only some layers, '' for a through hole."""
+    if not getattr(v, "start_layer", None):
+        return ""
+    a, b = (k.replace("_copper", "") for k in (v.start_layer, v.end_layer))
+    kind = "blind" if "top" in (a, b) or "bottom" in (a, b) else "buried"
+    return f"{kind}, {a} to {b}"
 _PORT_POINT_COLOR = QColor(220, 0, 0)
 _PORT_EDGE_COLOR = QColor(0, 160, 0)
 _HOVER_COLOR = QColor(255, 255, 255)
@@ -103,7 +113,12 @@ class BoardCanvas(QGraphicsView):
                 via.drill_dia, via.drill_dia,
             )
             item.setBrush(QBrush(_VIA_COLOR))
-            item.setPen(QPen(Qt.NoPen))
+            if via.start_layer:
+                ring = QPen(_PARTIAL_VIA_RING)
+                ring.setWidthF(max(via.drill_dia * 0.25, 0.04))
+                item.setPen(ring)
+            else:
+                item.setPen(QPen(Qt.NoPen))
             item.setData(0, via.uid)
             item.setData(1, via.net_name)
             item.setData(2, "via")
@@ -300,7 +315,8 @@ class BoardCanvas(QGraphicsView):
         net = getattr(obj, "net_name", None) or "no net"
         if hasattr(obj, "drill_dia"):
             what = "slot" if getattr(obj, "slot_center", None) else ("via / hole" if obj.is_plated else "unplated hole")
-            return f"{what} drill {obj.drill_dia:.3f} mm, net {net}"
+            span = span_label(obj)
+            return f"{what} drill {obj.drill_dia:.3f} mm, net {net}" + (f" ({span})" if span else "")
         kind = "zone" if obj.is_zone else {"line": "track", "circle": "pad", "rect": "pad",
                                             "arcpoly": "pad / region"}.get(obj.kind, obj.kind)
         extra = f" width {obj.geom[4]:.3f} mm" if obj.kind == "line" and len(obj.geom) > 4 else ""

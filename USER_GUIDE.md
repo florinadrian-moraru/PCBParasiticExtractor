@@ -41,6 +41,7 @@ This guide assumes you have never used a field solver. Read section 1–3 once, 
    - 6.13 Compare two runs
    - 6.14 Parameter sweeps: copper, dielectric, parts left out, copper temperature
    - 6.15 LTspice and ngspice: waveform files and board model symbols
+   - 6.16 Boards with more than two layers: blind and buried vias
 7. [Recipes](#7-recipes)
 8. [Checking that the numbers make sense](#8-checking-that-the-numbers-make-sense)
 9. [Troubleshooting](#9-troubleshooting)
@@ -291,7 +292,8 @@ outline are recognised and ignored.
 1. The Gerber X2 attribute inside the file (`%TF.FileFunction,Copper,L2,Inr*%`) — modern KiCad, Altium,
    Xpedition and most tools write it.
 2. The naming convention of the CAD tool, for these families: **Altium/Protel** (`.GTL .GBL .G1 .GP1 .GKO .GM1`),
-   **KiCad**, **Siemens/Mentor Xpedition** (`…Top.gdo`, `…Bottom.gdo`, `…L2.gdo`, `….ncd` drills), **Eagle**
+   **KiCad**, **Siemens/Mentor Xpedition** (`…Top.gdo`, `…Bottom.gdo`, `…L2.gdo`, `….ncd` drills; `…l1t`,
+   `…l2` … `…l6b`: the layer number, with `t` and `b` on the two outer layers), **Eagle**
    (`.cmp .sol`), **OrCAD** (`.top .bot`), **gEDA, DipTrace, Target**, **Allegro** (`.art`), **PADS** (`.pho`),
    **Zuken**.
 3. Words in the file name (top, bottom, L3, inner2, drill, PTH…).
@@ -305,6 +307,7 @@ If a file is still undecided the **layer-mapping dialog** opens:
 | Content | Gerber / Excellon drill / IPC-356 netlist / other (from the file itself) |
 | Why | the evidence used |
 | Use as | your choice: top copper, bottom copper, inner copper 1…12, drill plated / non-plated / unknown, netlist, ignore |
+| Holes join | drill files only: the copper layers its holes connect (L1 = top). *As the file says* (the default), *all layers (through)*, or a layer pair such as *L1 - L2* for blind and buried vias ([§6.16](#616-boards-with-more-than-two-layers-blind-and-buried-vias)) |
 
 *Import* is enabled only when every file has a role and there is at least one copper layer.
 **File > Check / Edit Layer Mapping of the Imported Folder…** reopens it at any time.
@@ -362,9 +365,10 @@ connectivity (no netlist)** under the net list. A warning explains the limits; *
   reported and left alone.
 
 Limits — nothing in the Gerbers lets the program check them: a short in the layout merges two nets; a
-missing or wrong drill file splits or joins nets; every plated hole is taken as a through hole (blind/buried
-vias and back-drilling are unknown); there are no reference designators (pins show without `J1-2`-type
-labels).
+missing or wrong drill file splits or joins nets; a blind or buried via joins only the layers its drill file
+names ([§6.16](#616-boards-with-more-than-two-layers-blind-and-buried-vias)), and a drill file that names none is
+taken as through holes; back-drilling is unknown; there are no reference designators (pins show without
+`J1-2`-type labels).
 
 Working with it, e.g. to analyse a few traces of a large board:
 
@@ -1455,27 +1459,34 @@ one, so the damping at those frequencies is somewhat low. The capacitance is als
 the pins are.
 
 **Example: the demonstration buck** (the compact-only board model of 6.10a, 12 nets, of which D1-A and D2-A have
-no pin): 126 capacitors, 21.7 pF in all, in 9 minutes with the check. The largest are:
+no pin): 126 capacitors, 22.2 pF in all; the 0.2 mm solve takes about 14 minutes (plus the check). The largest are:
 
 | Nets | C |
 |---|---|
-| GND – output (J2 pin 1) | 7.14 pF |
-| GND – input after L1 (C4 pad 1) | 5.25 pF |
-| GND – input connector (J1 pin 2) | 3.54 pF |
-| GND – switch node (J3 pin 2) | 1.75 pF |
-| GND – D2 cathode (gate drive) | 1.11 pF |
+| GND – output (J2 pin 1) | 7.22 pF |
+| GND – input after L1 (C4 pad 1) | 5.38 pF |
+| GND – input connector (J1 pin 2) | 3.67 pF |
+| GND – switch node (J3 pin 2) | 1.85 pF |
+| GND – D2 cathode (gate drive) | 1.14 pF |
 | switch node – Q2 gate | 0.20 pF |
+
+These are 1 to 6 % above the figures of versions up to 1.0.11 (21.7 pF in all), which left the copper layers'
+own thickness beside the copper out of the mesh: no field passed through a copper layer's plane except at the
+conductors, so the traces' sidewalls had no fringing field. That slab is now meshed (air on the outer layers,
+the resin on inner ones), which also doubles the mesh. On a board with inner planes the old mesh made the
+dielectric layers separate pieces and the solve did not converge; see §6.16 for that and for the solver
+fallback.
 
 **Checks** on that board:
 - *The model adds up.* QSpice's AC impedance between a pin of two nets (all other nets floating) gives the
   effective capacitance of the Elmer matrix to four digits: 7.151 pF output – GND, 2.243 pF switch node – GND,
   1.683 pF input – switch node. So the split over the pins loses nothing.
-- *Mesh.* The same board at 0.4, 0.2 and 0.1 mm gave figures that fall with the cell, as finite elements should.
+- *Mesh* (measured with versions up to 1.0.11). The same board at 0.4, 0.2 and 0.1 mm gave figures that fall with the cell, as finite elements should.
   The 0.2 mm figures are within 1.8 % of the 0.1 mm ones in the median and 6.8 % at most (31 minutes at 0.1 mm);
   the 0.4 mm figures are within 6.3 % and 21 %. About half of the difference the mesh check reports is what is
   left at the chosen cell.
 - *Plausibility.* The input plane (C4 pad 1) overlaps the bottom ground pour by 135 mm² across the 1.51 mm core
-  (εr 4.5): 3.55 pF as a parallel plate. Elmer gives 5.25 pF, the rest being the fringing field and the ground
+  (εr 4.5): 3.55 pF as a parallel plate. Elmer gives 5.38 pF, the rest being the fringing field and the ground
   pour beside it on the same layer.
 
 ### 6.11 Board-ready QSpice schematic: the circuit on the board model, written for you
@@ -1783,6 +1794,88 @@ capacitance, a capacitor, a resistor): with 50 mΩ across each source the three 
 What stays QSpice-only: the board-ready schematic (§6.11) and the conducted-emissions test bench (§6.12), which
 write and run QSpice schematics.
 
+### 6.16 Boards with more than two layers: blind and buried vias
+
+Inner layers are imported like the outer ones: each one is a copper layer of the stackup (§6.3), numbered
+from the top down. What a multilayer board adds is the **hole that does not go through**: a *blind* via joins
+an outer layer to one or more inner layers, a *buried* via joins inner layers only. Such a hole carries
+current, heat and charge between its own layers and is no connection at all on the others, where other nets
+may run right under or over it.
+
+**Where the layers come from.** CAD tools write one drill file per layer pair. Each drill file's layers
+are read from:
+1. its X2 comment, which KiCad and current Altium write in the header:
+   `; #@! TF.FileFunction,Plated,1,2,Blind` (layers 1 to 2), `…,Plated,2,3,Buried`, `…,Plated,1,4,PTH`;
+2. else KiCad's file names for the pairs, `<board>-front-in1.drl`, `<board>-in1-in2.drl`,
+   `<board>-back-in2.drl` (also `-L1-L2`-style names);
+3. else nothing: the file's holes are through holes, as before.
+
+The layer-mapping dialog (§6.1) shows what was found in the *Holes join* column and lets you set it for a
+file that says nothing (Altium before X2, Xpedition, Allegro: look at the drill report of your CAD tool for
+the layer pairs). What you set is saved with the project and used again on reload and by the board
+temperature (§6.5e). On the board, a blind or buried hole has an orange ring; the status bar names its
+layers ("blind, top to inner_01").
+
+The X2 comment also says *Plated* or *NonPlated*, so KiCad's `-PTH.drl` and `-NPTH.drl` are no longer
+"plating unknown". KiCad writes blind and buried vias into the IPC-356 netlist as `307` records, which were
+skipped before: those vias now get their net from the netlist like any other.
+
+**What uses it:**
+
+| Where | A blind/buried hole … |
+|---|---|
+| Net names (netlist, *Nets from copper connectivity*) | joins copper only on its own layers; a netlist record at the hole names copper only there |
+| PyPEEC (R/L, operating point, board model) | is a column only from its first to its last copper layer; holes of different layer pairs are separate groups, each with the resistance of its own barrels |
+| FastHenry | has barrel walls only between its own layers |
+| Elmer capacitance (§6.7, §6.10b) | is a cylinder only through its own layers |
+| Board temperature (§6.5e) | adds its barrel copper only to the dielectrics between its layers |
+
+**Checked** on a 4-layer test board made in KiCad (1.5 mm: 35 µm outer, 17.5 µm inner copper; 0.2 mm
+prepregs, 1.0 mm core, εr 4.5). A 0.5 mm trace of net SIG runs 10 mm on each layer, from the top through a
+blind top–In1 via, a buried In1–In2 via and a blind In2–bottom via to the bottom. Under and over each via, on
+the layers it does not reach, lie 6 × 8 mm copper patches of other nets. In1 and In2 carry a 40 × 26 mm plane
+pair (GND, VCC). For the resistance, a second version of the board has a 20 mm SIG trace on the bottom starting
+right under the first blind via, where that via does not reach:
+
+| Check | Expected | Result |
+|---|---|---|
+| Nets (netlist, and connectivity without net names) | the patches stay separate nets | 5 separate nets; SIG is one net on its 4 layers |
+| DC resistance top → bottom, PyPEEC (0.05 mm cells) | 59.0 mΩ of trace (ρL/wt per layer) + ≈1 mΩ of barrels | 59.2 mΩ |
+| The same, FastHenry | as above | 57.2 mΩ |
+| The same with every hole taken as through (as before) | | 32.9 mΩ (PyPEEC), 32.5 mΩ (FastHenry): the first via shorted the top to the bottom trace |
+| In1–In2 plane pair, Elmer (0.2 mm) | ε₀εr·A/d = 41.4 pF + fringing | 45.0 pF |
+| In2 patch – bottom patch, 0.2 mm apart | ε₀εr·A/d = 9.6 pF + fringing | 10.7 pF |
+| SIG – bottom patch under the top–In1 via | small: the via does not reach it | 0.09 pF |
+| The same capacitance model with every hole through | | the via cylinders run through four patches of other nets ("Nets … touch in the copper") |
+| Thermal: barrel copper of a top–In1 via | only in the top prepreg | only there; the core and the lower prepreg are plain FR4 |
+
+A real 4-layer board with through vias only (the parallel-capacitor board) gives exactly the same thermal
+model as before, and the import of every fab folder at hand is unchanged except where the new rules apply.
+
+**Copper capacitance on multilayer boards: three fixes.** The capacitance solve (§6.7, §6.10b) did not
+converge on this board at all, also with through vias and with the versions up to 1.0.11 ("IterSolve: Too
+many iterations"). Three things were wrong, and all three are fixed:
+1. The copper layers' own thickness beside the copper was not meshed, so the air and every dielectric layer
+   were separate pieces of mesh, joined only through the conductors. On a two-layer board this only cost the
+   traces' sidewall fringing (the figures rise by 1 to 6 %, see §6.10b); with inner planes the solve broke
+   down. That slab is now meshed, with the resin's εr on inner layers and air on outer ones.
+2. The ILU(1) preconditioner of the iterative solver stalls on some meshes (the residual stuck at 3·10⁻³
+   after 10,000 iterations). When it does, the solve is repeated by itself with a diagonal (Jacobi)
+   preconditioner, which converged here in 1,800 iterations; the log says so. Where ILU(1) works it stays,
+   being 2 to 3 times faster.
+3. A few curved (quadratic) elements could come out inverted on thin layers; they are now detected and the
+   mesh made with straight-edged elements where needed, and the mesh is optimized before going quadratic.
+
+The test board's full capacitance run (8 nets, 1.2 million elements at 0.2 mm) took 45 minutes.
+
+**Xpedition layer names.** Siemens/Mentor Xpedition names its copper `…l1t.gdo`, `…l2.gdo` …
+`…l6b.gdo` (layer number, `t`/`b` on the outer layers). When a folder has exactly one `t` and one `b` copper
+file, these are now top and bottom copper and the others inner layers in their order; before, all six came
+up as inner layers and had to be fixed by hand.
+
+Not modelled: back-drilling (a through hole drilled out from one side; the drill file does not say how
+deep), and filled or capped vias.
+
 ## 7. Recipes
 
 ### 7.1 A gate-drive loop (the demonstration board)
@@ -1882,10 +1975,11 @@ resistance rise from skin effect (×4 here); the uniform RC line (`U`) has no in
 
 ## 10. What the model does not include
 
-* **Vias** are modelled as plated barrels (R and L of the barrel) when *Model each via…* is on. Not modelled:
-  the via **pad and antipad** effects on the planes beyond what the plane mesh shows, blind/buried vias
-  (the drill file does not say which layers a hole spans, so it is assumed to connect every layer where it
-  touches copper), filled or capped vias, and the plating thickness is an assumption you set.
+* **Vias** are modelled as plated barrels (R and L of the barrel) when *Model each via…* is on. Blind and
+  buried vias join only their own layers when the drill file says which (X2 comment, KiCad's layer-pair file
+  names) or you set it in the layer mapping (§6.16). Not modelled: the via **pad and antipad** effects on
+  the planes beyond what the plane mesh shows, back-drilled stubs, filled or capped vias, and the plating
+  thickness is an assumption you set.
   The Elmer DC extractor (`app/elmer_dc.py`) still treats a via as a solid copper cylinder, which is about
   3× less resistive than a 25 µm plated wall.
 * **The pour is meshed to the cell size**: slits, spokes and necks narrower than a cell are lost (thermal
@@ -1896,13 +1990,10 @@ resistance rise from skin effect (×4 here); the uniform RC line (`U`) has no in
 * **Radiation.** Only conducted paths and near-field parasitics.
 * **Capacitance to anything not in the Elmer run** (other nets, chassis, the outside world).
 * **Long traces as transmission lines** are handled by splitting into sections, not automatically (§7.3).
-* R/L/C **extraction** is validated end to end only on a **two-layer** board. A real 6-layer, ~46,000-feature
-  Xpedition/Mentor Graphics export has been **imported** successfully (see §9, "unpadded G-codes"), but not yet
-  taken through FastHenry/Elmer extraction.
-* Xpedition's `l1t.gdo`/`l6b.gdo`-style names (layer number + `t`/`b` for the two outer layers) are not
-  recognised as top/bottom automatically -- they come up as numbered inner layers in the mapping dialog and
-  need a manual fix there (which layer number is "1" and which is outermost is folder-specific, so this
-  wasn't hard-coded).
+* R/L/C **extraction** is validated end to end on a two-layer board and on a synthetic 4-layer board with
+  blind and buried vias (§6.16), against hand calculations, not against measurement. A real 6-layer,
+  ~46,000-feature Xpedition/Mentor Graphics export has been **imported** successfully (see §9, "unpadded
+  G-codes"), but not yet taken through FastHenry/Elmer extraction.
 * **ODB++ and IPC-2581** input are not supported (Gerber + drill + IPC-356 only).
 * **Board temperature (§6.5e):** part bodies are boxes with one conductance to their pads; a body's own
   internal hot spot is estimated (1.5 × its mean rise), not solved. Forced air is a clean stream along the

@@ -417,17 +417,18 @@ class MainWindow(QMainWindow):
             return
         self._import_directory(directory, None)
 
-    def _import_directory(self, directory: str, overrides):
-        """Import; when a file's role cannot be decided (or the user asks) show the mapping dialog."""
+    def _import_directory(self, directory: str, overrides, spans=None):
+        """Import; when a file's role cannot be decided (or the user asks) show the mapping dialog.
+        `spans`: drill layer spans set by hand (blind/buried vias), see load_fab_outputs."""
         while True:
             try:
-                model = load_fab_outputs(directory, overrides)
+                model = load_fab_outputs(directory, overrides, spans)
                 break
             except FabMappingNeeded as need:
-                dlg = LayerMappingDialog(need.files, self, f"Could not decide automatically: {need}.")
+                dlg = LayerMappingDialog(need.files, self, f"Could not decide automatically: {need}.", spans)
                 if dlg.exec() != QDialog.Accepted:
                     return
-                overrides = dlg.overrides()
+                overrides, spans = dlg.overrides(), dlg.spans()
             except Exception as exc:                                    # noqa: BLE001
                 QMessageBox.critical(self, "Import failed", f"Could not load fab outputs:\n{exc}")
                 return
@@ -453,9 +454,10 @@ class MainWindow(QMainWindow):
                 f.role = current[f.name]
         dlg = LayerMappingDialog(files, self, "Current mapping of the imported folder (change and press Import "
                                               "to re-import; stackup and ports of the current model are kept only "
-                                              "if you save and reload the annotations).")
+                                              "if you save and reload the annotations).",
+                                 self.model.drill_span_overrides)
         if dlg.exec() == QDialog.Accepted:
-            self._import_directory(directory, dlg.overrides())
+            self._import_directory(directory, dlg.overrides(), dlg.spans())
 
     def _import_netlist(self):
         path, _ = QFileDialog.getOpenFileName(self, "Select IPC-356 netlist file", filter="IPC-356 (*.ipc *.d356 *.356 *.net);;All files (*)")
@@ -575,6 +577,7 @@ class MainWindow(QMainWindow):
                     netlist=self.model.netlist_path,
                     layer_roles={r[0]: r[2] for r in self.model.import_report
                                  if r[2] and not str(r[0]).startswith("(")},
+                    drill_spans=self.model.drill_span_overrides,
                     annotations=self._annotations())
         return data
 
@@ -610,7 +613,7 @@ class MainWindow(QMainWindow):
                                 f"The project's Gerber folder\n{gd or '(none)'}\nis not there. Import it with "
                                 f"File > Import Fab Outputs Folder, then File > Save Project.")
             return
-        self._import_directory(gd, data.get("layer_roles") or None)
+        self._import_directory(gd, data.get("layer_roles") or None, data.get("drill_spans") or None)
         if not self.model.source_dir:
             return
         nl = data.get("netlist")
@@ -2148,6 +2151,9 @@ class MainWindow(QMainWindow):
         if dlg.exec() != QDialog.Accepted:
             return
         cfg = dlg.config()
+        if self.model.drill_span_overrides and os.path.normcase(os.path.abspath(cfg["fab_dir"] or ".")) == \
+                os.path.normcase(os.path.abspath(self.model.source_dir or ".")):
+            cfg["drill_spans"] = self.model.drill_span_overrides       # the blind/buried spans you set
         if not layout.find_project(cfg["op_dir"]):
             if QMessageBox.question(self, "Not in a project",
                                     "This operating-point run is not in a project folder, so the thermal case goes "
@@ -2583,6 +2589,8 @@ class MainWindow(QMainWindow):
                 lines.append(f"ref_des: {obj.ref_des}")
         else:
             lines.append(f"via at ({obj.x:.4f}, {obj.y:.4f}) mm, drill {obj.drill_dia:.4f} mm, plated={obj.is_plated}")
+            from .canvas import span_label
+            lines.append(f"joins: {span_label(obj) or 'every copper layer (through hole)'}")
         self.info_text.setPlainText("\n".join(lines))
 
     def _on_point_port_requested(self, x, y, obj):

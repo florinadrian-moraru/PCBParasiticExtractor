@@ -34,6 +34,8 @@ import time
 
 import numpy as np
 
+from .model import StackupLayer
+
 MM = 1e-3
 H_DEFAULT_MM = 0.2
 GROW_FROM_MM = 0.3          # the mesh stays at h_mm up to this distance from the copper ...
@@ -118,6 +120,19 @@ def build_mesh(model, nets: list, out_dir: str, h_mm: float, log=print):
                    ("air_below", occ.addBox(x0 * MM, y0 * MM, (bot - air) * MM, dx, dy, air * MM), None)]
         for i, d in enumerate(diel):
             regions.append((f"dielectric_{i}", occ.addBox(x0 * MM, y0 * MM, d.z0 * MM, dx, dy, d.thickness_mm * MM), d))
+        # The copper layers' own slabs, around the copper: without them nothing was meshed there, so the air and
+        # every dielectric were separate pieces of mesh touching only through the conductors -- no field through
+        # a copper layer's plane beside the copper (no sidewall fringing), and on a multilayer board CG stalled.
+        # Outer layers: air (the solder mask is not modelled). Inner layers: the resin that fills them, taken
+        # as the mean permittivity of the dielectrics above and below.
+        for i, c in enumerate(coppers):
+            dk = None
+            if 0 < i < len(coppers) - 1:
+                near = [d.dk for d in diel if d.dk and (abs(d.z0 - c.z1) < 1e-6 or abs(d.z1 - c.z0) < 1e-6)]
+                dk = sum(near) / len(near) if near else None
+            slab = StackupLayer(f"{c.name} (between the copper)", "dielectric", c.thickness_mm, dk=dk)
+            regions.append((f"copper_layer_{i}", occ.addBox(x0 * MM, y0 * MM, c.z0 * MM, dx, dy,
+                                                            c.thickness_mm * MM), slab))
         occ.synchronize()
         rbox = {lab: occ.getBoundingBox(3, t) for lab, t, _d in regions}
         net_in = {}
@@ -132,7 +147,8 @@ def build_mesh(model, nets: list, out_dir: str, h_mm: float, log=print):
                     sol += [t for t in tags if t is not None]
             for v in model.vias:
                 if v.net_name == net:
-                    sol.append(occ.addCylinder(v.x * MM, v.y * MM, bot * MM, 0, 0, (top - bot) * MM,
+                    vz0, vz1 = E._via_z(v, coppers)              # blind/buried: its own layer pair
+                    sol.append(occ.addCylinder(v.x * MM, v.y * MM, vz0 * MM, 0, 0, (vz1 - vz0) * MM,
                                                v.drill_dia / 2 * MM))
             if not sol:
                 warnings.append(f"Net '{net}' has no copper: not in the capacitance matrix.")
@@ -196,9 +212,26 @@ def build_mesh(model, nets: list, out_dir: str, h_mm: float, log=print):
             gmsh.option.setNumber(opt, 0)
         log(f"meshing (cell {h_mm:g} mm next to the copper)")
         gmsh.model.mesh.generate(3)
+        # Near-flat slivers (where thin copper-layer slabs meet the via cylinders: scaled Jacobian down to 2e-6)
+        # hurt the conditioning; Netgen's optimizer improves them before going quadratic. (It did not by itself
+        # cure the stalled ILU(1) solves on a 4-layer board: that took the diagonal preconditioner, see solve.)
+        gmsh.model.mesh.optimize("Netgen")
         gmsh.model.mesh.setOrder(2)
         n_tet = sum(len(x) for x in gmsh.model.mesh.getElements(3)[1])
-        log(f"mesh: {n_tet} quadratic tetrahedra")
+        # Curving the mid-side nodes onto the geometry (via cylinders, arcs) can fold a quadratic tetrahedron
+        # where thin layers meet a curved face (seen on a 4-layer board: 5 of 641,000 elements inverted). An
+        # inverted element makes the matrix indefinite, which CG cannot solve. Then the mid-side nodes go on
+        # the straight edges instead, valid wherever the linear mesh is.
+        bad = sum(int((np.asarray(gmsh.model.mesh.getElementQualities(t, "minSICN")) <= 0).sum())
+                  for t in gmsh.model.mesh.getElements(3)[1])
+        if bad:
+            gmsh.model.mesh.setOrder(1)
+            gmsh.option.setNumber("Mesh.SecondOrderLinear", 1)
+            gmsh.model.mesh.setOrder(2)
+            log(f"{bad} curved element(s) came out inverted: mid-side nodes put on the straight edges")
+        worst = min(float(np.min(gmsh.model.mesh.getElementQualities(t, "minSICN")))
+                    for t in gmsh.model.mesh.getElements(3)[1])
+        log(f"mesh: {n_tet} quadratic tetrahedra (worst element quality {worst:.2g})")
         os.makedirs(out_dir, exist_ok=True)
         gmsh.option.setNumber("Mesh.MshFileVersion", 2.2)      # ElmerGrid 9 does not read MSH 4.2 (gmsh 5)
         msh = os.path.join(out_dir, "board.msh")
@@ -250,6 +283,23 @@ def solve(case_dir: str, nets_in_order: list, log=print) -> np.ndarray:
         r = subprocess.run([solver, "case.sif"], cwd=case_dir, stdout=fh, stderr=subprocess.STDOUT,
                            creationflags=flags)
     cm = os.path.join(case_dir, "cmatrix.txt")
+    if (r.returncode != 0 or not os.path.isfile(cm)) and "Too many iterations" in open(
+            os.path.join(case_dir, "solver.log"), errors="replace").read():
+        # ILU(1) can break down: on a 4-layer board with an inner plane pair the residual stalled at 3e-3 for
+        # 10,000 iterations (BiCGStab too). CG with the diagonal (Jacobi) preconditioner, positive definite
+        # whatever the mesh, converged there (1e-10 in 1,800 iterations); it is 2-3x slower where ILU(1) works,
+        # so it is the second try.
+        log(f"the ILU(1) solve did not converge ({time.time() - t0:.0f} s): solving again with a diagonal "
+            f"preconditioner")
+        sif = os.path.join(case_dir, "case.sif")
+        txt = open(sif).read().replace('  Linear System Preconditioning = "ILU1"\n  Linear System Max Iterations = 5000\n',
+                                       '  Linear System Preconditioning = "Diagonal"\n  Linear System Symmetric = True\n'
+                                       '  Linear System Max Iterations = 20000\n')
+        open(sif, "w").write(txt)
+        os.replace(os.path.join(case_dir, "solver.log"), os.path.join(case_dir, "solver_ilu1.log"))
+        with open(os.path.join(case_dir, "solver.log"), "w") as fh:
+            r = subprocess.run([solver, "case.sif"], cwd=case_dir, stdout=fh, stderr=subprocess.STDOUT,
+                               creationflags=flags)
     if r.returncode != 0 or not os.path.isfile(cm):
         tail = open(os.path.join(case_dir, "solver.log"), errors="replace").read()[-1500:]
         raise BoardCapError(f"ElmerSolver failed (see solver.log):\n{tail}")

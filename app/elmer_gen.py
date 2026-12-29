@@ -29,7 +29,7 @@ import os
 from dataclasses import dataclass
 from typing import Optional
 
-from .model import BoardModel
+from .model import BoardModel, via_span
 
 MM = 1e-3   # Gmsh/Elmer assume SI units (meters) with no equivalent of
 # FastHenry's explicit `.units mm` directive -- every coordinate/length
@@ -79,6 +79,13 @@ def _layer_z(model: BoardModel, layer_key: str, coppers):
         idx = min(int(digits) if digits else 1, len(coppers) - 1)
         layer = coppers[idx]
     return layer.z0, layer.z1
+
+
+def _via_z(v, coppers) -> tuple:
+    """(bottom z, top z) of a hole's barrel: the whole stack for a through hole, from its last to its first
+    copper layer for a blind/buried one (coppers listed top to bottom)."""
+    a, b = via_span(v, len(coppers))
+    return coppers[b].z0, coppers[a].z1
 
 
 def _add_line_solid(occ, x1, y1, x2, y2, w, z0, z1):
@@ -364,8 +371,9 @@ def build_geometry(
                         f"Net '{net}': a {f.kind} feature (uid {f.uid}) on {f.layer} could not "
                         f"be built into solid geometry and was skipped."))
             for v in vias:
-                tag = occ.addCylinder(v.x * MM, v.y * MM, bot_z0 * MM, 0, 0,
-                                       (top_z1 - bot_z0) * MM, (v.drill_dia / 2) * MM)
+                vz0, vz1 = _via_z(v, coppers)
+                tag = occ.addCylinder(v.x * MM, v.y * MM, vz0 * MM, 0, 0,
+                                       (vz1 - vz0) * MM, (v.drill_dia / 2) * MM)
                 solids.append(tag)
             if not solids:
                 warnings.append(ElmerWarning(f"Net '{net}' has no copper geometry, skipped."))

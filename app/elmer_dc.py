@@ -34,6 +34,7 @@ from typing import Optional
 
 from .model import BoardModel
 from .elmer_gen import (
+    _via_z,
     MM, ElmerBuildError, ElmerWarning, _copper_layers, _layer_z, _feature_solid,
     _ring_to_loop, _dedupe_consecutive, _add_rect_solid,
 )
@@ -263,7 +264,8 @@ def _build_dc_case_once(
                         f"Net '{net}': a {f.kind} feature (uid {f.uid}) on {f.layer} could not be "
                         f"built and was skipped."))
             for v in [v for v in model.vias if v.net_name == net and v.is_plated]:
-                solids.extend(_via_tube(occ, v, bot_z0, top_z1, via_plating_mm))
+                vz0, vz1 = _via_z(v, coppers)                    # blind/buried: its own layer pair
+                solids.extend(_via_tube(occ, v, vz0, vz1, via_plating_mm))
             if not solids:
                 raise ElmerBuildError(f"Net '{net}' has no copper geometry.")
             if len(solids) > 1:

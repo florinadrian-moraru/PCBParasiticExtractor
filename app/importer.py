@@ -21,7 +21,7 @@ import gerbonara as gn
 
 from . import fabfiles, gerber_fixups
 from .fabfiles import FabMappingNeeded
-from .model import BoardModel, CopperFeature, Via
+from .model import BoardModel, CopperFeature, Via, via_on_layer
 
 _NET_MATCH_TOL_MM = 0.05
 
@@ -174,17 +174,22 @@ _GERBONARA_KEY = {
 }
 
 
-def load_fab_outputs(directory: str, overrides: Optional[dict] = None) -> BoardModel:
+def load_fab_outputs(directory: str, overrides: Optional[dict] = None, spans: Optional[dict] = None) -> BoardModel:
     """Load a folder of Gerber/Excellon (and, if present, IPC-356) files whatever CAD tool wrote them.
 
     Every file is classified on its own (Gerber X2 attribute, then the CAD tool's naming convention,
     then words in the name -- see fabfiles.py); `overrides` = {file name: role} replaces or completes
-    that. Raises FabMappingNeeded (carrying the classification) when a file's role is unknown, so the
-    caller can ask the user instead of failing."""
+    that. `spans` = {drill file name: (first, last) layer number or None} sets which copper layers a drill
+    file's holes join (blind/buried vias; None = through), replacing what the file says. Raises
+    FabMappingNeeded (carrying the classification) when a file's role is unknown, so the caller can ask the
+    user instead of failing."""
     files = fabfiles.scan_folder(directory)
     for f in files:
         if overrides and f.name in overrides:
             f.role, f.how = overrides[f.name], "chosen by you"
+        if spans and f.name in spans:
+            f.span = tuple(spans[f.name]) if spans[f.name] else None
+            f.span_how = "chosen by you"
     problems = fabfiles.missing_roles(files)
     if problems:
         raise FabMappingNeeded(files, "; ".join(problems))
@@ -202,9 +207,11 @@ def load_fab_outputs(directory: str, overrides: Optional[dict] = None) -> BoardM
                 for f in used]
         stack = gn.LayerStack.from_files(paths, board_name=Path(directory).name or "board",
                                          overrides=ov, autoguess=False)
-    model = model_from_stack(stack)
+    model = model_from_stack(stack, {f.name: f.span for f in used if f.kind == "excellon"})
     model.source_dir = directory
-    report = [[f.name, f.kind, f.role, f.how] for f in files]
+    model.drill_span_overrides = dict(spans or {})
+    report = [[f.name, f.kind, f.role, f.how + (f"; joins {fabfiles.span_text(f.span)} ({f.span_how})"
+                                                if f.kind == "excellon" and f.span else "")] for f in files]
     # net names for pads/vias/pours that carry no Gerber X2 net attribute (Altium, Xpedition ... write
     # none): apply the IPC-D-356 netlist that is in the folder. gerbonara's stack does not do it.
     for row, f in zip(report, files):
@@ -222,14 +229,30 @@ def load_fab_outputs(directory: str, overrides: Optional[dict] = None) -> BoardM
     return model
 
 
-def model_from_stack(stack) -> BoardModel:
+def model_from_stack(stack, spans: Optional[dict] = None) -> BoardModel:
     """Convert an already-constructed gerbonara LayerStack into a BoardModel.
     Split out from load_fab_outputs so it can be exercised directly (e.g. in
     tests, or from callers that build a LayerStack some other way) without
-    going through gerbonara's directory-name autoguessing heuristics."""
+    going through gerbonara's directory-name autoguessing heuristics.
+    `spans` = {drill file name: layer span (fabfiles numbering) or None}: the holes of a file with a span
+    are blind/buried, their barrel joins only those copper layers."""
     model = BoardModel()
     uid = 0
     n_cleared = {}
+    n_cu = len(list(stack.copper_layers))
+
+    def span_of(drill_file):
+        name = Path(str(getattr(drill_file, "original_path", "") or "")).name
+        span = (spans or {}).get(name)
+        if span and max(k for k in span if k != fabfiles.BOTTOM) > n_cu and name not in odd_spans:
+            odd_spans.append(name)
+            model.import_report.append((
+                "(drill layers)", "warning", "",
+                f"{name} joins {fabfiles.span_text(span)}, but only {n_cu} copper layers were imported: its holes "
+                f"are taken as " + (" to ".join(k.replace("_copper", "") for k in keys) if (keys := fabfiles.span_layer_keys(
+                    span, n_cu)) else "through holes") + ". Check the layer mapping (File > Check / Edit Layer Mapping)."))
+        return fabfiles.span_layer_keys(span, n_cu) or (None, None)
+    odd_spans: list = []
 
     for (side, use), gerber_file in stack.copper_layers:
         layer = _layer_key(side, use)
@@ -290,10 +313,14 @@ def model_from_stack(stack) -> BoardModel:
             "clear (%LPC) shapes subtracted from the copper drawn before them: "
             + ", ".join(f"{k} {v}" for k, v in n_cleared.items())))
 
+    n_partial: dict = {}
     for drill_file in stack.drill_layers:
+        first, last = span_of(drill_file)
         for obj in drill_file.objects:
             if type(obj).__name__ != "Flash":
                 continue
+            if first:
+                n_partial[(first, last)] = n_partial.get((first, last), 0) + 1
             aperture = obj.aperture
             dia = getattr(aperture, "diameter", None)
             plated = getattr(aperture, "plated", None)
@@ -304,6 +331,7 @@ def model_from_stack(stack) -> BoardModel:
                 x=conv.x, y=conv.y,
                 drill_dia=dia if dia is not None else 0.3,
                 is_plated=bool(plated) if plated is not None else True,
+                start_layer=first, end_layer=last,
             ))
             uid += 1
     # Plated slots and routed holes (Excellon G85 / G00-M15-G01-M16 rout paths) are Line objects. A
@@ -314,6 +342,7 @@ def model_from_stack(stack) -> BoardModel:
     # round holes so their uids stay what they were.
     n_slot, n_slot_vias = 0, 0
     for drill_file in stack.drill_layers:
+        first, last = span_of(drill_file)
         for obj in drill_file.objects:
             if type(obj).__name__ != "Line" or getattr(obj.aperture, "plated", None) is not True:
                 continue
@@ -329,7 +358,8 @@ def model_from_stack(stack) -> BoardModel:
                 t = k / (n - 1) if n > 1 else 0.0
                 model.vias.append(Via(uid=uid, net_name=_net_from_attrs(getattr(obj, "attrs", None)),
                                       x=c.x1 + t * (c.x2 - c.x1), y=c.y1 + t * (c.y2 - c.y1),
-                                      drill_dia=w, is_plated=True, slot_center=centre, barrel_mm=wall / n))
+                                      drill_dia=w, is_plated=True, slot_center=centre, barrel_mm=wall / n,
+                                      start_layer=first, end_layer=last))
                 uid += 1
             n_slot += 1
             n_slot_vias += n
@@ -338,6 +368,12 @@ def model_from_stack(stack) -> BoardModel:
             "(plated slots)", "info", "",
             f"{n_slot} plated slot(s)/routed hole(s), each modelled as a chain of overlapping plated holes "
             f"of the slot width ({n_slot_vias} holes)"))
+    if n_partial:
+        model.import_report.append((
+            "(blind/buried holes)", "info", "",
+            "holes that join only some copper layers: " + "; ".join(
+                f"{k} {a.replace('_copper', '')} to {b.replace('_copper', '')}" for (a, b), k in n_partial.items())
+            + ". They connect copper, carry current and heat only between those layers."))
 
     if getattr(stack, "netlist", None) is not None:
         apply_netlist(model, stack.netlist)
@@ -348,7 +384,12 @@ def model_from_stack(stack) -> BoardModel:
 def load_netlist(model: BoardModel, path: str) -> None:
     """Explicitly (re)load an IPC-356 netlist file and apply it to an
     already-loaded BoardModel."""
-    netlist = gn.Netlist.open(path)
+    text = Path(path).read_text(errors="replace")
+    # IPC-D-356A '307' records are vias that reach neither outer layer (KiCad writes its buried vias this
+    # way, and its blind ones too); gerbonara reads only 317/327/367 and dropped them, so those vias had no
+    # net. They carry the same fields as a 317 through-hole record.
+    text = re.sub(r"(?m)^307", "317", text)
+    netlist = gn.Netlist.from_string(text, path)
     model.netlist_path = path
     apply_netlist(model, netlist)
 
@@ -387,17 +428,39 @@ def apply_netlist(model: BoardModel, netlist) -> None:
     rec_xy = np.array([record_xy(r) for r in records])
     rec_nets = [r.net_name for r in records]
     tree = KDTree(rec_xy)
+    # the record of a blind/buried via names copper only on the layers that via reaches: per layer, a tree of
+    # the records that apply there (all of them on a board with through holes only)
+    n_cu = model.n_copper()
+    partial = [v for v in model.vias if v.start_layer]
+    rec_via = [None] * len(records)
+    if partial:
+        d, k = KDTree([(v.x, v.y) for v in partial]).query(rec_xy)
+        for i in np.flatnonzero(d < _NET_MATCH_TOL_MM).tolist():
+            rec_via[i] = partial[int(k[i])]
+    layer_trees: dict = {}
+
+    def tree_for(layer):
+        if not partial or layer is None:
+            return tree, None
+        if layer not in layer_trees:
+            ok = [i for i in range(len(records)) if rec_via[i] is None or via_on_layer(rec_via[i], layer, n_cu)]
+            layer_trees[layer] = (KDTree(rec_xy[ok]) if ok else None, ok)
+        return layer_trees[layer]
 
     existing_by_lower = {n.lower(): n for n in model.net_names()}
 
     def canonical(net_name: str) -> str:
         return existing_by_lower.get(net_name.lower(), net_name)
 
-    def nearest_net(x: float, y: float) -> Optional[str]:
-        d, idx = tree.query((x, y))
+    def nearest_net(x: float, y: float, layer=None) -> Optional[str]:
+        t, ok = tree_for(layer)
+        if t is None:
+            return None
+        d, idx = t.query((x, y))
+        idx = ok[idx] if ok is not None else idx
         return canonical(rec_nets[idx]) if d < _NET_MATCH_TOL_MM else None
 
-    def containing_net(outline) -> Optional[str]:
+    def containing_net(outline, layer=None) -> Optional[str]:
         from shapely.geometry import Point, Polygon
         try:
             poly = Polygon(outline)
@@ -407,8 +470,12 @@ def apply_netlist(model: BoardModel, netlist) -> None:
         # large, but the netlist as a whole is not, so this keeps containing_net cheap too.
         x0, y0, x1, y1 = poly.bounds
         cx, cy, r = (x0 + x1) / 2, (y0 + y1) / 2, math.hypot(x1 - x0, y1 - y0) / 2 + 1e-6
-        nets_inside = {rec_nets[i] for i in tree.query_ball_point((cx, cy), r)
-                      if poly.contains(Point(*rec_xy[i]))}
+        t, ok = tree_for(layer)
+        if t is None:
+            return None
+        hits = t.query_ball_point((cx, cy), r)
+        hits = [ok[i] for i in hits] if ok is not None else hits
+        nets_inside = {rec_nets[i] for i in hits if poly.contains(Point(*rec_xy[i]))}
         return canonical(nets_inside.pop()) if len(nets_inside) == 1 else None
 
     for via in model.vias:
@@ -427,9 +494,9 @@ def apply_netlist(model: BoardModel, netlist) -> None:
             x, y = sum(xs) / len(xs), sum(ys) / len(ys)
         else:
             continue
-        net = nearest_net(x, y)
+        net = nearest_net(x, y, feat.layer)
         if not net and feat.kind == "arcpoly":
-            net = containing_net(outline)
+            net = containing_net(outline, feat.layer)
         if net:
             feat.net_name = net
 
@@ -473,14 +540,15 @@ def propagate_unnamed_copper_nets(model: BoardModel) -> tuple[int, int]:
     by_layer: dict[str, list] = {}
     for f in model.features:
         by_layer.setdefault(f.layer, []).append(f)
-    named_vias = [v for v in model.vias if v.is_plated and v.net_name not in NO_NET_NAMES]
-    via_pts = [Point(v.x, v.y) for v in named_vias]
-    via_tree = STRtree(via_pts) if via_pts else None
+    n_cu = model.n_copper()
+    all_named = [v for v in model.vias if v.is_plated and v.net_name not in NO_NET_NAMES]
 
     for layer, feats in by_layer.items():
         unnamed = [i for i, f in enumerate(feats) if f.net_name in NO_NET_NAMES]
         if not unnamed:
             continue
+        named_vias = [v for v in all_named if via_on_layer(v, layer, n_cu)]      # blind/buried: its layers only
+        via_tree = STRtree([Point(v.x, v.y) for v in named_vias]) if named_vias else None
         geoms = []
         for f in feats:
             try:

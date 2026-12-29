@@ -61,6 +61,8 @@ class Via:
     y: float
     drill_dia: float
     is_plated: bool = True
+    # blind / buried holes: the first and last copper layer the barrel joins (layer keys such as 'top_copper',
+    # 'inner_01_copper'); None = a through hole, every copper layer
     start_layer: Optional[str] = None
     end_layer: Optional[str] = None
     # a plated slot is imported as a chain of overlapping holes: every hole of the chain carries the slot
@@ -68,6 +70,32 @@ class Via:
     # barrel copper is counted once, not once per hole of the chain
     slot_center: Optional[tuple] = None
     barrel_mm: Optional[float] = None
+
+
+def copper_index(layer_key: str, n_cu: int) -> int:
+    """0-based position of a copper layer key from the top: top 0, inner_k k, bottom n_cu - 1."""
+    if layer_key.startswith("top"):
+        return 0
+    if layer_key.startswith("bottom"):
+        return n_cu - 1
+    digits = "".join(ch for ch in layer_key if ch.isdigit())
+    return min(int(digits) if digits else 1, n_cu - 1)
+
+
+def via_span(v, n_cu: int) -> tuple:
+    """(first, last) 0-based copper index the hole's barrel joins (inclusive); the whole stack for a through hole."""
+    if not v.start_layer or not v.end_layer or n_cu < 2:
+        return 0, max(n_cu - 1, 0)
+    a, b = copper_index(v.start_layer, n_cu), copper_index(v.end_layer, n_cu)
+    return (a, b) if a <= b else (b, a)
+
+
+def via_on_layer(v, layer_key: str, n_cu: int) -> bool:
+    """True if the hole's barrel reaches that copper layer (always, for a through hole)."""
+    if not v.start_layer or not v.end_layer:
+        return True
+    a, b = via_span(v, n_cu)
+    return a <= copper_index(layer_key, n_cu) <= b
 
 
 @dataclass
@@ -136,6 +164,8 @@ class BoardModel:
     # features/vias that got their net that way, and the user's renames {AUTO_nnnn: new name}
     auto_net_uids: set = field(default_factory=set)
     auto_net_renames: dict = field(default_factory=dict)
+    # drill layer spans the user set in the layer-mapping dialog {drill file name: [first, last] or None}
+    drill_span_overrides: dict = field(default_factory=dict)
 
     def net_names(self) -> list[str]:
         names = set()
@@ -153,6 +183,9 @@ class BoardModel:
             if f.layer not in seen:
                 seen.append(f.layer)
         return seen
+
+    def n_copper(self) -> int:
+        return sum(1 for k in self.layers() if k.endswith("copper"))
 
     def features_for_net(self, net_name: str) -> list[CopperFeature]:
         return [f for f in self.features if f.net_name == net_name]

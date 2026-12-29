@@ -21,7 +21,7 @@ import time
 import numpy as np
 
 from .importer import NO_NET_NAMES, _feature_polygon
-from .model import BoardModel
+from .model import BoardModel, via_on_layer, via_span
 
 DEFAULT_TOL_MM = 0.01          # gap still taken as contact: Gerber rounding, not a clearance (>= 0.075 mm)
 AUTO_PREFIX = "AUTO_"
@@ -65,6 +65,7 @@ def derive_nets(model: BoardModel, tol_mm: float = DEFAULT_TOL_MM) -> dict:
     plated = [k for k, v in enumerate(vias) if v.is_plated]
     pts = shapely.points([(vias[k].x, vias[k].y) for k in plated]) if plated else None
     reach = np.array([vias[k].drill_dia / 2.0 + tol_mm for k in plated])
+    n_cu = model.n_copper()
 
     for layer, idx in by_layer.items():
         g = np.array([geoms[i] for i in idx], dtype=object)
@@ -73,16 +74,21 @@ def derive_nets(model: BoardModel, tol_mm: float = DEFAULT_TOL_MM) -> dict:
         for p, q in zip(a.tolist(), b.tolist()):
             if p < q:
                 _union(parent, idx[p], idx[q])
-        if plated:
-            a, b = tree.query(pts, predicate="dwithin", distance=reach)
+        # a blind/buried hole joins only the copper of the layers its barrel reaches
+        here = [j for j, k in enumerate(plated) if via_on_layer(vias[k], layer, n_cu)]
+        if here:
+            a, b = tree.query(pts[here], predicate="dwithin", distance=reach[here])
             for p, q in zip(a.tolist(), b.tolist()):
-                _union(parent, nf + plated[p], idx[q])
+                _union(parent, nf + plated[here[p]], idx[q])
     if plated:                                              # overlapping holes (the chain of one slot)
         tree = STRtree(pts)
         a, b = tree.query(pts, predicate="dwithin", distance=2 * reach)
         for p, q in zip(a.tolist(), b.tolist()):
             if p < q:
                 vp, vq = vias[plated[p]], vias[plated[q]]
+                (a0, a1), (b0, b1) = via_span(vp, n_cu), via_span(vq, n_cu)
+                if a0 > b1 or b0 > a1:                      # e.g. a top and a bottom blind via: no shared layer
+                    continue
                 if np.hypot(vp.x - vq.x, vp.y - vq.y) < (vp.drill_dia + vq.drill_dia) / 2.0:
                     _union(parent, nf + plated[p], nf + plated[q])
 
