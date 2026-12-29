@@ -1431,7 +1431,8 @@ circuit's models, as before.
 4. The board model is written again with these capacitors between its pins: `<run>_C.lib` and
    `<run>_compact_C.lib` (whichever versions the run has), each with its `.qsym`, `.asy` (and `_LTspice.sub`) and `.kicad_sym`. They have the same pins as the
    board model, and the subcircuit is `<NAME>_C`. The run's own files are not changed. `board_cap.txt` in the
-   run folder lists the capacitance of every net pair and every capacitor. The Elmer case goes to
+   run folder lists the capacitance of every net pair and every capacitor; a window shows it at the end of the
+   run (it scrolls; *Open the folder* opens the run folder). The Elmer case goes to
    `C_Elmer\<run>_cap` (a new folder each time; about 330 MB for the demonstration board, mostly the mesh: it
    can be deleted afterwards, the figures are in `board_cap.txt`).
 
